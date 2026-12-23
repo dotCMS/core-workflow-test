@@ -65,6 +65,98 @@ interface RouteHandlerConfig {
 }
 
 /**
+ * The Content Drive params that say where the author is browsing and how it is shown (folder,
+ * filters, tree, list or cards). Every other param (the open panel, a folder dialog, …) names
+ * something that is only open for a moment.
+ */
+const CONTENT_DRIVE_BROWSING_PARAMS = ['path', 'filters', 'isTreeExpanded', 'viewType'];
+
+/**
+ * The URL a Content Drive crumb links back to: the same folder, filters and tree, without the
+ * params that open a panel or a dialog. The crumb outlives them, and once another crumb follows it
+ * a click on it would otherwise reopen the content, or start another create, the URL named when
+ * the author arrived.
+ *
+ * The kept params stay exactly as the router wrote them, in the same order, so a click on the
+ * crumb comes back as the same URL and truncates the trail to it.
+ *
+ * @param url A Content Drive URL, as the router reports it.
+ * @returns The URL without the panel and dialog params.
+ */
+function contentDriveCrumbUrl(url: string): string {
+    const [urlPath, queryString = ''] = url.split('?');
+    const browsing = queryString
+        .split('&')
+        .filter((param) => CONTENT_DRIVE_BROWSING_PARAMS.includes(param.split('=')[0]));
+
+    return browsing.length > 0 ? `${urlPath}?${browsing.join('&')}` : urlPath;
+}
+
+/** Content Drive's route, the one route whose crumb follows URLs written outside the router. */
+const CONTENT_DRIVE_ROUTE = '/content-drive';
+
+/**
+ * Whether the last crumb follows a Content Drive address the router never saw, so the router's
+ * own URL is stale and must not rebuild the trail. Content Drive writes its folder, filters and
+ * tree with `Location`, and its crumb follows them ({@link followUrl}); the router still reports
+ * the URL Content Drive was opened on. The menu effect re-runs on a later menu reload (portlet
+ * layouts change) and would otherwise reset the crumb to that URL.
+ *
+ * @param address The address bar's path, as `Location.path(true)` reports it.
+ * @param routerUrl The URL the router last navigated to.
+ * @param last The last crumb of the trail.
+ * @returns `true` when the address and the last crumb are both Content Drive's and the router
+ * lags behind the address.
+ */
+export function followsContentDrive(
+    address: string,
+    routerUrl: string,
+    last: MenuItem | null
+): boolean {
+    const path = address.replace(/^.*#/, '');
+    const lastRoute = (last?.url ?? '').replace(/^.*#/, '').split('?')[0];
+
+    return (
+        path !== routerUrl &&
+        path.split('?')[0] === CONTENT_DRIVE_ROUTE &&
+        lastRoute === CONTENT_DRIVE_ROUTE
+    );
+}
+
+/**
+ * The last crumb after Content Drive moved its own URL, or `null` when the trail should stay as it
+ * is.
+ *
+ * Content Drive writes its folder, filters and tree into the URL with `Location.go` /
+ * `replaceState`, which never reaches the router. Its crumb would otherwise keep the URL the author
+ * arrived on, and coming back to it from another page opened that state instead of the one they
+ * left (#38379). Only a Content Drive URL is followed, and only while Content Drive's crumb is the
+ * last one; the crumb leaves out the params that open a panel or a dialog (see
+ * {@link contentDriveCrumbUrl}).
+ *
+ * The page editor also writes its address outside the router, but it keeps its own crumb: that
+ * crumb states the persona `editEmaGuard` needs, which the address leaves out for the default one,
+ * and the editor rebuilds it whenever the page loads.
+ *
+ * @param url The URL Content Drive moved to, as `Location` reports it (`#/content-drive?…`).
+ * @param last The last crumb of the trail.
+ * @returns The last crumb pointing at the new URL, or `null` to leave the trail alone.
+ */
+export function followUrl(url: string, last: MenuItem | null): MenuItem | null {
+    const path = url.replace(/^.*#/, '');
+    const lastRoute = (last?.url ?? '').replace(/^.*#/, '').split('?')[0];
+    const route = path.split('?')[0];
+
+    if (!last?.url || route !== CONTENT_DRIVE_ROUTE || lastRoute !== CONTENT_DRIVE_ROUTE) {
+        return null;
+    }
+
+    const crumbUrl = `/dotAdmin/#${contentDriveCrumbUrl(path)}`;
+
+    return crumbUrl === last.url ? null : { ...last, url: crumbUrl };
+}
+
+/**
  * Hashmap of special route handlers.
  * Each entry defines a test and handler for a specific route pattern.
  *
@@ -112,6 +204,55 @@ export const ROUTE_HANDLERS: Record<string, RouteHandlerConfig> = {
                     };
                 }
             }
+        }
+    },
+
+    /**
+     * Handles Content Drive URLs that carry query params (`path`, `filters`, `editContent`, …).
+     *
+     * They never match the menu item, because a URL with params and no `mId` reads as an old
+     * bookmark, and Content Drive is reached that way all the time: Content Search and Site Browser
+     * links redirect to it, and its own URLs are shared (#37759). Without this the trail stayed as it
+     * was: the previous page's title after a redirect, and a blank one in a new tab.
+     *
+     * - An empty trail (a new tab) starts from Content Drive's place in the menu.
+     * - A trail ending on another portlet (a redirect) keeps it, with Content Drive appended.
+     * - A trail already ending on Content Drive (a reload whose URL moved on) is left alone.
+     *
+     * The crumb keeps only the browsing params (see {@link contentDriveCrumbUrl}).
+     *
+     * The bare `/content-drive`, and a menu click (`?mId=`), match the menu item before this runs.
+     */
+    contentDrive: {
+        test: (url: string) => /^\/content-drive\?/.test(url),
+
+        handler: ({ url, menu, breadcrumbs }): RouteHandlerResult | void => {
+            const contentDrive = menu.find((item) => item.menuLink === '/content-drive');
+
+            if (!contentDrive) {
+                return;
+            }
+
+            const crumb: MenuItem = {
+                label: contentDrive.label,
+                target: '_self',
+                url: `/dotAdmin/#${contentDriveCrumbUrl(url)}`
+            };
+
+            if (breadcrumbs.length === 0) {
+                return {
+                    type: 'set',
+                    breadcrumbs: [{ label: contentDrive.parentMenuLabel, disabled: true }, crumb]
+                };
+            }
+
+            const lastUrl = (breadcrumbs.at(-1)?.url ?? '').replace(/^.*#/, '');
+
+            if (lastUrl.startsWith('/content-drive')) {
+                return;
+            }
+
+            return { type: 'append', breadcrumbs: [crumb] };
         }
     },
 

@@ -8,15 +8,14 @@ import {
     withComputed
 } from '@ngrx/signals';
 import { rxMethod } from '@ngrx/signals/rxjs-interop';
-import { pipe } from 'rxjs';
+import { of, pipe } from 'rxjs';
 
 import { HttpErrorResponse } from '@angular/common/http';
 import { inject, effect, untracked, computed } from '@angular/core';
-import { Router } from '@angular/router';
 
 import { ConfirmationService, MessageService } from 'primeng/api';
 
-import { switchMap, tap } from 'rxjs/operators';
+import { catchError, map, switchMap, tap } from 'rxjs/operators';
 
 import {
     DotHttpErrorManagerService,
@@ -33,6 +32,7 @@ import {
     DotPushPublishHistoryItem
 } from '../../../models/dot-edit-content.model';
 import { DotEditContentService } from '../../../services/dot-edit-content.service';
+import { EDIT_CONTENT_HOST } from '../../../services/host/edit-content-host.model';
 import { EditContentState } from '../../edit-content.store';
 
 /**
@@ -97,7 +97,7 @@ export function withHistory() {
                 messageService = inject(MessageService),
                 dotMessageService = inject(DotMessageService),
                 dotContentletService = inject(DotContentletService),
-                router = inject(Router)
+                host = inject(EDIT_CONTENT_HOST)
             ) => {
                 /**
                  * Deletes a version by inode and reloads the versions list reactively
@@ -166,25 +166,46 @@ export function withHistory() {
                     )
                 );
 
+                /**
+                 * Brings an older version back as the working version, reports it to the host as
+                 * a save, then shows it. Bring Back answers with a version summary, not a
+                 * contentlet, so the restored contentlet is fetched by its inode first: a save is
+                 * always reported with the full contentlet (#38303). On a failed restore nothing is
+                 * reported; if only that fetch fails, the restored version still shows.
+                 * @param inode - The inode of the version to restore
+                 */
                 const restoreVersion = rxMethod<string>(
                     pipe(
                         switchMap((inode) => {
                             const currentContentlet = store.originalContentlet();
 
                             return dotVersionableService.bringBack(inode).pipe(
+                                switchMap(({ inode: restoredInode }) =>
+                                    dotContentletService.getContentletByInode(restoredInode).pipe(
+                                        map((restored) => ({ restoredInode, restored })),
+                                        catchError((error: HttpErrorResponse) => {
+                                            errorManager.handle(error);
+
+                                            return of({ restoredInode, restored: null });
+                                        })
+                                    )
+                                ),
                                 tapResponse({
-                                    next: (restoredVersion) => {
-                                        // Navigate to the restored version if the inode has changed and not in dialog mode
-                                        const isDialogMode = store.isDialogMode();
-                                        if (
-                                            !isDialogMode &&
-                                            restoredVersion.inode !== currentContentlet?.inode
-                                        ) {
-                                            router.navigate(['/content', restoredVersion.inode], {
-                                                replaceUrl: true,
-                                                queryParamsHandling: 'preserve'
-                                            });
+                                    next: ({ restoredInode, restored }) => {
+                                        // A restored version is a save (#38303): report it first,
+                                        // so whoever opened the editor refreshes. The full-screen
+                                        // host ignores it.
+                                        if (restored) {
+                                            host.reportSaved(restored);
                                         }
+
+                                        // Then show the restored version. The host decides how:
+                                        // the full-screen host navigates when the inode changed;
+                                        // an overlay reloads the editor in place.
+                                        host.goToRestoredVersion(
+                                            restoredInode,
+                                            currentContentlet?.inode
+                                        );
                                     },
                                     error: (error: HttpErrorResponse) => {
                                         // Handle restoration errors
@@ -515,7 +536,13 @@ export function withHistory() {
                                                 });
                                             },
                                             error: (error: HttpErrorResponse) => {
-                                                errorManager.handle(error);
+                                                // Push history is a secondary sidebar panel: a
+                                                // failure here must not block the editor with the
+                                                // global error dialog, but the user still needs to
+                                                // know — the panel has no error branch, so an empty
+                                                // list alone would read as "never pushed". Show a
+                                                // non-blocking toast instead.
+                                                errorManager.handle(error, true);
                                                 patchState(store, {
                                                     pushPublishHistoryStatus: {
                                                         status: ComponentStatus.ERROR,
@@ -767,12 +794,53 @@ export function withHistory() {
                  * Reloads never clear the current items first: the previous list stays
                  * visible while loading (page 1 replaces it on response), so the sidebar
                  * doesn't collapse into skeletons.
+                 *
+                 * The identity keys alone are not enough: a save/publish mints a NEW inode
+                 * under the SAME identifier and locale, so the keys stay equal while the
+                 * version list has genuinely gone stale. Two extra signals cover that:
+                 * - A list emptied back to INIT by `initializeExistingContent` (the
+                 *   full-screen in-place reload), which would otherwise render empty.
+                 * - The live inode moving while NOT browsing history (the dialog host never
+                 *   re-initializes, so nothing clears or refetches on its own).
+                 * `loadedLiveInode` only tracks the inode of the live version, so entering
+                 * a historical/compare version — and returning from it — does not refetch.
                  */
                 let loadedVersionsKey: string | null = null;
+                let loadedLiveInode: string | null = null;
                 let loadedPushPublishIdentifier: string | null = null;
 
                 effect(() => {
                     const contentlet = store.contentlet();
+                    // An in-place reload empties the lists back to INIT while deliberately
+                    // keeping the OUTGOING contentlet on screen (stale-while-revalidate),
+                    // so acting on the cleared flag mid-reload would fetch the identifier
+                    // we are leaving. Waiting for LOADING to clear is safe: the reload
+                    // patches `contentlet` and `state: LOADED` together while the statuses
+                    // are still INIT, so this fires on that same pass.
+                    //
+                    // INVARIANT this depends on — do not break it: nothing writes INIT
+                    // back to these statuses except the reducer defaults,
+                    // `initializeExistingContent`, and `clearVersions`/
+                    // `clearPushPublishHistory`. `loadVersions`/`loadPushPublishHistory`
+                    // only ever move LOADING -> LOADED/ERROR, so reading the statuses here
+                    // cannot re-trigger them. A loader that reset to INIT on completion or
+                    // error would turn this into a fetch loop.
+                    //
+                    // Nor can the cleared-list fetch be deferred forever: `state: LOADING`
+                    // is written only by the two initialize methods, there is no retry that
+                    // re-enters it, and the failure path navigates away from the editor
+                    // (content.feature.ts) — which tears down this store.
+                    const isReloading = store.state() === ComponentStatus.LOADING;
+                    const versionsCleared =
+                        !isReloading && store.versionsStatus().status === ComponentStatus.INIT;
+                    const pushPublishCleared =
+                        !isReloading &&
+                        store.pushPublishHistoryStatus().status === ComponentStatus.INIT;
+                    // Only historical view swaps `contentlet` for an older version. Compare
+                    // view leaves `contentlet` live (it only sets `compareContentlet`), so it
+                    // must NOT suppress the new-version check — otherwise publishing while
+                    // comparing would leave the list stale for the rest of the session.
+                    const isViewingHistoricalVersion = store.isViewingHistoricalVersion();
 
                     untracked(() => {
                         // Only load data if we have a contentlet with an identifier
@@ -781,16 +849,37 @@ export function withHistory() {
                         }
 
                         const versionsKey = `${contentlet.identifier}:${contentlet.languageId}`;
-                        if (versionsKey !== loadedVersionsKey) {
+                        const identityChanged = versionsKey !== loadedVersionsKey;
+                        // A workflow action (save/publish/restore) moved the live version
+                        // forward. Skipped on the first pass, where there is no baseline yet.
+                        //
+                        // Also skipped mid-reload, for the same reason the cleared-list
+                        // checks are: `initializeExistingContent` resets
+                        // `isViewingHistoricalVersion` to false in the SAME patch that flips
+                        // state to LOADING, while keeping the outgoing contentlet on screen.
+                        // If that contentlet was a historical version, its inode differs from
+                        // the live baseline and this would read as a new live version —
+                        // firing a request for the identifier we are leaving. The incoming
+                        // contentlet triggers the correct load once the reload lands, through
+                        // `identityChanged` or the still-INIT `versionsCleared`.
+                        const newLiveVersion =
+                            !isReloading &&
+                            !isViewingHistoricalVersion &&
+                            loadedLiveInode !== null &&
+                            contentlet.inode !== loadedLiveInode;
+
+                        if (identityChanged || versionsCleared || newLiveVersion) {
                             const isInitialLoad = loadedVersionsKey === null;
                             loadedVersionsKey = versionsKey;
 
-                            if (!isInitialLoad) {
+                            if (identityChanged && !isInitialLoad) {
                                 // The content identity (locale or identifier) changed under an
                                 // active compare/historical session — that state belongs to the
                                 // previous context, so discard it. Otherwise a stale
                                 // originalContentlet could later restore the previous locale's
                                 // content when exiting compare or historical view.
+                                // Skipped on a same-identity refetch: there the compare session
+                                // is still valid and must survive the reload.
                                 patchState(store, {
                                     compareContentlet: null,
                                     historicalVersionInode: null,
@@ -805,12 +894,26 @@ export function withHistory() {
                             });
                         }
 
-                        if (contentlet.identifier !== loadedPushPublishIdentifier) {
+                        if (
+                            contentlet.identifier !== loadedPushPublishIdentifier ||
+                            pushPublishCleared
+                        ) {
                             loadedPushPublishIdentifier = contentlet.identifier;
                             store.loadPushPublishHistory({
                                 identifier: contentlet.identifier,
                                 page: 1
                             });
+                        }
+
+                        // Only the live version updates the baseline, so returning from a
+                        // historical version lands back on a known inode instead of looking
+                        // like a brand-new one. Mid-reload is excluded too: the contentlet on
+                        // screen is the outgoing one (possibly a historical version whose
+                        // `isViewingHistoricalVersion` flag was already cleared), so adopting
+                        // its inode would leave the baseline pointing at a version that was
+                        // never the live one.
+                        if (!isReloading && !isViewingHistoricalVersion) {
+                            loadedLiveInode = contentlet.inode;
                         }
                     });
                 });

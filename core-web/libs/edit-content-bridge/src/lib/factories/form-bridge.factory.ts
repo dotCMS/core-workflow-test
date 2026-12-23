@@ -1,9 +1,13 @@
+import { Observable } from 'rxjs';
+
 import { NgZone } from '@angular/core';
 import { FormGroup } from '@angular/forms';
 
 import { DialogService } from 'primeng/dynamicdialog';
 
-import { AngularFormBridge } from '../bridges/angular-form-bridge';
+import { DotSite } from '@dotcms/dotcms-models';
+
+import { AngularFormBridge, FormBridgeFrame } from '../bridges/angular-form-bridge';
 import { DojoFormBridge } from '../bridges/dojo-form-bridge';
 import { FormBridge } from '../interfaces/form-bridge.interface';
 
@@ -24,6 +28,17 @@ interface AngularConfig {
      * @param visible - `true` if the field should be shown, `false` if hidden.
      */
     onFieldVisibilityChange?: (fieldVariable: string, visible: boolean) => void;
+    /**
+     * How `openBrowserModal` finds the site to browse.
+     *
+     * The asset picker cannot browse without one, and the bridge is a plain class with no injector
+     * of its own — so the host resolves it. A function, not a `DotSite`, because the user can switch
+     * site between two opens.
+     *
+     * Omit it and `openBrowserModal` opens nothing and resolves `null`, which is the honest outcome
+     * for a host that cannot browse.
+     */
+    resolveSite?: () => Observable<DotSite | null>;
 }
 
 /**
@@ -51,7 +66,8 @@ export function createFormBridge(config: BridgeConfig): FormBridge {
             config.form,
             config.zone,
             config.dialogService,
-            config.onFieldVisibilityChange
+            config.onFieldVisibilityChange,
+            config.resolveSite
         );
     }
 
@@ -61,16 +77,21 @@ export function createFormBridge(config: BridgeConfig): FormBridge {
 /**
  * Saves the current form bridge singleton onto an internal stack
  * so a nested context (e.g. a dialog) can create its own bridge.
- * Call `popFormBridge()` when the nested context is destroyed.
+ * Call `popFormBridge(frame)` with the returned frame when the nested context is destroyed.
+ *
+ * @returns The frame the nested context owns.
  */
-export function pushFormBridge(): void {
-    AngularFormBridge.pushInstance();
+export function pushFormBridge(): FormBridgeFrame {
+    return AngularFormBridge.pushInstance();
 }
 
 /**
- * Destroys the current form bridge singleton and restores the
- * previous one from the stack (saved by `pushFormBridge()`).
+ * Destroys the nested context's form bridge and restores the one underneath (saved by
+ * `pushFormBridge()`). Passing the frame `pushFormBridge()` returned removes exactly that frame,
+ * even when another context is still stacked over it (#38303); with no frame, the top one goes.
+ *
+ * @param frame The frame `pushFormBridge()` returned to the closing context.
  */
-export function popFormBridge(): void {
-    AngularFormBridge.popInstance();
+export function popFormBridge(frame?: FormBridgeFrame): void {
+    AngularFormBridge.popInstance(frame);
 }

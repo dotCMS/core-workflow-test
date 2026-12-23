@@ -5,6 +5,7 @@ import {
     ChangeDetectionStrategy,
     Component,
     DestroyRef,
+    Injector,
     OnInit,
     computed,
     inject,
@@ -13,7 +14,7 @@ import {
 import { takeUntilDestroyed } from '@angular/core/rxjs-interop';
 import { FormsModule } from '@angular/forms';
 
-import { ConfirmationService } from 'primeng/api';
+import { ConfirmationService, MessageService } from 'primeng/api';
 import { ButtonModule } from 'primeng/button';
 import { ConfirmDialogModule } from 'primeng/confirmdialog';
 import { DynamicDialogRef } from 'primeng/dynamicdialog';
@@ -23,6 +24,7 @@ import { InputTextModule } from 'primeng/inputtext';
 import { SkeletonModule } from 'primeng/skeleton';
 import { TableModule } from 'primeng/table';
 import { TagModule } from 'primeng/tag';
+import { ToastModule } from 'primeng/toast';
 import { TooltipModule } from 'primeng/tooltip';
 
 import {
@@ -41,7 +43,8 @@ import {
 
 import { DotPushPublishFormComponent } from '@components/_common/forms/dot-push-publish-form/dot-push-publish-form.component';
 import {
-    DotContentletEditUrlService,
+    DotContentChangeService,
+    DotContentEditor,
     DotCurrentUserService,
     DotGlobalMessageService,
     DotHttpErrorManagerService,
@@ -50,25 +53,21 @@ import {
 } from '@dotcms/data-access';
 import {
     BundleAssetView,
-    DotCMSContentlet,
     DotPushPublishData,
     DotPushPublishDialogData,
     PushBundleForm,
     PushBundleOperation
 } from '@dotcms/dotcms-models';
-import {
-    DotCopyButtonComponent,
-    DotEmptyContainerComponent,
-    DotMessagePipe,
-    PrincipalConfiguration
-} from '@dotcms/ui';
+import { DotEditContentOpenerService } from '@dotcms/edit-content';
+import { DotCopyButtonComponent, DotMessagePipe } from '@dotcms/ui';
 import { getDownloadLink } from '@dotcms/utils';
 
 import {
     DotDownloadBundleFormComponent,
     DotDownloadBundleFormValue
 } from '../../components/dot-download-bundle-form/dot-download-bundle-form.component';
-import { groupContentletAssetsByType } from '../../util/asset-groups.util';
+import { injectAssetRowFocusReturn } from '../../util/asset-row-focus.util';
+import { isEditableContentlet } from '../../util/editable-asset.util';
 
 type LoadStatus = 'init' | 'loading' | 'loaded' | 'error';
 
@@ -77,25 +76,31 @@ interface BundleRow {
     name: string;
 }
 
+interface EmptyStateConfig {
+    icon: string;
+    messageKey: string;
+}
+
 /** Map asset `type` string (lowercase, comes from `PusheableAsset.getType()`)
- * to a PrimeIcon. Unknown types fall back to a generic file icon. */
+ * to a Material Symbols Rounded ligature name. Unknown types fall back to a
+ * generic file icon. Rendered via `<span class="material-symbols-rounded">`. */
 const TYPE_ICONS: Record<string, string> = {
-    contentlet: 'pi pi-file',
-    contenttype: 'pi pi-box',
-    template: 'pi pi-window-maximize',
-    containers: 'pi pi-th-large',
-    folder: 'pi pi-folder',
-    host: 'pi pi-globe',
-    category: 'pi pi-tag',
-    links: 'pi pi-link',
-    workflow: 'pi pi-cog',
-    language: 'pi pi-language',
-    rule: 'pi pi-shield',
-    user: 'pi pi-user',
-    osgi: 'pi pi-box',
-    relationship: 'pi pi-share-alt',
-    experiment: 'pi pi-chart-bar',
-    variant: 'pi pi-clone'
+    contentlet: 'description',
+    contenttype: 'inventory_2',
+    template: 'open_in_new',
+    containers: 'grid_view',
+    folder: 'folder',
+    host: 'public',
+    category: 'sell',
+    links: 'link',
+    workflow: 'settings',
+    language: 'translate',
+    rule: 'shield',
+    user: 'person',
+    osgi: 'inventory_2',
+    relationship: 'share',
+    experiment: 'bar_chart',
+    variant: 'file_copy'
 };
 
 const BUNDLES_PER_PAGE = 6;
@@ -121,10 +126,10 @@ const ASSETS_PER_PAGE = 10;
         SkeletonModule,
         TableModule,
         TagModule,
+        ToastModule,
         TooltipModule,
         DotCopyButtonComponent,
         DotDownloadBundleFormComponent,
-        DotEmptyContainerComponent,
         DotMessagePipe,
         DotPushPublishFormComponent
     ],
@@ -134,7 +139,11 @@ const ASSETS_PER_PAGE = 10;
     // to component-provide it (the legacy DotPushPublishDialogComponent did,
     // but that's a stateless HttpClient wrapper so the per-instance copy was
     // redundant).
-    providers: [ConfirmationService],
+    //
+    // MessageService: an asset row opens the side panel under this dialog's injector, and its
+    // editor needs PrimeNG's MessageService. The admin root provides none (one there would hide the
+    // page editor's), so the panel toasts through this one, in this template (#38303).
+    providers: [ConfirmationService, MessageService],
     templateUrl: './dot-publishing-queue-select-bundle-dialog.component.html',
     changeDetection: ChangeDetectionStrategy.OnPush,
     host: { class: 'flex h-full min-h-0 flex-col' }
@@ -146,7 +155,10 @@ export class DotPublishingQueueSelectBundleDialogComponent implements OnInit {
     readonly #confirmationService = inject(ConfirmationService);
     readonly #dotMessageService = inject(DotMessageService);
     readonly #destroyRef = inject(DestroyRef);
-    readonly #editUrlService = inject(DotContentletEditUrlService);
+    readonly #contentChanges = inject(DotContentChangeService);
+    readonly #opener = inject(DotEditContentOpenerService);
+    /** The dialog's injector: a panel a row opens closes with the dialog. */
+    readonly #injector = inject(Injector);
     readonly #globalMessage = inject(DotGlobalMessageService);
     readonly #dialogRef = inject(DynamicDialogRef, { optional: true });
 
@@ -171,16 +183,21 @@ export class DotPublishingQueueSelectBundleDialogComponent implements OnInit {
     readonly $assets = signal<BundleAssetView[]>([]);
     readonly $assetsStatus = signal<LoadStatus>('init');
     readonly $assetsPage = signal(1);
-    /** Per-asset edit URLs resolved by `DotContentletEditUrlService` after each
-     * asset load. Only contentlet rows get an entry — non-contentlet types are
-     * rendered as plain text. Resolution is async (one metadata fetch per
-     * content type, cached app-wide by the service). */
-    readonly $assetEditUrls = signal<Map<string, string>>(new Map());
+
+    /** Puts focus back on a row once the assets have reloaded after its panel closed (FR-039). */
+    readonly #focusRowAfterReload = injectAssetRowFocusReturn(
+        computed(() => this.$assetsStatus() !== 'loading')
+    );
 
     readonly assetsPerPage = ASSETS_PER_PAGE;
 
-    readonly bundlesSkeleton = Array.from({ length: 6 });
-    readonly assetsSkeleton = Array.from({ length: 6 });
+    /** Stable per-row keys — PrimeNG's `dataKey` skips `undefined` slots. */
+    readonly bundlesSkeleton = Array.from({ length: 6 }, (_, i) => ({
+        id: `__skel_${i}`
+    }));
+    readonly assetsSkeleton = Array.from({ length: 6 }, (_, i) => ({
+        asset: `__skel_${i}`
+    }));
 
     /** `table-layout: fixed` + `width: 100%` so column widths are driven by the
      * `<col>`/header widths instead of by cell content. Without this, a long
@@ -267,53 +284,33 @@ export class DotPublishingQueueSelectBundleDialogComponent implements OnInit {
 
     readonly $assetsTotal = computed(() => this.$assets().length);
 
-    /** Empty-state configuration for the bundles pane. Splits the "no results"
-     * copy between "nothing exists yet" and "search returned nothing" so the
-     * user gets the right cue for what to do next. */
-    readonly $bundlesEmptyConfig = computed<PrincipalConfiguration>(() => {
+    /** Empty-state config for the bundles pane. Splits "nothing saved yet" from
+     * "search returned nothing" so the icon + copy guide the user's next move. */
+    readonly $bundlesEmptyConfig = computed<EmptyStateConfig>(() => {
         const hasSearch = this.$bundleSearch().trim().length > 0;
         return hasSearch
             ? {
-                  icon: 'pi-search',
-                  title: this.#dotMessageService.get(
-                      'publishing-queue.select-bundle.empty.search.title'
-                  ),
-                  subtitle: this.#dotMessageService.get(
-                      'publishing-queue.select-bundle.empty.search.subtitle'
-                  )
+                  icon: 'search_off',
+                  messageKey: 'publishing-queue.select-bundle.empty.search'
               }
             : {
-                  icon: 'pi-inbox',
-                  title: this.#dotMessageService.get('publishing-queue.select-bundle.empty.title'),
-                  subtitle: this.#dotMessageService.get(
-                      'publishing-queue.select-bundle.empty.subtitle'
-                  )
+                  icon: 'inbox',
+                  messageKey: 'publishing-queue.select-bundle.empty'
               };
     });
 
-    /** Empty-state configuration for the assets pane. Distinguishes "no bundle
-     * picked yet" (guide the user toward the left list) from "picked bundle is
-     * empty" (tell them where to add content). */
-    readonly $assetsEmptyConfig = computed<PrincipalConfiguration>(() => {
+    /** Empty-state config for the assets pane. Distinguishes "no bundle picked
+     * yet" (steer the user to the left list) from "picked bundle is empty". */
+    readonly $assetsEmptyConfig = computed<EmptyStateConfig>(() => {
         const hasActive = this.$activeBundleId() !== null;
         return hasActive
             ? {
-                  icon: 'pi-box',
-                  title: this.#dotMessageService.get(
-                      'publishing-queue.select-bundle.asset-empty.title'
-                  ),
-                  subtitle: this.#dotMessageService.get(
-                      'publishing-queue.select-bundle.asset-empty.subtitle'
-                  )
+                  icon: 'inventory_2',
+                  messageKey: 'publishing-queue.select-bundle.asset-empty'
               }
             : {
-                  icon: 'pi-hand-point-left',
-                  title: this.#dotMessageService.get(
-                      'publishing-queue.select-bundle.no-active.title'
-                  ),
-                  subtitle: this.#dotMessageService.get(
-                      'publishing-queue.select-bundle.no-active.subtitle'
-                  )
+                  icon: 'search_off',
+                  messageKey: 'publishing-queue.select-bundle.no-active'
               };
     });
 
@@ -327,6 +324,16 @@ export class DotPublishingQueueSelectBundleDialogComponent implements OnInit {
                 this.$bundlesPage.set(1);
                 this.#loadBundles();
             });
+
+        // Every save and delete in a side panel, at any depth, reloads the active bundle's assets:
+        // content saved from a relationship inside the panel a row opened may be in it (T174).
+        this.#contentChanges.edits$.pipe(takeUntilDestroyed(this.#destroyRef)).subscribe(() => {
+            const bundleId = this.$activeBundleId();
+
+            if (bundleId) {
+                this.#loadAssets(bundleId);
+            }
+        });
 
         this.#currentUserService
             .getCurrentUser()
@@ -403,7 +410,7 @@ export class DotPublishingQueueSelectBundleDialogComponent implements OnInit {
     }
 
     typeIcon(type: string): string {
-        return TYPE_ICONS[(type ?? '').toLowerCase()] ?? 'pi pi-file';
+        return TYPE_ICONS[(type ?? '').toLowerCase()] ?? 'description';
     }
 
     onRemoveAsset(asset: BundleAssetView): void {
@@ -419,9 +426,8 @@ export class DotPublishingQueueSelectBundleDialogComponent implements OnInit {
                 'publishing-queue.asset-list.remove-confirm.message',
                 asset.title || asset.asset
             ),
-            acceptLabel: this.#dotMessageService.get('publishing-queue.remove'),
+            acceptLabel: this.#dotMessageService.get('publishing-queue.delete'),
             rejectLabel: this.#dotMessageService.get('publishing-queue.cancel'),
-            acceptButtonStyleClass: 'p-button-danger',
             rejectButtonStyleClass: 'p-button-text',
             defaultFocus: 'reject',
             closable: true,
@@ -449,12 +455,14 @@ export class DotPublishingQueueSelectBundleDialogComponent implements OnInit {
         }
         this.$validationWarningKey.set(null);
         this.#confirmationService.confirm({
-            header: this.#dotMessageService.get('publishing-queue.delete.confirm.header'),
+            header: this.#dotMessageService.get(
+                'publishing-queue.select-bundle.remove.confirm.header'
+            ),
             message: this.#dotMessageService.get(
                 'publishing-queue.select-bundle.remove.confirm.message',
                 String(ids.length)
             ),
-            acceptLabel: this.#dotMessageService.get('publishing-queue.history.kebab.delete'),
+            acceptLabel: this.#dotMessageService.get('publishing-queue.remove'),
             rejectLabel: this.#dotMessageService.get('publishing-queue.cancel'),
             acceptButtonStyleClass: 'p-button-primary',
             rejectButtonStyleClass: 'p-button-text',
@@ -694,8 +702,8 @@ export class DotPublishingQueueSelectBundleDialogComponent implements OnInit {
     }
 
     #loadAssets(bundleId: string): void {
+        this.$assets.set([]);
         this.$assetsStatus.set('loading');
-        this.$assetEditUrls.set(new Map());
         this.#publishingService
             .getBundleAssets(bundleId)
             .pipe(
@@ -714,72 +722,52 @@ export class DotPublishingQueueSelectBundleDialogComponent implements OnInit {
             .subscribe((assets) => {
                 this.$assets.set(assets);
                 this.$assetsStatus.set('loaded');
-                this.#resolveAssetEditUrls(assets);
             });
     }
 
-    /** Resolves the edit URL for each contentlet asset. Non-contentlet types
-     * (templates, languages, containers, etc.) are skipped — the row renders as
-     * plain text.
+    /** Template helper: only contentlet rows open, so only they get the pointer cursor. */
+    protected readonly isEditableContentlet = isEditableContentlet;
+
+    /**
+     * Opens a contentlet row in the side panel over this dialog, in whichever editor its type uses
+     * (#38303, R12). A save or a delete reloads the bundle's assets through the content change
+     * notification (T174). The close reloads them again only after the legacy editor, whose
+     * workflow actions report nothing (FR-017), and puts focus back on the row once they have
+     * rendered (FR-039). Other rows do nothing.
      *
-     * Assets are grouped by content type so the underlying service is called
-     * once per distinct content type instead of once per asset. The service
-     * caches the editor flag per type, so the first call primes the cache; the
-     * remaining calls in the same group hit the cache and emit synchronously.
-     * A bundle with 200 contentlets of 4 types costs 4 HTTP requests, not 200.
-     *
-     * `baseType` is not available from `/api/bundle/{id}/assets`, so HTML pages
-     * won't get the dedicated page editor route — they get the contentlet
-     * editor URL instead (acceptable; the user can navigate to the visual
-     * editor from there).
+     * @param asset The clicked row.
      */
-    #resolveAssetEditUrls(assets: BundleAssetView[]): void {
-        const groups = groupContentletAssetsByType(assets);
-
-        for (const [contentType, group] of groups) {
-            // Prime the per-type cache with the first asset. Subsequent calls
-            // in the same group hit the cache and emit synchronously — no
-            // additional HTTP. `forkJoin` waits for all group resolutions
-            // before writing back atomically.
-            const perAsset$ = group.map((asset) =>
-                this.#editUrlService
-                    .resolveEditUrl({ inode: asset.inode, contentType } as DotCMSContentlet)
-                    .pipe(
-                        take(1),
-                        catchError(() => of('')),
-                        map((url) => [asset.asset, url] as const)
-                    )
-            );
-
-            forkJoin(perAsset$).subscribe((entries) => {
-                this.$assetEditUrls.update((prev) => {
-                    const next = new Map(prev);
-                    for (const [key, url] of entries) {
-                        if (url) {
-                            next.set(key, url);
-                        }
-                    }
-                    return next;
-                });
-            });
-        }
-    }
-
-    /** Template helper. Returns the edit URL for an asset if it's a linkable type
-     * and the URL has been resolved, otherwise `null` (render as plain text). */
-    editUrlFor(asset: BundleAssetView): string | null {
-        return this.$assetEditUrls().get(asset.asset) ?? null;
-    }
-
-    /** Row click handler for the asset table. Opens the asset's editor in a
-     * new tab when an edit URL is resolved (matches the prior anchor's
-     * `target="_blank"` so the dialog stays in context). No-op for assets
-     * that don't have a resolved URL (e.g. non-contentlet types). */
     onSelectAssetRow(asset: BundleAssetView): void {
-        const url = this.editUrlFor(asset);
-        if (url) {
-            window.open(url, '_blank', 'noopener');
+        const bundleId = this.$activeBundleId();
+
+        if (!isEditableContentlet(asset) || !bundleId) {
+            return;
         }
+
+        let editor: DotContentEditor | null = null;
+
+        this.#opener.open(
+            {
+                mode: 'edit',
+                inode: asset.inode,
+                // The variable: the opener looks the type up by it to choose the editor.
+                contentType: asset.content_type_variable,
+                portletId: 'publishing-queue'
+            },
+            {
+                injector: this.#injector,
+                editorResolved: (resolved) => (editor = resolved),
+                closed: () => {
+                    if (editor !== 'new') {
+                        this.#loadAssets(bundleId);
+                    }
+
+                    this.#focusRowAfterReload(asset.asset);
+                },
+                // In the portlet's URL: on load the portlet reopens the panel over the list (#38303).
+                url: {}
+            }
+        );
     }
 }
 

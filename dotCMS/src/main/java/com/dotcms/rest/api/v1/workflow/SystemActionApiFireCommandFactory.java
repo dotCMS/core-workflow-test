@@ -26,9 +26,11 @@ import static com.dotmarketing.portlets.workflows.business.WorkflowAPI.SystemAct
 import static com.dotmarketing.portlets.workflows.business.WorkflowAPI.SystemAction.DELETE;
 import static com.dotmarketing.portlets.workflows.business.WorkflowAPI.SystemAction.DESTROY;
 import static com.dotmarketing.portlets.workflows.business.WorkflowAPI.SystemAction.EDIT;
+import static com.dotmarketing.portlets.workflows.business.WorkflowAPI.SystemAction.LOCK;
 import static com.dotmarketing.portlets.workflows.business.WorkflowAPI.SystemAction.NEW;
 import static com.dotmarketing.portlets.workflows.business.WorkflowAPI.SystemAction.PUBLISH;
 import static com.dotmarketing.portlets.workflows.business.WorkflowAPI.SystemAction.UNARCHIVE;
+import static com.dotmarketing.portlets.workflows.business.WorkflowAPI.SystemAction.UNLOCK;
 import static com.dotmarketing.portlets.workflows.business.WorkflowAPI.SystemAction.UNPUBLISH;
 
 /**
@@ -72,6 +74,10 @@ public class SystemActionApiFireCommandFactory {
         this.commandMap.put(UNARCHIVE, new UnArchiveSystemActionApiFireCommandImpl());
         this.commandMap.put(DELETE,    new DeleteSystemActionApiFireCommandImpl());
         this.commandMap.put(DESTROY,   new DestroySystemActionApiFireCommandImpl());
+        // Deliberately absent from `systemActionHasActionletHandlerMap`: locking is not a workflow
+        // transition, so there is no actionlet to look for and these commands always win.
+        this.commandMap.put(LOCK,      new LockSystemActionApiFireCommandImpl());
+        this.commandMap.put(UNLOCK,    new UnlockSystemActionApiFireCommandImpl());
     }
 
     private boolean hasPublishValid (final Tuple2<WorkflowAction, Boolean> params) {
@@ -170,7 +176,7 @@ public class SystemActionApiFireCommandFactory {
         public Contentlet fire(final Contentlet contentlet, final boolean needSave, final ContentletDependencies dependencies)
                 throws DotDataException, DotSecurityException {
 
-            Logger.info(this, "The contentlet : " + contentlet.getTitle()
+            Logger.debug(this, "The contentlet : " + contentlet.getTitle()
                     + ", was fired by default action: " + dependencies.getWorkflowActionId() +
                     ", however this action has not any save content actionlet, so the checkin is being triggered as part of the request");
 
@@ -205,7 +211,7 @@ public class SystemActionApiFireCommandFactory {
         public Contentlet fire(final Contentlet contentlet, final boolean needSave, final ContentletDependencies dependencies)
                 throws DotDataException, DotSecurityException {
 
-            Logger.info(this, String.format("Contentlet '%s' was fired by Default Action ID '%s'" +
+            Logger.debug(this, String.format("Contentlet '%s' was fired by Default Action ID '%s'" +
                     ". However, it doesn't have any 'Publish content' actionlet, so the Publish API call is being triggered as part of the request", contentlet.getTitle(), dependencies.getWorkflowActionId()));
 
             final String actionId       = UtilMethods.isSet(dependencies.getWorkflowActionId())?
@@ -229,7 +235,7 @@ public class SystemActionApiFireCommandFactory {
                 return firePublishWithSave(contentlet, dependencies, actionId, user);
             }
 
-            Logger.info(this, "The contentlet : " + contentlet.getTitle()
+            Logger.debug(this, "The contentlet : " + contentlet.getTitle()
                     + ", on the action id: " + actionId +
                     ", will do a publish");
 
@@ -249,13 +255,13 @@ public class SystemActionApiFireCommandFactory {
             // we do not want auto assign this checkin
             if (!hasPublishActionlet) {
 
-                Logger.info(this, "The contentlet : " + contentlet.getTitle()
+                Logger.debug(this, "The contentlet : " + contentlet.getTitle()
                         + ", on the action id: " + actionId +
                         ", does not have publish, and has changes, so a checkin will be fired without assign to any step");
                 contentlet.setBoolProperty(disableWorkflow, true);
             }
 
-            Logger.info(this, "The contentlet : " + contentlet.getTitle() + ", will do a checkin");
+            Logger.debug(this, "The contentlet : " + contentlet.getTitle() + ", will do a checkin");
             final Contentlet checkoutContentlet = new SaveContentActionlet()
                     .checkout(contentlet, dependencies.getModUser());
             final Contentlet checkinContentlet = contentletAPI.checkin(checkoutContentlet, dependencies); 
@@ -270,7 +276,7 @@ public class SystemActionApiFireCommandFactory {
                     checkinContentlet.setActionId(actionId);
                 }
 
-                Logger.info(this, "The contentlet : " + contentlet.getTitle()
+                Logger.debug(this, "The contentlet : " + contentlet.getTitle()
                         + ", on the action id: " + actionId +
                         ", was checkin but does not have publish, so a publish will be fired (could autoassign if needed)");
 
@@ -293,7 +299,7 @@ public class SystemActionApiFireCommandFactory {
         public Contentlet fire(final Contentlet contentlet, final boolean needSave, final ContentletDependencies dependencies)
                 throws DotDataException, DotSecurityException {
 
-            Logger.info(this, "The contentlet : " + contentlet.getTitle()
+            Logger.debug(this, "The contentlet : " + contentlet.getTitle()
                     + ", was fired by default action: " + dependencies.getWorkflowActionId() +
                     ", however this action has not any unpublish content actionlet, so the unpublish api call is being triggered as part of the request");
 
@@ -318,7 +324,7 @@ public class SystemActionApiFireCommandFactory {
                 return fireUnPublishWithSave(contentlet, dependencies, actionId, user);
             }
 
-            Logger.info(this, "The contentlet : " + contentlet.getTitle()
+            Logger.debug(this, "The contentlet : " + contentlet.getTitle()
                     + ", on the action id: " + actionId +
                     ", will do an unpublish");
 
@@ -338,13 +344,13 @@ public class SystemActionApiFireCommandFactory {
             // we do not want auto assign this checkin
             if (!hasUnpublishActionlet) {
 
-                Logger.info(this, "The contentlet : " + contentlet.getTitle()
+                Logger.debug(this, "The contentlet : " + contentlet.getTitle()
                         + ", on the action id: " + actionId +
                         ", does not have unpublish, and has changes, so a checkin will be fired without assign to any step");
                 contentlet.setBoolProperty(disableWorkflow, true);
             }
 
-            Logger.info(this, "The contentlet : " + contentlet.getTitle() + ", will do a checkin");
+            Logger.debug(this, "The contentlet : " + contentlet.getTitle() + ", will do a checkin");
             final Contentlet checkoutContentlet = new SaveContentActionlet()
                     .checkout(contentlet, dependencies.getModUser());
             final Contentlet checkinContentlet = contentletAPI.checkin(checkoutContentlet, dependencies);
@@ -359,7 +365,7 @@ public class SystemActionApiFireCommandFactory {
                     checkinContentlet.setActionId(actionId);
                 }
 
-                Logger.info(this, "The contentlet : " + contentlet.getTitle()
+                Logger.debug(this, "The contentlet : " + contentlet.getTitle()
                         + ", on the action id: " + actionId +
                         ", was checkin but does not have unpublish, so a unpublish will be fired (could autoassign if needed)");
 
@@ -382,7 +388,7 @@ public class SystemActionApiFireCommandFactory {
         public Contentlet fire(final Contentlet contentlet, final boolean needSave, final ContentletDependencies dependencies)
                 throws DotDataException, DotSecurityException {
 
-            Logger.info(this, "The contentlet : " + contentlet.getTitle()
+            Logger.debug(this, "The contentlet : " + contentlet.getTitle()
                     + ", was fired by default action: " + dependencies.getWorkflowActionId() +
                     ", however this action has not any archive content actionlet, so the archive api call is being triggered as part of the request");
 
@@ -407,7 +413,7 @@ public class SystemActionApiFireCommandFactory {
                 return fireArchiveWithSave(contentlet, dependencies, actionId, user);
             }
 
-            Logger.info(this, "The contentlet : " + contentlet.getTitle()
+            Logger.debug(this, "The contentlet : " + contentlet.getTitle()
                     + ", on the action id: " + actionId +
                     ", will do an archive");
 
@@ -428,13 +434,13 @@ public class SystemActionApiFireCommandFactory {
         // we do not want auto assign this checkin
         if (!hasArchiveActionlet) {
 
-            Logger.info(this, "The contentlet : " + contentlet.getTitle()
+            Logger.debug(this, "The contentlet : " + contentlet.getTitle()
                     + ", on the action id: " + actionId +
                     ", does not have archive, and has changes, so a checkin will be fired without assign to any step");
             contentlet.setBoolProperty(disableWorkflow, true);
         }
 
-        Logger.info(this, "The contentlet : " + contentlet.getTitle() + ", will do a checkin");
+        Logger.debug(this, "The contentlet : " + contentlet.getTitle() + ", will do a checkin");
         final Contentlet checkoutContentlet = new SaveContentActionlet()
                 .checkout(contentlet, dependencies.getModUser());
         final Contentlet checkinContentlet = contentletAPI.checkin(checkoutContentlet, dependencies);
@@ -449,7 +455,7 @@ public class SystemActionApiFireCommandFactory {
                 checkinContentlet.setActionId(actionId);
             }
 
-            Logger.info(this, "The contentlet : " + contentlet.getTitle()
+            Logger.debug(this, "The contentlet : " + contentlet.getTitle()
                     + ", on the action id: " + actionId +
                     ", was checkin but does not have archive, so an archive will be fired (could autoassign if needed)");
 
@@ -472,7 +478,7 @@ public class SystemActionApiFireCommandFactory {
         public Contentlet fire(final Contentlet contentlet, final boolean needSave, final ContentletDependencies dependencies)
                 throws DotDataException, DotSecurityException {
 
-            Logger.info(this, "The contentlet : " + contentlet.getTitle()
+            Logger.debug(this, "The contentlet : " + contentlet.getTitle()
                     + ", was fired by default action: " + dependencies.getWorkflowActionId() +
                     ", however this action has not any unarchive content actionlet, so the unarchive api call is being triggered as part of the request");
 
@@ -497,7 +503,7 @@ public class SystemActionApiFireCommandFactory {
                 return fireUnarchiveWithSave(contentlet, dependencies, actionId, user);
             }
 
-            Logger.info(this, "The contentlet : " + contentlet.getTitle()
+            Logger.debug(this, "The contentlet : " + contentlet.getTitle()
                     + ", on the action id: " + actionId +
                     ", will do an unarchive");
 
@@ -521,7 +527,7 @@ public class SystemActionApiFireCommandFactory {
 
         if (!hasUnarchiveActionlet) {
 
-            Logger.info(this, "The contentlet : " + contentlet.getTitle()
+            Logger.debug(this, "The contentlet : " + contentlet.getTitle()
                     + ", on the action id: " + actionId +
                     ", does not have unarchive, so an unarchive will be fired (could autoassign if needed)");
 
@@ -532,7 +538,7 @@ public class SystemActionApiFireCommandFactory {
             workflowAPI.fireContentWorkflow(contentlet, dependencies);
         }
 
-        Logger.info(this, "The contentlet : " + contentlet.getTitle() + " has been unarchive, will do a checkin to save the body");
+        Logger.debug(this, "The contentlet : " + contentlet.getTitle() + " has been unarchive, will do a checkin to save the body");
 
         // the contentlet is already unarchive, now we can do a save but not need to run a workflow.
         contentlet.setBoolProperty(disableWorkflow, true);
@@ -553,7 +559,7 @@ public class SystemActionApiFireCommandFactory {
         public Contentlet fire(final Contentlet contentlet, final boolean needSave, final ContentletDependencies dependencies)
                 throws DotDataException, DotSecurityException {
 
-            Logger.info(this, "The contentlet : " + contentlet.getTitle()
+            Logger.debug(this, "The contentlet : " + contentlet.getTitle()
                     + ", was fired by default action: " + dependencies.getWorkflowActionId() +
                     ", however this action has not any delete content actionlet, so the delete api call is being triggered as part of the request");
 
@@ -573,7 +579,7 @@ public class SystemActionApiFireCommandFactory {
                 contentlet.setStringProperty(Contentlet.WORKFLOW_ASSIGN_KEY, dependencies.getWorkflowAssignKey());
             }
 
-            Logger.info(this, "The contentlet : " + contentlet.getTitle()
+            Logger.debug(this, "The contentlet : " + contentlet.getTitle()
                     + ", on the action id: " + actionId +
                     ", will do an delete");
 
@@ -595,7 +601,7 @@ public class SystemActionApiFireCommandFactory {
         public Contentlet fire(final Contentlet contentlet, final boolean needSave, final ContentletDependencies dependencies)
                 throws DotDataException, DotSecurityException {
 
-            Logger.info(this, "The contentlet : " + contentlet.getTitle()
+            Logger.debug(this, "The contentlet : " + contentlet.getTitle()
                     + ", was fired by default action: " + dependencies.getWorkflowActionId() +
                     ", however this action has not any destroy content actionlet, so the delete api call is being triggered as part of the request");
 
@@ -615,11 +621,79 @@ public class SystemActionApiFireCommandFactory {
                 contentlet.setStringProperty(Contentlet.WORKFLOW_ASSIGN_KEY, dependencies.getWorkflowAssignKey());
             }
 
-            Logger.info(this, "The contentlet : " + contentlet.getTitle()
+            Logger.debug(this, "The contentlet : " + contentlet.getTitle()
                     + ", on the action id: " + actionId +
                     ", will do an destroy");
 
             contentletAPI.destroy(contentlet, user, dependencies.isRespectAnonymousPermissions());
+
+            return contentlet;
+        }
+    }
+
+    //////////////////////////////
+
+    /**
+     * Implements a {@link SystemActionApiFireCommand} that locks the contentlet, covering the
+     * {@link com.dotmarketing.portlets.workflows.business.WorkflowAPI.SystemAction#LOCK} system
+     * action.
+     *
+     * <p>Unlike the commands above this is not a fallback for a missing actionlet — it is the only
+     * implementation. A lock is per-user state on the version info, not a step transition, so there
+     * is no workflow action to defer to and nothing to save: {@code needSave} is ignored, and body
+     * fields sent alongside a LOCK are not persisted.</p>
+     *
+     * <p>{@link com.dotmarketing.portlets.contentlet.business.ContentletAPI#lock} enforces
+     * permission itself: it delegates to {@code canLock}, which requires EDIT on the contentlet or
+     * its content type and refuses a lock already held by somebody else. Locking content the caller
+     * already holds is a no-op, so re-firing over a stale selection is harmless.</p>
+     */
+    private class LockSystemActionApiFireCommandImpl implements SystemActionApiFireCommand {
+
+        @WrapInTransaction
+        @Override
+        public Contentlet fire(final Contentlet contentlet, final boolean needSave,
+                final ContentletDependencies dependencies)
+                throws DotDataException, DotSecurityException {
+
+            final User user = dependencies.getModUser();
+
+            Logger.debug(this, () -> "The contentlet: " + contentlet.getIdentifier()
+                    + ", will be locked for the user: " + user.getUserId());
+
+            contentletAPI.lock(contentlet, user, dependencies.isRespectAnonymousPermissions());
+
+            return contentlet;
+        }
+    }
+
+    //////////////////////////////
+
+    /**
+     * Implements a {@link SystemActionApiFireCommand} that unlocks the contentlet, covering the
+     * {@link com.dotmarketing.portlets.workflows.business.WorkflowAPI.SystemAction#UNLOCK} system
+     * action.
+     *
+     * <p>{@link com.dotmarketing.portlets.contentlet.business.ContentletAPI#unlock} also goes
+     * through {@code canLock}, so releasing a lock held by another user throws unless the caller
+     * holds the CMS Administrator role. Over a collection that surfaces as a per-item failure in
+     * the response summary rather than a rejected batch, which is what lets a mixed selection
+     * partially succeed.</p>
+     */
+    private class UnlockSystemActionApiFireCommandImpl implements SystemActionApiFireCommand {
+
+        @WrapInTransaction
+        @Override
+        public Contentlet fire(final Contentlet contentlet, final boolean needSave,
+                final ContentletDependencies dependencies)
+                throws DotDataException, DotSecurityException {
+
+            final User user = dependencies.getModUser();
+
+            Logger.debug(this, () -> "The contentlet: " + contentlet.getIdentifier()
+                    + ", will be unlocked by the user: " + user.getUserId());
+
+            contentletAPI.unlock(contentlet, user, dependencies.isRespectAnonymousPermissions());
 
             return contentlet;
         }

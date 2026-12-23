@@ -22,6 +22,7 @@ import com.dotcms.rest.exception.mapper.ExceptionMapperUtil;
 import com.dotmarketing.business.APILocator;
 import com.dotmarketing.business.DotStateException;
 import com.dotmarketing.exception.DotDataException;
+import com.dotmarketing.exception.DotDataValidationException;
 import com.dotmarketing.exception.DotSecurityException;
 import com.dotmarketing.util.UtilMethods;
 import com.liferay.portal.model.User;
@@ -44,6 +45,7 @@ import javax.ws.rs.core.Response;
 import org.glassfish.jersey.server.JSONP;
 import io.swagger.v3.oas.annotations.Operation;
 import io.swagger.v3.oas.annotations.Parameter;
+import io.swagger.v3.oas.annotations.media.ArraySchema;
 import io.swagger.v3.oas.annotations.media.Content;
 import io.swagger.v3.oas.annotations.media.Schema;
 import io.swagger.v3.oas.annotations.parameters.RequestBody;
@@ -75,6 +77,11 @@ public class FieldResource implements Serializable {
 	private static final long serialVersionUID = 1L;
 
 
+	/**
+	 * Saves a list of fields on a content type and returns the content type's full field list.
+	 * A field the save rejects as invalid, such as a Multi-Select or Checkbox option value that
+	 * contains a comma, is answered with 400 Bad Request instead of 500.
+	 */
 	@Operation(
 		operationId = "updateContentTypeFieldsV1",
 		summary = "Update content type fields (deprecated)",
@@ -105,9 +112,10 @@ public class FieldResource implements Serializable {
 	@Produces({ MediaType.APPLICATION_JSON })
 	public Response updateFields(@Parameter(description = "Content type ID", required = true)
 								 @PathParam("typeId") final String typeId, 
-								 @RequestBody(description = "Fields JSON data", 
+								 @RequestBody(description = "Array of field objects to save on the content type.",
 											required = true,
-											content = @Content(schema = @Schema(implementation = String.class)))
+											content = @Content(
+													array = @ArraySchema(schema = @Schema(implementation = ContentTypeFieldView.class))))
 								 final String fieldsJson,
 								 @Context final HttpServletRequest req) throws DotDataException, DotSecurityException {
 
@@ -120,6 +128,9 @@ public class FieldResource implements Serializable {
 			final List<Field> fields = new JsonFieldTransformer(fieldsJson).asList();
 
 			for (final Field field : fields) {
+				fieldAPI.validateOptionValuesHaveNoComma(field, user);
+			}
+			for (final Field field : fields) {
 				fieldAPI.save(field, user);
 			}
 
@@ -128,6 +139,10 @@ public class FieldResource implements Serializable {
 		} catch (DotStateException e) {
 
 			response = ExceptionMapperUtil.createResponse(null, "Field is not valid ("+ e.getMessage() +")");
+
+		} catch (DotDataValidationException e) {
+
+			response = ExceptionMapperUtil.createResponse(e, Response.Status.BAD_REQUEST);
 
 		} catch (NotFoundInDbException e) {
 
@@ -143,6 +158,11 @@ public class FieldResource implements Serializable {
 		return response;
 	}
 
+	/**
+	 * Creates one field on the content type given in the path. A field the save rejects as
+	 * invalid, such as a Multi-Select or Checkbox option value that contains a comma, is answered
+	 * with 400 Bad Request instead of 500.
+	 */
 	@Operation(
 		operationId = "createContentTypeFieldV1",
 		summary = "Create content type field (deprecated)",
@@ -173,9 +193,16 @@ public class FieldResource implements Serializable {
 	@Produces({ MediaType.APPLICATION_JSON })
 	public Response createContentTypeField(@Parameter(description = "Content type ID", required = true)
 										   @PathParam("typeId") final String typeId, 
-										   @RequestBody(description = "Field JSON data", 
+										   @RequestBody(description = "A SINGLE field object to create on the content type. "
+												   + "The content type is the one in the path; `contentTypeId` in the body can be "
+												   + "omitted, and a different one is rejected with 400. "
+												   + "This endpoint creates exactly one field: if you pass a JSON array, only the "
+												   + "first element is saved (it returns 200 and silently drops the rest). To add "
+												   + "multiple fields at once, use PUT /api/v1/contenttype/{typeId}/fields (which takes "
+												   + "an array), or include them inline as the 'fields' array when creating the content "
+												   + "type via POST /api/v1/contenttype.",
 													  required = true,
-													  content = @Content(schema = @Schema(implementation = String.class)))
+													  content = @Content(schema = @Schema(implementation = ContentTypeFieldView.class)))
 										   final String fieldJson,
 										   @Context final HttpServletRequest req) throws DotDataException, DotSecurityException {
 
@@ -193,6 +220,8 @@ public class FieldResource implements Serializable {
 
 			} else {
 
+				field = ContentTypeHelper.getInstance().withContentTypeFromPath(field, typeId, user);
+				fapi.validateOptionValuesHaveNoComma(field, user);
 				field = fapi.save(field, user);
 
 				response = Response.ok(new ResponseEntityView<>(new JsonFieldTransformer(field).mapObject())).build();
@@ -200,6 +229,10 @@ public class FieldResource implements Serializable {
 		} catch (DotStateException e) {
 
 			response = ExceptionMapperUtil.createResponse(null, "Field is not valid ("+ e.getMessage() +")");
+
+		} catch (DotDataValidationException e) {
+
+			response = ExceptionMapperUtil.createResponse(e, Response.Status.BAD_REQUEST);
 
 		} catch (NotFoundInDbException e) {
 
@@ -383,6 +416,11 @@ public class FieldResource implements Serializable {
 	}
 
 
+	/**
+	 * Updates the field with the given id. A field the save rejects as invalid, such as a
+	 * Multi-Select or Checkbox option value that contains a comma, is answered with 400 Bad
+	 * Request instead of 500.
+	 */
 	@Operation(
 		operationId = "updateContentTypeFieldByIdV1",
 		summary = "Update content type field by ID (deprecated)",
@@ -440,6 +478,7 @@ public class FieldResource implements Serializable {
 
 				} else {
 
+					fapi.validateOptionValuesHaveNoComma(field, user);
 					field = fapi.save(field, user);
 
 					response = Response.ok(new ResponseEntityView<>(new JsonFieldTransformer(field).mapObject())).build();
@@ -448,6 +487,10 @@ public class FieldResource implements Serializable {
 		} catch (DotStateException e) {
 
 			response = ExceptionMapperUtil.createResponse(null, "Field is not valid ("+ e.getMessage() +")");
+
+		} catch (DotDataValidationException e) {
+
+			response = ExceptionMapperUtil.createResponse(e, Response.Status.BAD_REQUEST);
 
 		} catch (NotFoundInDbException e) {
 
@@ -464,6 +507,11 @@ public class FieldResource implements Serializable {
 		return response;
 	}
 
+	/**
+	 * Updates the field with the given variable name. A field the save rejects as invalid, such as
+	 * a Multi-Select or Checkbox option value that contains a comma, is answered with 400 Bad
+	 * Request instead of 500.
+	 */
 	@Operation(
 		operationId = "updateContentTypeFieldByVariableV1",
 		summary = "Update content type field by variable name (deprecated)",
@@ -521,6 +569,7 @@ public class FieldResource implements Serializable {
 
 				} else {
 
+					fapi.validateOptionValuesHaveNoComma(field, user);
 					field = fapi.save(field, user);
 
 					response = Response.ok(new ResponseEntityView<>(new JsonFieldTransformer(field).mapObject())).build();
@@ -529,6 +578,10 @@ public class FieldResource implements Serializable {
 		} catch (DotStateException e) {
 
 			response = ExceptionMapperUtil.createResponse(null, "Field is not valid ("+ e.getMessage() +")");
+
+		} catch (DotDataValidationException e) {
+
+			response = ExceptionMapperUtil.createResponse(e, Response.Status.BAD_REQUEST);
 
 		} catch (NotFoundInDbException e) {
 

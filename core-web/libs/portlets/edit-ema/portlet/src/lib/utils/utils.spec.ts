@@ -1,8 +1,15 @@
 import { CurrentUser } from '@dotcms/dotcms-js';
-import { DotContainer, DotDevice, DotExperiment, DotExperimentStatus } from '@dotcms/dotcms-models';
+import {
+    DotContainer,
+    DotDevice,
+    DotExperiment,
+    DotExperimentStatus,
+    EXPERIMENT_RETURN_PARAM
+} from '@dotcms/dotcms-models';
 import {
     DotCMSPage,
     DotCMSPageAssetContainers,
+    DotCMSURLContentMap,
     DotCMSViewAsPersona,
     UVE_MODE
 } from '@dotcms/types';
@@ -25,18 +32,37 @@ import {
     compareUrlPaths,
     createFullURL,
     getDragItemData,
+    getLanguageChangePageParams,
     createReorderMenuURL,
+    createAddContentletUrl,
+    createTranslatePageUrl,
     getRequestHostName,
     getOrientation,
     normalizeQueryParams,
     convertUTCToLocalTime,
     escapeHtmlAttributeValue,
-    isSamePageNavigation
+    isSamePageNavigation,
+    isAssetPath,
+    isNavigableHref,
+    isPageSiteHost,
+    getPageOwnedParamKeys,
+    resolveClickedAnchor,
+    scrollIframeToFragment,
+    shouldNavigate,
+    pageRequestContext
 } from '.';
 
-import { DEFAULT_PERSONA, PERSONA_KEY } from '../shared/consts';
+import { DEFAULT_PERSONA, LAYOUT_URL, PERSONA_KEY } from '../shared/consts';
+import { CONTAINER_INSERT_ERROR } from '../shared/enums';
 import { dotPageContainerStructureMock } from '../shared/mocks';
-import { ContentletDragPayload, ContentTypeDragPayload } from '../shared/models';
+import {
+    ContainerPayload,
+    ContentletDragPayload,
+    ContentletPayload,
+    ContentTypeDragPayload,
+    DotPageAssetParams,
+    PageContainer
+} from '../shared/models';
 import { Orientation } from '../store/models';
 
 const generatePageAndUser = ({ locked, lockedBy, userId }) => ({
@@ -808,6 +834,244 @@ describe('utils functions', () => {
         });
     });
 
+    // #38575. A move is a delete from the origin container followed by an insert next to the
+    // contentlet the user dropped on (the pivot), the way the canvas places a moved contentlet.
+    describe('move a contentlet next to a pivot', () => {
+        /** Container A holds c1, c2 and c3; container B holds b1. */
+        const containerA = (): ContainerPayload => ({
+            identifier: 'container-a',
+            uuid: '1',
+            acceptTypes: '*',
+            maxContentlets: 25,
+            contentletsId: ['c1', 'c2', 'c3']
+        });
+
+        const containerB = (overrides: Partial<ContainerPayload> = {}): ContainerPayload => ({
+            identifier: 'container-b',
+            uuid: '1',
+            acceptTypes: '*',
+            maxContentlets: 25,
+            contentletsId: ['b1'],
+            ...overrides
+        });
+
+        const contentlet = (identifier: string): ContentletPayload => ({
+            identifier,
+            inode: `${identifier}-inode`,
+            title: identifier,
+            contentType: 'Banner'
+        });
+
+        /** The page's containers, as the store hands them out. */
+        const pageContainersOf = (...containers: ContainerPayload[]): PageContainer[] =>
+            containers.map(({ identifier, uuid, contentletsId }) => ({
+                identifier,
+                uuid,
+                contentletsId: [...(contentletsId ?? [])]
+            }));
+
+        /** Moves `id` out of `from` and drops it `position` the `pivot` in `to`. */
+        const move = ({
+            id,
+            from,
+            to,
+            pivot,
+            position,
+            pageContainers
+        }: {
+            id: string;
+            from: ContainerPayload;
+            to: ContainerPayload;
+            pivot: string;
+            position: 'before' | 'after';
+            pageContainers: PageContainer[];
+        }) => {
+            const removed = deleteContentletFromContainer({
+                pageContainers,
+                container: from,
+                contentlet: contentlet(id),
+                pageId: 'page-id',
+                language_id: '1'
+            });
+
+            return insertContentletInContainer({
+                pageContainers: removed.pageContainers,
+                container: to,
+                contentlet: contentlet(pivot),
+                position,
+                pageId: 'page-id',
+                language_id: '1',
+                newContentletId: id
+            });
+        };
+
+        /** The order of the contentlets of a container after a move. */
+        const orderOf = (
+            pageContainers: PageContainer[],
+            identifier: string
+        ): string[] | undefined =>
+            pageContainers.find((container) => container.identifier === identifier)?.contentletsId;
+
+        it('should not move it to the end of its container when it is dropped next to itself', () => {
+            const result = move({
+                id: 'c1',
+                from: containerA(),
+                to: containerA(),
+                pivot: 'c1',
+                position: 'after',
+                pageContainers: pageContainersOf(containerA())
+            });
+
+            // The pivot left with the delete. Nothing to place it next to, so nothing is placed.
+            expect(result.didInsert).toBe(false);
+            expect(orderOf(result.pageContainers, 'container-a')).toEqual(['c2', 'c3']);
+        });
+
+        // Review of #38575: say why nothing went in, so the user is not told it was a duplicate.
+        it('should report that there is nothing to place it next to when it is dropped next to itself', () => {
+            const result = move({
+                id: 'c1',
+                from: containerA(),
+                to: containerA(),
+                pivot: 'c1',
+                position: 'after',
+                pageContainers: pageContainersOf(containerA())
+            });
+
+            expect(result.errorCode).toBe(CONTAINER_INSERT_ERROR.PIVOT_NOT_FOUND);
+        });
+
+        // PR review of #38575: new content is saved before it is placed, so the block it was
+        // dropped next to can be gone by then (removed by someone else while the create dialog
+        // was open). It still goes in, at the end, as it did before.
+        it('should place new content at the end when the contentlet it was dropped next to is gone', () => {
+            const result = insertContentletInContainer({
+                pageContainers: pageContainersOf(containerA(), containerB()),
+                container: containerB(),
+                contentlet: contentlet('missing'),
+                position: 'after',
+                pageId: 'page-id',
+                language_id: '1',
+                newContentletId: 'new'
+            });
+
+            expect(result.didInsert).toBe(true);
+            expect(result.errorCode).toBeUndefined();
+            expect(orderOf(result.pageContainers, 'container-b')).toEqual(['b1', 'new']);
+        });
+
+        it('should leave the order as it was when it is dropped right after the contentlet above it', () => {
+            const result = move({
+                id: 'c2',
+                from: containerA(),
+                to: containerA(),
+                pivot: 'c1',
+                position: 'after',
+                pageContainers: pageContainersOf(containerA())
+            });
+
+            expect(orderOf(result.pageContainers, 'container-a')).toEqual(['c1', 'c2', 'c3']);
+        });
+
+        it('should leave the order as it was when it is dropped right before the contentlet below it', () => {
+            const result = move({
+                id: 'c2',
+                from: containerA(),
+                to: containerA(),
+                pivot: 'c3',
+                position: 'before',
+                pageContainers: pageContainersOf(containerA())
+            });
+
+            expect(orderOf(result.pageContainers, 'container-a')).toEqual(['c1', 'c2', 'c3']);
+        });
+
+        it.each([
+            { id: 'c1', pivot: 'c3', position: 'after' as const, order: ['c2', 'c3', 'c1'] },
+            { id: 'c3', pivot: 'c1', position: 'before' as const, order: ['c3', 'c1', 'c2'] }
+        ])(
+            'should put $id $position $pivot when it is dropped two contentlets away',
+            ({ id, pivot, position, order }) => {
+                const result = move({
+                    id,
+                    from: containerA(),
+                    to: containerA(),
+                    pivot,
+                    position,
+                    pageContainers: pageContainersOf(containerA())
+                });
+
+                expect(result.didInsert).toBe(true);
+                expect(orderOf(result.pageContainers, 'container-a')).toEqual(order);
+            }
+        );
+
+        it('should take it out of its container and put it next to the pivot in another container', () => {
+            const result = move({
+                id: 'c1',
+                from: containerA(),
+                to: containerB(),
+                pivot: 'b1',
+                position: 'after',
+                pageContainers: pageContainersOf(containerA(), containerB())
+            });
+
+            expect(result.didInsert).toBe(true);
+            expect(orderOf(result.pageContainers, 'container-a')).toEqual(['c2', 'c3']);
+            expect(orderOf(result.pageContainers, 'container-b')).toEqual(['b1', 'c1']);
+        });
+
+        it('should refuse to move it into a container that already holds it', () => {
+            const target = containerB({ contentletsId: ['b1', 'c1'] });
+
+            const result = move({
+                id: 'c1',
+                from: containerA(),
+                to: target,
+                pivot: 'b1',
+                position: 'after',
+                pageContainers: pageContainersOf(containerA(), target)
+            });
+
+            expect(result.didInsert).toBe(false);
+            expect(result.errorCode).toBe(CONTAINER_INSERT_ERROR.DUPLICATE_CONTENT);
+            expect(orderOf(result.pageContainers, 'container-b')).toEqual(['b1', 'c1']);
+        });
+
+        it('should refuse to move it into a container that is full', () => {
+            const target = containerB({ maxContentlets: 1 });
+
+            const result = move({
+                id: 'c1',
+                from: containerA(),
+                to: target,
+                pivot: 'b1',
+                position: 'after',
+                pageContainers: pageContainersOf(containerA(), target)
+            });
+
+            expect(result.didInsert).toBe(false);
+            expect(result.errorCode).toBe(CONTAINER_INSERT_ERROR.CONTAINER_LIMIT_REACHED);
+            expect(orderOf(result.pageContainers, 'container-b')).toEqual(['b1']);
+        });
+
+        it('should add it to a container that holds nothing else', () => {
+            const target = containerB({ contentletsId: [] });
+
+            const result = move({
+                id: 'c1',
+                from: containerA(),
+                to: target,
+                pivot: 'missing',
+                position: 'after',
+                pageContainers: pageContainersOf(containerA(), target)
+            });
+
+            expect(result.didInsert).toBe(true);
+            expect(orderOf(result.pageContainers, 'container-b')).toEqual(['c1']);
+        });
+    });
+
     describe('url sanitize', () => {
         it('should left the / as /', () => {
             expect(sanitizeURL('/')).toEqual('/');
@@ -1017,32 +1281,38 @@ describe('utils functions', () => {
             expect(result).toBe(true);
         });
 
-        it('should return false when the page can be edited and does have an experiment that is running', () => {
+        // Reversed by #37308: a live experiment no longer blocks editing. The `experiment`
+        // argument is kept precisely so these can prove it is now ignored — this helper has no
+        // production caller, so the change is for consistency with the store computeds that do.
+        it.each([DotExperimentStatus.RUNNING, DotExperimentStatus.SCHEDULED])(
+            'should return true when the page can be edited and its experiment is %s',
+            (status) => {
+                const { page, currentUser } = generatePageAndUser({
+                    locked: false,
+                    lockedBy: '123',
+                    userId: '123'
+                });
+
+                const experiment = { status } as DotExperiment;
+
+                const result = computeCanEditPage(
+                    { ...page, canEdit: true },
+                    currentUser,
+                    experiment
+                );
+
+                expect(result).toBe(true);
+            }
+        );
+
+        it('should still return false for a live experiment on a page locked by another user', () => {
             const { page, currentUser } = generatePageAndUser({
-                locked: false,
+                locked: true,
                 lockedBy: '123',
-                userId: '123'
+                userId: '456'
             });
 
-            const experiment = {
-                status: DotExperimentStatus.RUNNING
-            } as DotExperiment;
-
-            const result = computeCanEditPage({ ...page, canEdit: true }, currentUser, experiment);
-
-            expect(result).toBe(false);
-        });
-
-        it('should return false when the page can be edited and does have an experiment that is scheduled', () => {
-            const { page, currentUser } = generatePageAndUser({
-                locked: false,
-                lockedBy: '123',
-                userId: '123'
-            });
-
-            const experiment = {
-                status: DotExperimentStatus.SCHEDULED
-            } as DotExperiment;
+            const experiment = { status: DotExperimentStatus.RUNNING } as DotExperiment;
 
             const result = computeCanEditPage({ ...page, canEdit: true }, currentUser, experiment);
 
@@ -1172,6 +1442,256 @@ describe('utils functions', () => {
         });
     });
 
+    /**
+     * Whether a saved contentlet's URL map is somewhere else to go. The REST contentlet carries
+     * `URL_MAP_FOR_CONTENT: null` for a type with no detail page (#38303).
+     */
+    describe('shouldNavigate', () => {
+        it('should navigate to a URL other than the current one', () => {
+            expect(shouldNavigate('/blog/a-new-slug', '/blog/index')).toBe(true);
+        });
+
+        it('should not navigate to the current URL', () => {
+            expect(shouldNavigate('/blog/index', 'blog/index')).toBe(false);
+        });
+
+        it.each([
+            ['undefined', undefined],
+            ['null', null],
+            ['an empty string', '']
+        ])('should not navigate to %s', (_label, url) => {
+            expect(shouldNavigate(url, '/blog/index')).toBe(false);
+        });
+    });
+
+    describe('getLanguageChangePageParams', () => {
+        const origin = 'http://localhost:8080';
+
+        it('should return the new URL and language when the referer points at another page', () => {
+            expect(
+                getLanguageChangePageParams('/new-url-here?com.dotmarketing.htmlpage.language=1', {
+                    origin,
+                    urlContentMap: undefined,
+                    currentUrl: 'index'
+                })
+            ).toEqual({ url: '/new-url-here', language_id: '1' });
+        });
+
+        it('should return only the language when the referer points at the current page', () => {
+            expect(
+                getLanguageChangePageParams('/test-url?com.dotmarketing.htmlpage.language=2', {
+                    origin,
+                    urlContentMap: undefined,
+                    currentUrl: 'test-url'
+                })
+            ).toEqual({ language_id: '2' });
+        });
+
+        it("should compare against a URL-mapped page's own URL instead of the referer path", () => {
+            // The referer of a URL-mapped page is its detail page, not the URL the editor shows.
+            const urlContentMap = { URL_MAP_FOR_CONTENT: '/blog/post-1' } as DotCMSURLContentMap;
+
+            expect(
+                getLanguageChangePageParams('/blog/detail?com.dotmarketing.htmlpage.language=2', {
+                    origin,
+                    urlContentMap,
+                    currentUrl: '/blog/post-1'
+                })
+            ).toEqual({ language_id: '2' });
+        });
+
+        it('should read the path of an absolute referer', () => {
+            expect(
+                getLanguageChangePageParams(
+                    'http://another-host/new-url?com.dotmarketing.htmlpage.language=3',
+                    { origin, urlContentMap: undefined, currentUrl: 'index' }
+                )
+            ).toEqual({ url: '/new-url', language_id: '3' });
+        });
+
+        it('should leave the language unset when the referer carries none', () => {
+            expect(
+                getLanguageChangePageParams('/test-url', {
+                    origin,
+                    urlContentMap: undefined,
+                    currentUrl: 'test-url'
+                }).language_id
+            ).toBeUndefined();
+        });
+    });
+
+    describe('scrollIframeToFragment', () => {
+        let doc: Document;
+        let win: Window;
+        let scrollTo: ReturnType<typeof vi.fn>;
+
+        const addTarget = (attr: 'id' | 'name', value: string, top: number): HTMLElement => {
+            const el = doc.createElement('a');
+            el.setAttribute(attr, value);
+            el.getBoundingClientRect = () => ({ top }) as DOMRect;
+            doc.body.appendChild(el);
+
+            return el;
+        };
+
+        beforeEach(() => {
+            doc = document.implementation.createHTMLDocument();
+            scrollTo = vi.fn();
+            win = { document: doc, scrollTo, scrollY: 100 } as unknown as Window;
+        });
+
+        it('should scroll to the element with that id, relative to the current scroll', () => {
+            addTarget('id', 'section', 250);
+
+            scrollIframeToFragment(win, '#section');
+
+            expect(scrollTo).toHaveBeenCalledWith({ top: 350, left: 0 });
+        });
+
+        it('should fall back to the first element with that name', () => {
+            addTarget('name', 'legacy', 40);
+
+            scrollIframeToFragment(win, '#legacy');
+
+            expect(scrollTo).toHaveBeenCalledWith({ top: 140, left: 0 });
+        });
+
+        it('should decode the fragment before looking it up', () => {
+            addTarget('id', 'año 2025', 10);
+
+            scrollIframeToFragment(win, '#a%C3%B1o%202025');
+
+            expect(scrollTo).toHaveBeenCalledWith({ top: 110, left: 0 });
+        });
+
+        it('should scroll to the top for "#" and "#top"', () => {
+            scrollIframeToFragment(win, '#');
+            scrollIframeToFragment(win, '#top');
+
+            expect(scrollTo).toHaveBeenNthCalledWith(1, { top: 0, left: 0 });
+            expect(scrollTo).toHaveBeenNthCalledWith(2, { top: 0, left: 0 });
+        });
+
+        it('should prefer an element with id "top" over the top of the page', () => {
+            addTarget('id', 'top', 500);
+
+            scrollIframeToFragment(win, '#top');
+
+            expect(scrollTo).toHaveBeenCalledWith({ top: 600, left: 0 });
+        });
+
+        it('should do nothing for a fragment with no matching element', () => {
+            scrollIframeToFragment(win, '#missing');
+
+            expect(scrollTo).not.toHaveBeenCalled();
+        });
+
+        it('should not throw on a malformed escape or a missing window', () => {
+            expect(() => scrollIframeToFragment(win, '#%E0%A4%A')).not.toThrow();
+            expect(() => scrollIframeToFragment(null, '#section')).not.toThrow();
+        });
+    });
+
+    describe('resolveClickedAnchor', () => {
+        let doc: Document;
+
+        beforeEach(() => {
+            doc = document.implementation.createHTMLDocument();
+        });
+
+        it('should return the target itself when it is the anchor', () => {
+            const a = doc.createElement('a');
+            a.setAttribute('href', '/page');
+
+            expect(resolveClickedAnchor(a)).toBe(a);
+        });
+
+        it('should return the closest ancestor anchor when the click lands on a descendant', () => {
+            const a = doc.createElement('a');
+            a.setAttribute('href', '/page');
+            const span = doc.createElement('span');
+            a.appendChild(span);
+
+            expect(resolveClickedAnchor(span)).toBe(a);
+        });
+
+        it('should fall back to a single descendant anchor with pointer-events: none when no ancestor anchor exists', () => {
+            // Mirrors a real pattern (confirmed live): an anchor styled
+            // `pointer-events: none` via a stylesheet rule, wrapped in a
+            // container a page's own script makes clickable instead.
+            // Hit-testing such an anchor always resolves to its wrapper,
+            // never the anchor itself, regardless of click precision.
+            const wrapper = doc.createElement('div');
+            wrapper.className = 'nav-row';
+            const a = doc.createElement('a');
+            a.setAttribute('href', '/page');
+            a.style.pointerEvents = 'none';
+            wrapper.appendChild(a);
+
+            expect(resolveClickedAnchor(wrapper)).toBe(a);
+        });
+
+        it('should return null when the single descendant anchor is a normal, clickable link', () => {
+            // A click resolves to `target` instead of the anchor only when
+            // something (pointer-events: none) prevented hit-testing from
+            // ever reaching the anchor. Without that, the click genuinely
+            // landed elsewhere — e.g. padding inside a large card or section
+            // that happens to contain one unrelated link — and must not be
+            // treated as a click on that link.
+            const wrapper = doc.createElement('div');
+            const a = doc.createElement('a');
+            a.setAttribute('href', '/page');
+            wrapper.appendChild(a);
+
+            expect(resolveClickedAnchor(wrapper)).toBeNull();
+        });
+
+        it('should return null when the wrapper contains more than one anchor', () => {
+            const wrapper = doc.createElement('div');
+            const a1 = doc.createElement('a');
+            a1.setAttribute('href', '/page-1');
+            a1.style.pointerEvents = 'none';
+            const a2 = doc.createElement('a');
+            a2.setAttribute('href', '/page-2');
+            a2.style.pointerEvents = 'none';
+            wrapper.append(a1, a2);
+
+            expect(resolveClickedAnchor(wrapper)).toBeNull();
+        });
+
+        it('should return null for a plain element with no anchor anywhere', () => {
+            const div = doc.createElement('div');
+            div.textContent = 'Not a link';
+
+            expect(resolveClickedAnchor(div)).toBeNull();
+        });
+    });
+
+    describe('isNavigableHref', () => {
+        it('should return true for a relative path', () => {
+            expect(isNavigableHref('/some-page')).toBe(true);
+        });
+
+        it('should return true for an absolute URL', () => {
+            expect(isNavigableHref('https://example.com/page')).toBe(true);
+        });
+
+        it('should return false for a hash-only anchor', () => {
+            expect(isNavigableHref('#section')).toBe(false);
+        });
+
+        it('should return false for a javascript: href, regardless of whitespace or case', () => {
+            expect(isNavigableHref('javascript:void(0)')).toBe(false);
+            expect(isNavigableHref('  JavaScript:doStuff()')).toBe(false);
+        });
+
+        it('should return false for null, undefined or empty href', () => {
+            expect(isNavigableHref(null)).toBe(false);
+            expect(isNavigableHref(undefined)).toBe(false);
+            expect(isNavigableHref('')).toBe(false);
+        });
+    });
+
     describe('isSamePageNavigation', () => {
         describe('same pathname (hash and/or query)', () => {
             it('should return true for hash-only link on same page', () => {
@@ -1255,6 +1775,87 @@ describe('utils functions', () => {
         });
     });
 
+    describe('isPageSiteHost', () => {
+        const ADMIN_HOSTNAME = 'localhost';
+        const site = { hostname: 'www.site.com', aliases: 'site.com\nalias.site.com' };
+
+        it('should accept the admin host', () => {
+            expect(isPageSiteHost('localhost', site, ADMIN_HOSTNAME)).toBe(true);
+        });
+
+        it('should accept the site hostname', () => {
+            expect(isPageSiteHost('www.site.com', site, ADMIN_HOSTNAME)).toBe(true);
+        });
+
+        it.each(['site.com', 'alias.site.com'])('should accept the site alias %s', (hostname) => {
+            expect(isPageSiteHost(hostname, site, ADMIN_HOSTNAME)).toBe(true);
+        });
+
+        it('should accept aliases separated by commas', () => {
+            const commaSite = { hostname: 'www.site.com', aliases: 'site.com, alias.site.com' };
+
+            expect(isPageSiteHost('alias.site.com', commaSite, ADMIN_HOSTNAME)).toBe(true);
+        });
+
+        it('should ignore the case of the hostname', () => {
+            expect(isPageSiteHost('WWW.Site.COM', site, ADMIN_HOSTNAME)).toBe(true);
+        });
+
+        it('should reject another site', () => {
+            expect(isPageSiteHost('other-site.com', site, ADMIN_HOSTNAME)).toBe(false);
+        });
+
+        // An empty alias list splits into blanks, and a link with no hostname must not match them.
+        it('should reject an empty hostname when the site has no aliases', () => {
+            const siteWithoutAliases = { hostname: 'www.site.com', aliases: '' };
+
+            expect(isPageSiteHost('', siteWithoutAliases, ADMIN_HOSTNAME)).toBe(false);
+        });
+
+        it('should accept only the admin host when the page has no site', () => {
+            expect(isPageSiteHost('localhost', undefined, ADMIN_HOSTNAME)).toBe(true);
+            expect(isPageSiteHost('www.site.com', undefined, ADMIN_HOSTNAME)).toBe(false);
+        });
+    });
+
+    describe('getPageOwnedParamKeys', () => {
+        it('should return the params a page link added', () => {
+            const pageParams: DotPageAssetParams = {
+                url: '/news',
+                language_id: '1',
+                [PERSONA_KEY]: DEFAULT_PERSONA.identifier,
+                anno_pubblicazione: '2025',
+                category: 'sports'
+            };
+
+            expect(getPageOwnedParamKeys(pageParams)).toEqual(['anno_pubblicazione', 'category']);
+        });
+
+        it('should leave out the params the editor owns', () => {
+            const pageParams: DotPageAssetParams = {
+                url: '/news',
+                mode: UVE_MODE.EDIT,
+                depth: '1',
+                clientHost: 'http://localhost:3000',
+                variantName: 'DEFAULT',
+                language_id: '1',
+                experimentId: 'experiment-1',
+                [PERSONA_KEY]: DEFAULT_PERSONA.identifier,
+                publishDate: '2025-01-01',
+                [EXPERIMENT_RETURN_PARAM]: 'true',
+                device: 'mobile',
+                orientation: Orientation.PORTRAIT,
+                seo: 'facebook'
+            };
+
+            expect(getPageOwnedParamKeys(pageParams)).toEqual([]);
+        });
+
+        it('should return no keys before the page has params', () => {
+            expect(getPageOwnedParamKeys(null)).toEqual([]);
+        });
+    });
+
     describe('createFullURL', () => {
         const expectedURL =
             'http://localhost:4200/page?language_id=1&com.dotmarketing.persona.id=persona&variantName=new&experimentId=1&mode=EDIT_MODE&depth=1';
@@ -1271,6 +1872,16 @@ describe('utils functions', () => {
 
         it('should return the correct url', () => {
             const result = createFullURL(params);
+            expect(result).toBe(expectedURL);
+        });
+
+        it('should leave out params that were cleared to undefined', () => {
+            const result = createFullURL({
+                ...params,
+                anno_pubblicazione: undefined,
+                publishDate: undefined
+            });
+
             expect(result).toBe(expectedURL);
         });
 
@@ -1646,6 +2257,166 @@ describe('utils functions', () => {
             expect(result.getMonth()).toBe(1); // February (0-indexed)
             expect(result.getDate()).toBe(29);
             expect(result.getHours()).toBe(12);
+        });
+    });
+
+    describe('isAssetPath', () => {
+        it.each([
+            '/dA/abc123/asset/report.pdf',
+            '/dA/abc123/asset/no-extension',
+            '/dotAsset/abc123',
+            '/contentAsset/raw-data/abc123/asset',
+            '/application/files/report.pdf',
+            '/files/quarterly.docx',
+            '/media/promo.mp4',
+            '/backups/site.tar.gz',
+            '/files/REPORT.PDF',
+            // `htm` is not a dotCMS page extension: VELOCITY_PAGE_EXTENSION is `html`
+            // and `dot` is its legacy fallback, so a `.htm` upload is a file asset.
+            '/uploads/legacy-page.htm',
+            // `dot` is only the fallback VELOCITY_PAGE_EXTENSION for when the
+            // property is unset, which it never is; it is also the Word template
+            // extension, so a `.dot` upload is a file asset.
+            '/templates/letterhead.dot',
+            // Digit-initial extensions are real; only all-digit trailing tokens are slugs.
+            '/backups/archive.7z',
+            '/media/clip.3gp'
+        ])('should treat %s as a file asset', (pathname) => {
+            expect(isAssetPath(pathname)).toBe(true);
+        });
+
+        it.each([
+            '/about-us/index',
+            '/about-us/index.html',
+            '/blog/',
+            '/',
+            '/blog/release-v1.2',
+            '/news/2024.10'
+        ])('should treat %s as a page', (pathname) => {
+            expect(isAssetPath(pathname)).toBe(false);
+        });
+
+        it('should return false for an empty pathname', () => {
+            expect(isAssetPath('')).toBe(false);
+        });
+
+        it('should return false for a nullish pathname', () => {
+            expect(isAssetPath(undefined as unknown as string)).toBe(false);
+        });
+
+        // These pathnames are pages, and the heuristic knowingly reads them as file
+        // assets: a dot plus a short alpha token is indistinguishable from a real
+        // extension without asking the backend. Pinned deliberately, because the
+        // alternative (an extension allowlist) would send uncommon file types to the
+        // Page API instead, which is the failure this whole guard exists to prevent.
+        // Flipping any of these to `false` means that trade was changed, not fixed.
+        it.each(['/store/product.detail', '/pages/about.us', '/docs/getting.started'])(
+            'should knowingly misread the page %s as a file asset',
+            (pathname) => {
+                expect(isAssetPath(pathname)).toBe(true);
+            }
+        );
+    });
+});
+
+/**
+ * The legacy screens the page editor opens in a side panel (#38303): the URL builders moved out of
+ * the page editor's dialog store as pure functions, with the exact query strings it built.
+ */
+describe('legacy screen URLs', () => {
+    const TEST_VARIANT = 'my-test-variant';
+    const TEST_SITE_ID = 'test-site-identifier';
+
+    describe('createAddContentletUrl', () => {
+        it('should build the content selector URL for a container, its accepted types, language and variant', () => {
+            expect(createAddContentletUrl('1234', 'test', '1', TEST_VARIANT)).toBe(
+                '/html/ng-contentlet-selector.jsp?ng=true&container_id=1234&add=test&language_id=1&' +
+                    new URLSearchParams({ variantName: TEST_VARIANT }).toString()
+            );
+        });
+    });
+
+    describe('createTranslatePageUrl', () => {
+        /** The translate screen's params for a page inode, in the order the dialog store set them. */
+        const translateParams = (pageInode: string) =>
+            new URLSearchParams({
+                p_p_id: 'content',
+                p_p_action: '1',
+                p_p_state: 'maximized',
+                angularCurrentPortlet: 'edit-page',
+                _content_sibbling: pageInode,
+                _content_cmd: 'edit',
+                p_p_mode: 'view',
+                _content_sibblingStructure: pageInode,
+                _content_struts_action: '/ext/contentlet/edit_contentlet',
+                inode: '',
+                lang: '2',
+                populateaccept: 'true',
+                reuseLastLang: 'true',
+                variantName: TEST_VARIANT
+            });
+
+        it('should build the translate screen URL from the page inode, the new language, the variant and the site', () => {
+            const page = {
+                inode: '123',
+                liveInode: '1234',
+                stInode: '12345',
+                live: true,
+                title: 'test'
+            } as DotCMSPage;
+            const queryParams = translateParams('123');
+            queryParams.set('host_id', TEST_SITE_ID);
+
+            expect(createTranslatePageUrl(page, 2, TEST_VARIANT, TEST_SITE_ID)).toBe(
+                LAYOUT_URL + '?' + queryParams.toString()
+            );
+        });
+
+        it('should use the working inode when the page is a working version', () => {
+            const page = {
+                inode: '123',
+                liveInode: '1234',
+                stInode: '12345',
+                live: true,
+                title: 'test',
+                working: true,
+                workingInode: '56789'
+            } as DotCMSPage;
+            const queryParams = translateParams('56789');
+            queryParams.set('host_id', TEST_SITE_ID);
+
+            expect(createTranslatePageUrl(page, 2, TEST_VARIANT, TEST_SITE_ID)).toBe(
+                LAYOUT_URL + '?' + queryParams.toString()
+            );
+        });
+
+        it('should leave the site out when the page names none', () => {
+            const page = { inode: '123', title: 'test' } as DotCMSPage;
+
+            expect(createTranslatePageUrl(page, 2, TEST_VARIANT, undefined)).toBe(
+                LAYOUT_URL + '?' + translateParams('123').toString()
+            );
+        });
+    });
+
+    /** The page an editor request is opened from, read from the store in one place (#38303). */
+    describe('pageRequestContext', () => {
+        const store = (siteId?: string) => ({
+            pageVariantId: () => 'variant-1',
+            pageAsset: () => (siteId ? { site: { identifier: siteId } } : null),
+            pageLanguageId: () => 2
+        });
+
+        it('should read the variant, the site and the language from the page editor store', () => {
+            expect(pageRequestContext(store('site-1'))).toEqual({
+                variantId: 'variant-1',
+                siteId: 'site-1',
+                languageId: 2
+            });
+        });
+
+        it('should leave the site unset when the page has none', () => {
+            expect(pageRequestContext(store()).siteId).toBeUndefined();
         });
     });
 });

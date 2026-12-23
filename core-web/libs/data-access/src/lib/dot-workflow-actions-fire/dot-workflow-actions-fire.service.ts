@@ -8,7 +8,8 @@ import { map, take } from 'rxjs/operators';
 import {
     DotActionBulkRequestOptions,
     DotCMSContentlet,
-    DotActionBulkResult
+    DotActionBulkResult,
+    DotFireDefaultActionResult
 } from '@dotcms/dotcms-models';
 
 export interface DotActionRequestOptions {
@@ -26,6 +27,11 @@ export interface DotFireActionOptions<T> {
     inode?: string;
     identifier?: string;
     data?: T;
+    /**
+     * The experiment variant to fire in, sent as the `variantName` query param, never in the body.
+     * Absent means the default variant.
+     */
+    variantName?: string;
 }
 
 export interface DotFireDefaultActionOptions {
@@ -49,7 +55,8 @@ export class DotWorkflowActionsFireService {
         .set('Content-Type', 'application/json');
 
     /**
-     *  Fire a workflow action over a contentlet
+     * Fire a workflow action over a contentlet. The inode, identifier and experiment variant
+     * travel as query params; `data` is the request body.
      *
      * @template T
      * @param {DotFireActionOptions<T>} options
@@ -59,7 +66,7 @@ export class DotWorkflowActionsFireService {
     fireTo<T = Record<string, string>>(
         options: DotFireActionOptions<T>
     ): Observable<DotCMSContentlet> {
-        const { actionId, inode, data, identifier } = options;
+        const { actionId, inode, data, identifier, variantName } = options;
         let urlParams = new HttpParams().set('indexPolicy', 'WAIT_FOR');
 
         if (inode) {
@@ -68,6 +75,10 @@ export class DotWorkflowActionsFireService {
 
         if (identifier) {
             urlParams = urlParams.set('identifier', identifier);
+        }
+
+        if (variantName) {
+            urlParams = urlParams.set('variantName', variantName);
         }
 
         const url = `${this.BASE_URL}/actions/${actionId}/fire`;
@@ -81,13 +92,20 @@ export class DotWorkflowActionsFireService {
     }
 
     /**
-     * Fire a default workflow action over one or multiple contentlets
+     * Fire a default workflow action over one or multiple contentlets.
+     *
+     * Resolves to the endpoint's `{ results, summary }` entity — **not** a contentlet list, which is
+     * what this used to claim. Individual contentlets can fail while the request itself succeeds
+     * with a 200, so callers reporting an outcome must read `summary.successCount` /
+     * `summary.failCount` rather than assume every inode they sent was acted on.
      *
      * @param {DotFireDefaultActionOptions} options
-     * @return {*}  {Observable<DotCMSContentlet[]>}
+     * @return {*}  {Observable<DotFireDefaultActionResult>}
      * @memberof DotWorkflowActionsFireService
      */
-    fireDefaultAction(options: DotFireDefaultActionOptions): Observable<DotCMSContentlet[]> {
+    fireDefaultAction(
+        options: DotFireDefaultActionOptions
+    ): Observable<DotFireDefaultActionResult> {
         const { action, inodes } = options;
         const url = `${this.BASE_URL}/actions/default/fire/${action}`;
         const urlParams = new HttpParams().set('indexPolicy', 'WAIT_FOR');
@@ -96,7 +114,7 @@ export class DotWorkflowActionsFireService {
         };
 
         return this.httpClient
-            .post<{ entity: DotCMSContentlet[] }>(url, body, {
+            .post<{ entity: DotFireDefaultActionResult }>(url, body, {
                 headers: this.defaultHeaders,
                 params: urlParams
             })

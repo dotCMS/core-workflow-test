@@ -1,0 +1,137 @@
+<div class="form">
+    <!-- Advanced mode draws its own bordered, padded frame around the content. The drop zone
+         below is the frame here, so the `pt` overrides need `!` to beat PrimeNG's component
+         styles. Advanced mode is kept because it is the one that accepts dropped files. -->
+    <p-fileupload
+        #fileUpload
+        mode="advanced"
+        [accept]="accept"
+        [multiple]="false"
+        [showUploadButton]="false"
+        [showCancelButton]="false"
+        [auto]="false"
+        [customUpload]="true"
+        [disabled]="$uploading()"
+        class="block"
+        styleClass="w-full"
+        (onSelect)="onFileSelect($event)"
+        [pt]="{
+            root: { class: 'border-0! rounded-none!' },
+            header: { class: 'p-0! border-0!' },
+            content: { class: 'p-0!' }
+        }"
+        data-testid="configuration-logo-upload">
+        <ng-template #header></ng-template>
+        <ng-template #content>
+            <!-- Same drop zone design as the upload dialogs of Publishing Queue, Tags, Plugins
+                 and Categories, scaled down: here it shares the dialog with the path field.
+                 With a logo selected it shows that logo instead; a click or a drop replaces it. -->
+            <button
+                type="button"
+                class="group flex min-h-48 w-full cursor-pointer flex-col items-center justify-center gap-3 rounded-xl border border-surface-200 bg-surface-100 p-6 text-center"
+                [disabled]="$uploading()"
+                (click)="fileUpload.choose()"
+                data-testid="configuration-logo-dropzone">
+                @if ($showPreview()) {
+                    <img
+                        class="max-h-24 max-w-full object-contain"
+                        [src]="$path()"
+                        [alt]="$fileName()"
+                        (error)="onPreviewError()"
+                        data-testid="configuration-logo-preview" />
+                    <span
+                        class="max-w-full truncate text-sm"
+                        data-testid="configuration-logo-selected">
+                        {{ $fileName() }} ·
+                        <span class="inline-block font-semibold text-primary underline">
+                            {{ 'configuration.logo-dialog.replace' | dm }}
+                        </span>
+                    </span>
+                } @else {
+                    <span
+                        class="flex size-16 items-center justify-center rounded-full bg-primary-100 text-primary transition-colors group-hover:bg-primary-200">
+                        <!-- `!`: .material-symbols-rounded sets its own font-size and line-height outside Tailwind's layers. -->
+                        <span
+                            class="material-symbols-rounded text-4xl! leading-none!"
+                            [class.animate-spin]="$uploading()"
+                            aria-hidden="true"
+                            data-testid="configuration-logo-dropzone-icon">
+                            {{ $uploading() ? 'progress_activity' : 'upload' }}
+                        </span>
+                    </span>
+                    <span
+                        class="block text-lg font-semibold text-color"
+                        data-testid="configuration-logo-dropzone-text">
+                        {{ 'configuration.logo-dialog.drop' | dm }}
+                        <span class="inline-block text-primary group-hover:underline">
+                            {{ 'configuration.logo-dialog.browse' | dm }}
+                        </span>
+                        {{ 'configuration.logo-dialog.drop.suffix' | dm }}
+                    </span>
+                    <small class="text-color-secondary text-sm">
+                        {{ 'configuration.logo-dialog.formats' | dm }}
+                    </small>
+                }
+            </button>
+        </ng-template>
+    </p-fileupload>
+
+    <div class="field">
+        <label for="configuration-logo-path" dotFieldRequired>
+            {{ 'configuration.logo-dialog.path' | dm }}
+        </label>
+        <input
+            pInputText
+            id="configuration-logo-path"
+            type="text"
+            class="w-full"
+            placeholder="/dA/..."
+            [ngModel]="$path()"
+            (ngModelChange)="onPathChange($event)"
+            [invalid]="!!$pathErrorKey()"
+            [attr.aria-invalid]="!!$pathErrorKey()"
+            [attr.aria-describedby]="$pathErrorKey() ? 'configuration-logo-path-error' : null"
+            data-testid="configuration-logo-path" />
+        @if ($pathErrorKey(); as errorKey) {
+            <small
+                class="p-field-error"
+                id="configuration-logo-path-error"
+                data-testid="configuration-logo-path-error">
+                {{ errorKey | dm }}
+            </small>
+        }
+    </div>
+</div>
+
+<div class="mt-6 flex items-center justify-between gap-2">
+    @if (offerDotcmsLogo) {
+        <!-- A disabled button gets no pointer events, so the tooltip sits on a wrapper. -->
+        <span
+            [pTooltip]="
+                $dotcmsLogoUnavailable()
+                    ? ('configuration.logo-dialog.dotcms-logo.unavailable' | dm)
+                    : null
+            "
+            tooltipPosition="top">
+            <p-button
+                [text]="true"
+                severity="secondary"
+                [label]="'configuration.logo-dialog.dotcms-logo' | dm"
+                [disabled]="!$dotcmsLogo() || $uploading()"
+                (onClick)="useDotcmsLogo()"
+                data-testid="configuration-logo-dotcms-btn" />
+        </span>
+    }
+    <div class="ml-auto flex gap-2">
+        <p-button
+            [outlined]="true"
+            severity="secondary"
+            [label]="'configuration.action-bar.cancel' | dm"
+            (onClick)="cancel()"
+            data-testid="configuration-logo-cancel-btn" />
+        <p-button
+            [label]="'configuration.dialog.apply' | dm"
+            (onClick)="apply()"
+            data-testid="configuration-logo-apply-btn" />
+    </div>
+</div>

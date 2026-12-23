@@ -156,7 +156,15 @@ myFeatureTab: {
 
 - **Session storage**: The store persists `breadcrumbs` to `sessionStorage` on every change and restores them on init via `loadBreadcrumbs()`.  
 - **Router**: On `NavigationEnd`, the store runs `_processUrl(url)` to sync the trail (menu match, special routes, or truncate when navigating back to an existing URL).  
-- **Special routes**: Handlers in `breadcrumb.utils.ts` (e.g. templates edit, content filter) can set or append breadcrumbs; see `ROUTE_HANDLERS` and `processSpecialRoute`.  
+- **Special routes**: Handlers in `breadcrumb.utils.ts` (e.g. templates edit, content filter) can set or append breadcrumbs; see `ROUTE_HANDLERS` and `processSpecialRoute`.
+  A URL with query params but no `mId` never matches a menu item, so a portlet reached that way needs a handler. Content Drive has one (`contentDrive`). It handles three cases:
+  - a new tab: the trail starts from Content Drive's place in the menu;
+  - a redirect from another portlet (Part 1 of #37759 sends Content Search and Site Browser links there): Content Drive is appended to that portlet's trail;
+  - a trail that already ends on Content Drive: the trail is left alone.
+
+  The crumb links back to the same folder, filters and tree, without the params that open a panel or a folder dialog. Otherwise, once another crumb followed it, a click on it would reopen the content, or start another create, the link named.
+
+- **URLs written outside the router**: Content Drive writes its folder, filters and tree with `Location.go` / `replaceState`, which never reaches the router. The store also listens to `Location.onUrlChange`, and while Content Drive's crumb is the last one, it follows the new URL (`followUrl`), without the params that open a panel or a dialog. Without it, coming back through the crumb opened the folder the author first arrived on instead of the one they left (#38379). The page editor also writes its address this way but keeps its own crumb: the crumb states the persona `editEmaGuard` needs, which the address leaves out for the default persona, and the editor rebuilds it whenever the page loads.  
 - **Reload with pending tab crumbs**: If a child component calls `addNewBreadcrumb` with a tab `id` before the menu finishes loading (common on hard reload), the store detects those crumbs (items with `id` but no `url`) and re-appends them after the menu effect resets the base trail. No extra work is needed in components — just always provide a stable `id`.
 
 ## Summary
@@ -166,3 +174,8 @@ myFeatureTab: {
 - Use **`truncateBreadcrumbs(index)`** only when you need programmatic truncation; normal “back to existing URL” truncation is handled by the store.  
 - Breadcrumb items are PrimeNG `MenuItem`; use `/dotAdmin/#/...` for admin URLs.  
 - The crumb trail UI reads `globalStore.breadcrumbs()`; do not manage a separate local breadcrumb state in components.
+
+## See also
+- [README.md](./README.md) — Index of all frontend docs, and which one to load when
+- [STATE_MANAGEMENT.md](./STATE_MANAGEMENT.md) — GlobalStore and NgRx Signal Store patterns
+- [ANGULAR_STANDARDS.md](./ANGULAR_STANDARDS.md) — The single source of truth for Angular rules

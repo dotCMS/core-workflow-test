@@ -45,7 +45,10 @@ export class FileField {
         this.editButtonResponsive = this.root.getByTestId('edit-button-responsive');
         this.removeButton = this.root.getByTestId('remove-button');
         this.removeButtonResponsive = this.root.getByTestId('remove-button-responsive');
-        this.requiredError = this.root.locator('.error-message small');
+        // `small.p-field-error`, not `.error-message small`: #37464 replaced this field's own
+        // error markup with the footer every field type now shares, so the <small> carries the
+        // class itself rather than sitting inside a wrapper.
+        this.requiredError = this.root.locator('small.p-field-error');
     }
 
     async expectVisible() {
@@ -65,6 +68,23 @@ export class FileField {
         await this.fileInput.setInputFiles(file);
         await uploadResponse;
         await this.expectPreviewVisible();
+    }
+
+    /**
+     * Opens the AssetPicker ("Select Existing File/Image") and waits for its first result page.
+     *
+     * The picker searches as soon as it is configured, so waiting on that request is what tells us
+     * the list is ready to be asserted on rather than still empty.
+     */
+    async openSelectExistingDialog() {
+        const searchResponse = this.page.waitForResponse(
+            (response) =>
+                response.url().includes('/api/v1/drive/search') && response.status() === 200,
+            { timeout: 30000 }
+        );
+
+        await this.selectExistingFileBtn.getByRole('button').click();
+        await searchResponse;
     }
 
     async expectPreviewVisible() {
@@ -96,11 +116,16 @@ export class FileField {
         await this.removeButton.or(this.removeButtonResponsive).first().click();
     }
 
-    async confirmRemoveInPopup() {
-        const popup = this.page.locator('.p-confirmpopup');
-        await expect(popup).toBeVisible({ timeout: 10000 });
-        await expect(popup).toContainText('Are you sure you want to remove this file?');
-        await popup.getByRole('button', { name: 'Remove' }).click();
+    /**
+     * Removal is confirmed in a centered ConfirmDialog (it was an anchored ConfirmPopup).
+     * Every `p-confirmdialog` on the page leaves a `role="alertdialog"` host even while closed,
+     * so the open one is picked by its header.
+     */
+    async confirmRemoveInDialog() {
+        const dialog = this.page.getByRole('alertdialog', { name: 'Remove', exact: true });
+        await expect(dialog).toBeVisible({ timeout: 10000 });
+        await expect(dialog).toContainText('Are you sure you want to remove this file?');
+        await dialog.getByRole('button', { name: 'Remove' }).click();
     }
 
     async expectNoServerErrorMessage() {

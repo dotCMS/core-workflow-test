@@ -5,6 +5,35 @@
 Migrate dotCMS indexing infrastructure from ElasticSearch to OpenSearch **transparently**.
 No downtime, no data loss, no visible behavior change for the end user.
 
+> **Running an actual migration?** This document is the architecture and design. The step-by-step
+> operator procedure — impact assessment, OpenSearch security prerequisites, phase transitions,
+> restart rules, cluster handling, rollback — lives in
+> [`OPENSEARCH_MIGRATION_RUNBOOK.md`](OPENSEARCH_MIGRATION_RUNBOOK.md).
+
+---
+
+## Configuration
+
+Everything that changes migration behaviour, in one place. Set in
+`dotmarketing-config.properties` or the equivalent environment variable; all are read per use, so
+none needs a restart. Defaults are the shipped values — an install that sets nothing is in Phase 0
+with every diagnostic off.
+
+| Property | Default | What it does |
+|---|---|---|
+| `FEATURE_FLAG_OPEN_SEARCH_PHASE` | `0` | The migration phase, `0`–`3`: which engines receive writes and which serves reads. The one setting that changes behaviour rather than reporting — see [Migration Phases](#migration-phases) and [Phase Transitions](#phase-transitions). An absent or unrecognized value means Phase 0. |
+| `DOTCMS_SHADOW_WRITE_LOG_LEVEL` | `WARN` | Log level for failures of the shadow (non-primary) write leg in Phases 1/2, which are fire-and-forget. The primary leg always logs at `ERROR` regardless. |
+| `OS_MIGRATION_INDEX_VISIBILITY_ROLE_KEY` | `os_migration_qa` | Role key required — **in addition to** CMS admin — to read the [migration-readiness endpoint](#migration-readiness-endpoint-pre-phase-change-advisory) and the [index drift endpoint](#index-drift-endpoint-which-documents-differ). Anyone without it gets a 403. |
+| `INDEX_DRIFT_DEADLINE_MILLIS` | `10000` | Time budget of one [index drift](#index-drift-endpoint-which-documents-differ) call. Never above `30000`; shortened to one second under PostgreSQL's `idle_in_transaction_session_timeout` when that is set. |
+| `INDEX_DRIFT_STATEMENT_TIMEOUT_MILLIS` | `5000` | Most one drift SQL statement may run (`statement_timeout` for the call's transaction). Never above the deadline. |
+| `INDEX_DRIFT_OS_CANCEL_MILLIS` | `5000` | After how long OpenSearch cancels a drift search on its side (`cancel_after_time_interval`). Kept one second under `OS_SOCKET_TIMEOUT` and never above the time the call has left, from the call's first request (the index existence check included); a search that would get less than 1 s (or this value, when shorter) is not sent and the call stops on its deadline instead. |
+| `SITE_SEARCH_CRAWL_MIN_CONTENT_INDEXED_PERCENT` | `0` (off) | Opt-in diagnostic: warns when a Site Search crawl is about to read a materially incomplete content index. Set to the percentage below which you want the warning — `95` is the intended value. Costs a sequential scan of `contentlet_version_info` plus six engine round-trips **per crawl** while enabled, so turn it on to investigate and back off afterwards. See [the crawl warning](#site-search-mirror-reconciliation-write-path--self-heal-on-crawl). |
+
+Connection settings for the OpenSearch client itself (endpoints, timeouts, retries) are separate and
+live in `OSIndexProperty`; note that `OS_HOSTNAME` / `OS_PORT` / `OS_PROTOCOL` fall back to their
+`ES_*` equivalents when unset, so an install that never configured OpenSearch still resolves an
+endpoint rather than failing loudly.
+
 ---
 
 ## Migration Phases
@@ -24,8 +53,20 @@ Controlled via feature flag: `FEATURE_FLAG_OPEN_SEARCH_PHASE`
 
 Phases are advanced **manually** by changing the value of `FEATURE_FLAG_OPEN_SEARCH_PHASE`
 in `dotmarketing-config.properties` (or the equivalent environment variable).
-The system reads the flag at startup and on each routing decision — no restart is required
-for the change to take effect, but all nodes in the cluster must be updated consistently.
+The system reads the flag on each routing decision, so the **routing** change (which providers receive
+writes / serve reads) takes effect without a restart. All nodes in the cluster must be updated
+consistently.
+
+> **Startup-only phase setup requires a restart.** Routing is live, but the one-time setup for a phase
+> runs only in `InitServlet` → `ContentletIndexAPIImpl.checkAndInitializeIndex()`: the
+> `IndexStartupValidator` connectivity / version-3.x / endpoint-separation checks, the automatic
+> migration shutdown (`haltMigration()`), and the bootstrap of the OS index pair + its `indicies` rows
+> (`initOSCatchup()`, gated on Phase 1/2 requiring *both* providers ready in `indexReady()`). So
+> **activating the migration (Phase 0 → 1) needs a restart** — otherwise dual-writes fan out to an OS
+> index that has not been created yet (misses swallowed fire-and-forget) and validation never runs.
+> Advancing 1 → 2 / 2 → 3 should also restart so the startup validation runs for the phase actually in
+> effect (Phase 3 validation is fail-loud — no ES fallback). An automatic shutdown resets to Phase 0
+> **in memory only**; persist the change in config and restart to make it stick.
 
 | Transition      | Precondition                                                              |
 |-----------------|---------------------------------------------------------------------------|
@@ -41,9 +82,13 @@ for the change to take effect, but all nodes in the cluster must be updated cons
 
 ### Definition
 
-The **shadow index** is the OpenSearch index during the dual-write phases (1 and 2).
-It receives every write that goes to ES, acting as a continuously-updated replica.
-It is called "shadow" because it follows ES writes rather than owning them.
+The **shadow index** is the OpenSearch index in Phase 1, the dual-write phase in which
+nothing reads from it yet. It receives every write that goes to ES, acting as a
+continuously-updated replica. It is called "shadow" because it follows ES writes rather than
+owning them.
+
+OpenSearch is still written alongside ES in Phase 2, but it is no longer a shadow for content
+writes: it serves reads, so a write it loses is visible to users (#37276).
 
 This is a **transitional state**: once Phase 3 is reached, the shadow index is promoted
 to the **primary index** — OS becomes the source of truth and ES is decommissioned.
@@ -54,10 +99,16 @@ to the **primary index** — OS becomes the source of truth and ES is decommissi
 |-------|---------------|-----------------|------------------|-----------------------|
 | 0     | absent        | absent          | —                | —                     |
 | 1     | shadow        | absent (ES)     | fire-and-forget  | n/a                   |
-| 2     | shadow        | **primary**     | fire-and-forget  | fallback to ES        |
+| 2     | dual-write    | **primary**     | not ignored ¹    | fallback to ES        |
 | 3     | **primary**   | **primary**     | propagates       | propagates            |
 
-### Fire-and-forget writes (Phases 1 and 2)
+¹ Content writes only. Through the reindex journal (full reindex and `IndexPolicy.DEFER` saves)
+the entry is marked failed and retried, as for ES. A `FORCE` / `WAIT_FOR` save indexes
+synchronously after the database commit (`putToIndex`): the OS error is thrown instead of
+logged, and nothing retries it — the same as an ES primary failure in Phase 0. Index management
+is different, see [Index management operations](#index-management-operations).
+
+### Fire-and-forget writes (Phase 1)
 
 When OS is a shadow, a write failure must **never** affect the ES write or the caller:
 
@@ -66,8 +117,13 @@ When OS is a shadow, a write failure must **never** affect the ES write or the c
 - No `BulkProcessor` rebuild is triggered
 - The caller receives a successful result based on ES
 
-Rationale: ES remains the source of truth through Phases 1 and 2. An OS failure is a
+Rationale: in Phase 1 ES is the source of truth and nothing reads from OS. An OS failure is a
 consistency concern, not a data-loss event — ES still holds the authoritative state.
+
+From Phase 2 on this no longer holds for content writes: users read from OS, so an ignored
+OS failure would leave the queried index out of sync with the database with nothing left to
+retry it. That is why `createBulkProcessor` and `putToIndex` stop treating OS as a shadow once
+reads move to it (#37276).
 
 ### Read fallback (Phase 2 only)
 
@@ -75,6 +131,46 @@ In Phase 2 OS serves reads but ES is still active. If OS throws an exception on 
 `PhaseRouter` catches it, logs at **ERROR** level, and retries against ES automatically.
 
 - The caller receives a correct result from ES
+
+The fallback log line names the operation and the root cause, so an outage is identifiable from
+logs alone:
+
+```
+OS read failed in Phase 2 [indexCount] — falling back to ES. OS index may be stale or
+unavailable. Cause: An error occurred when executing the Lucene Query
+/ root cause: ConnectException: Connection refused
+```
+
+**Content search reached this fallback only from #37413 onward.** Before that fix,
+`ESContentFactoryImpl` selected a provider with a bare ternary and called it directly from its
+five read call sites, so the router — and therefore the fallback — was unreachable from the
+busiest read path in the product. An OpenSearch outage in Phase 2 returned a well-formed `200`
+with zero results for content types whose count was already cached, and a `500` for the rest.
+The empty result is the dangerous variant: a caller cannot tell it apart from "this content type
+has no content". If you are reading this against a build that predates that fix, the guarantee
+above did not hold for `/api/content/_search`, `ContentletAPI` search and count, Velocity
+`$dotcontent.pull`, URL maps, Site Search or the admin content browser.
+
+Two conditions are required for the fallback to fire, and both took work:
+
+1. **The read must go through `PhaseRouter`.** Provider selection in `ESContentFactoryImpl` now
+   has exactly one mechanism; a second one is what caused #37413.
+2. **The OpenSearch provider must actually raise.** In Phase 2, `ContentFactoryIndexOperationsOS`
+   raises instead of absorbing a failure into a legitimate-looking success — the `ERROR_HIT`
+   sentinel, `-1` for a count, an empty scroll list, and the index-resolution guard in
+   `searchHits` that returned an empty result for *any* exception. A provider that reports
+   success gives the router nothing to catch. Outside Phase 2 the absorbing behaviour is
+   unchanged, and `ContentFactoryIndexOperationsES` is not touched at all.
+
+**What still does not fall back**, by design or by limitation:
+
+| Situation | Behaviour | Why |
+|---|---|---|
+| Phase 3 read failure | Propagates | ES is decommissioned; a silent fallback would report data that is genuinely absent |
+| Failure mid-scroll | Propagates | `createScrollQuery` routes the initial search. Later batches stay with that provider because a cursor cannot be resumed on another engine |
+| OS returns stale data without reporting a failure | No fallback | An empty result is not itself a failure; falling back on every empty result would double the load of most searches |
+| A repeated identical query during an outage | Served from the query cache | The cached value is a real earlier result, so serving it is correct — but it makes an outage invisible when reproducing by hand. Vary `offset` per call. The error *sentinel* is never cached on the Phase 2 path, so a poisoned entry cannot outlive the outage |
+| Any phase, read failure reaching legacy content pulls | Empty `200` | The legacy `ContentUtils.pull` and `ContentHelper` paths can swallow errors. `$dotcontent.scroll` instead fails the render if a batch cannot be read |
 - The ERROR log makes the OS failure visible for operators
 - In Phase 3 there is no fallback — ES is decommissioned and OS failures propagate normally
 
@@ -90,9 +186,24 @@ fire-and-forget contract: it logs failures but never calls `handleFailure()` on 
 reindex queue and never triggers a rebuild.
 
 ```
-Phase 0 / 3  →  isDualWrite = false  →  shadow = false  →  failures propagate
-Phase 1 / 2  →  isDualWrite = true, ops == operationsOS  →  shadow = true  →  fire-and-forget
+shadow = isDualWrite && ops == operationsOS && !isReadEnabled()
+
+Phase 0 / 3  →  isDualWrite = false                     →  shadow = false  →  failures propagate
+Phase 1      →  isDualWrite = true,  isReadEnabled = false  →  OS shadow = true  →  fire-and-forget
+Phase 2      →  isDualWrite = true,  isReadEnabled = true   →  OS shadow = false →  failures propagate
 ```
+
+In Phase 1, an OS failure while a document is being *added* to the processor (the OS adapter
+parses each document at that point) is caught per document and logged; the rest of the entry
+still reaches ES (#37269).
+
+#### Index management operations
+
+Creating and deleting content indices follow a different rule: the engine that serves reads
+(`router.readProvider()`) is the primary and the other write provider is best-effort. That is
+OS in Phase 1 but **ES** in Phase 2. An OpenSearch failure while bootstrapping the index set in
+Phases 1 and 2 halts the migration back to ES-only instead of failing startup (see
+`handleOsBootstrapFailure`).
 
 ### Accepted limitation
 
@@ -234,6 +345,610 @@ contradiction of the rule above — the strip is applied to a throwaway local us
 number; the name that is returned or stored keeps its tag. Rule of thumb: **strip to parse a
 value out of a name, never to hand a name back.**
 
+#### Exception: Site Search uses a vendor-neutral logical handle
+
+The rule above ("the tag is part of the identity") describes the **content-index** model, where the
+ES working/live index and its OS counterpart are tracked as *distinct* indices (separate slots in
+the `indicies` table) and the tag is their only discriminator. **Site Search deliberately uses the
+opposite model** and is the one sanctioned exception.
+
+A Site Search index is conceptually **one logical index mirrored across both engines**, not two
+independent indices. The crawl produces a single bundle that is replicated; a single `putToIndex` /
+`deleteFromIndex` / `search` call fans out to every write provider through the phase router. To make
+that fan-out possible, the `SiteSearchAPI` surface is expressed in **logical (untagged) names** — a
+vendor-neutral *handle* — and each engine adapter translates that handle to its own physical name at
+the boundary:
+
+- `ESSiteSearchAPI` uses the handle as-is (ES indices carry no `.os`).
+- `OSSiteSearchAPI` applies `.os` internally via `physicalName()`
+  (`getNameWithClusterIDPrefix(IndexTag.OS.tag(name))`) for **every** physical operation — create,
+  mapping, put, get, delete, search, alias.
+
+Consequences:
+
+- `SiteSearchAPI.listIndices()` **strips** `.os` and **deduplicates** the ES/OS twin into a single
+  logical row (issue #36672). This is why it — unlike the content-index provider methods described
+  above — does *not* return tagged names. A caller cannot tell ES from OS from this list, and does
+  not need to: it hands the logical name back to the API and the router/adapter re-targets per
+  engine.
+- If the handle carried the tag, the same operation could not fan out to ES (which has no `.os`);
+  the OS adapters apply `.os` unconditionally and therefore **expect an untagged handle as input**.
+
+**Load-bearing discipline (the recurring bug class).** Because `.os` is applied only at the OS
+adapter, every Site Search index/alias operation MUST go through `SiteSearchAPI`, never through the
+content-index router (`APILocator.getESIndexAPI()`) with a logical Site Search name. The content
+router builds the OS physical name **without** `.os`, so in Phases 2/3 (OS reads) it queries a name
+that does not exist and silently misses (lenient `ignoreUnavailable` → empty result, no error). This
+exact leak broke alias resolution (`$sitesearch.search(alias,…)`, the portlet Alias column, the
+crawl's incremental/full decision, deactivate-by-alias) and the index-stats join
+(`getIndicesStats()` / `getClusterHealth()` key OS entries by `.os`, so a logical-name lookup found
+nothing → blank Count/Shards/Replicas/Size/Health). Both were fixed by routing the callers through
+`SiteSearchAPI.getAliasToIndexMap()` and by an `.os`-fallback lookup in the portlet (issue #36360).
+The abstraction is correct but **enforced by convention** — a call site that reaches for the content
+router with an untagged Site Search name reintroduces the bug.
+
+**Display visibility.** The logical-name surface means the Site Search portlet shows untagged names
+in every phase, whereas the content-index maintenance page reveals `.os` to the migration QA role
+via `MigrationIndexVisibility`. Aligning Site Search's display with that role-gated policy — so QA
+can preview `.os` (and the ES/OS twin as distinct rows) while normal users keep the clean logical
+view — is the one place the two UIs should converge; it does **not** require changing the internal
+handle model, only the display sink.
+
+##### Two alias views: searching vs. managing (issue #36983)
+
+`SiteSearchAPI` exposes the alias map twice, and picking the wrong one is a bug:
+
+| Method | Resolves against | Use it for |
+|---|---|---|
+| `getAliasToIndexMap()` | the **read provider only** (ES in Phases 0/1, OS in Phases 2/3) | **searching** — resolve an alias against the engine that will actually serve the query |
+| `getAliasToIndexMapAllEngines()` | the **same provider set as `listIndices()`** (union in Phases 1/2) | **managing / displaying** — portlet columns, index selectors, choosing an index to crawl |
+
+The reason there are two: **`listIndices()` is a union of both engines in the dual-write phases,
+while alias resolution is single-engine.** Any index that lives only on the engine the current phase
+does *not* read from therefore appears in the list with a blank alias. Two mirror-image symptoms of
+the same defect:
+
+- **Phase 2 + an index created in Phase 0** (Elasticsearch only) — reads come from OpenSearch, alias
+  invisible.
+- **Phase 1 + an index created in Phase 3** (OpenSearch only; typical after a downgrade 3 → 2 → 1) —
+  reads come from Elasticsearch, alias invisible.
+
+`getAliasToIndexMapAllEngines()` merges over the write providers and applies the **read provider
+last**, so on a mirror desync (one alias resolving to different indices per engine) the management
+view agrees with what a search would hit. In the single-provider phases (0 and 3) there is nothing to
+merge and the idle engine is not consulted.
+
+Callers on the management side: `site_search_index_stats.jsp` (Indices tab), `site_search_job_schedule.jsp`
+(crawl index selector), `test_site_search.jsp` (Search tab selector) and `SiteSearchJobImpl` (the
+crawl's alias resolution — an alias invisible there makes the crawl treat an existing index as new
+and drop its alias). Everything on the search path keeps the single-engine method.
+
+**A phase change never builds counterparts retroactively.** An index created in a single-provider
+phase exists on that engine only until a crawl runs in a dual-write phase. Downgrading past that
+point leaves it listed but unsearchable (its content lives on the engine that no longer serves
+reads) — visible in the readiness report as `MISSING_COUNTERPART`; the fix is always a re-crawl.
+
+#### Site Search mirror reconciliation (write path) — self-heal on crawl
+
+The logical-handle model above makes *reads* correct, but a Site Search index can still end up
+physically **out of sync** between engines: the ES index and its OS twin may hold different content,
+or the twin may be missing entirely. This happens through paths that skip the happy path (a full
+crawl in a dual-write phase, which creates both twins and re-points the alias on both):
+
+- **Forward-only phase change** — moving Phase 0→1/2 does not retroactively build OS twins of
+  indices that already existed in ES.
+- **Phase-0 crawl** builds an ES-only index; its OS twin never existed.
+- **Incremental crawl** writes documents *in place* and never calls `createSiteSearchIndex`. Two ways
+  it desyncs: (a) if the OS twin is **missing**, the raw `putToIndex` lets OpenSearch **auto-create**
+  it with a *dynamic* mapping (`keyword`→`text`, breaking aggregations) holding only the incremental
+  delta — a partial, wrongly-mapped twin; (b) if the twins already **drifted** (both exist, different
+  content — see the next mode), an incremental only layers the new delta on both and never reconciles
+  the pre-existing difference.
+- **Fire-and-forget shadow create/write** — a failed OS `createSiteSearchIndex` *or* `putToIndex` in a
+  dual-write phase is swallowed at `WARN` (shadow policy). This is the main source of **content
+  drift**: the OS twin exists but silently holds fewer documents than ES.
+- **Phase-scoped delete** — a delete that fans out only to the current phase's write providers leaves
+  a twin on the *other* engine as an orphan after a rollback.
+
+**The fix is self-heal on crawl, not a big-bang rebuild on phase change** (the latter is expensive and
+fragile). Two mechanisms (issue #36360):
+
+1. **Incremental-crawl gate — existence *and* document-count parity.**
+   `SiteSearchAPI.existsOnAllWriteEngines(name)` reports whether the index exists on *every* current
+   write engine; `writeMirrorsInSync(name)` adds a **document-count comparison** across those engines
+   (each leaf reports its own physical index's count — ES the plain name, OS the `.os` twin — via
+   `SiteSearchAPI.documentCount`). That count is an **exact** total (a dedicated `_count` request on ES,
+   a `size:0` match-all with `track_total_hits:true` on OS) — *not* a plain search total, which the ES
+   7.x / OpenSearch clients cap at 10,000, so two large mirrors that had genuinely drifted (e.g. 15,000
+   vs 12,000) would both read `10000` and wrongly compare equal. A count that fails on any engine
+   (`-1`) is treated as **out of sync** (fail-safe rebuild), so a both-failed `0 == 0` is never mistaken
+   for "in sync". `SiteSearchJobImpl` gates the incremental crawl on `writeMirrorsInSync`: a missing twin
+   **or** a count mismatch demotes the crawl to a **full rebuild**, which recreates identical copies
+   (correct mapping) on every engine and re-points the alias. This heals both desync kinds — the
+   missing/partial twin *and* content drift from a swallowed shadow write — on the next crawl, and the
+   dynamic-mapping auto-create path can no longer be reached through the gated crawl. (Count parity is
+   a sound in-sync test here because Site Search is single-writer with immediate refresh and no
+   concurrent crawl on the same index, so the copies are quiescent at crawl-planning time.)
+2. **Delete sweeps both engines.** `SiteSearchAPIImpl.deleteIndex` deletes on the primary (current
+   read provider) authoritatively and best-effort on the *other* engine, so a rollback leftover is
+   swept even in a single-provider phase (0/3). The other engine is tolerant: an unreachable or
+   decommissioned engine logs a `WARN` and never fails the delete.
+
+**Residual limitation — the no-crawl window.** Because reconciliation is *on crawl*, the gap is only
+closed when a crawl actually runs in a dual-write phase (1 or 2). In the window before that:
+
+- In **Phase 2** a *missing* OS twin is caught by the read fallback (OS errors → read from ES), so
+  reads stay correct; a *partial-on-create* twin can no longer be created (the gate rebuilds instead),
+  and *content drift* is healed on the next crawl by the count-parity gate — but a drifted twin read
+  **before** that next crawl still returns incomplete results silently (OS answers with no error, so
+  no fallback).
+- **Phase 3 is the cliff:** ES is decommissioned, so there is no fallback. Reaching Phase 3 with a
+  twin that was never rebuilt, and never crawling, is a hard gap.
+
+**Operational rule (pairs with the code):** before promoting the phase — especially into Phase 3 —
+ensure every Site Search index has been crawled at least once so its OS counterpart exists and is in
+sync. The migration-readiness endpoint below is what tells the operator *which* indices still need
+that crawl, before they change the phase.
+
+##### The crawl inherits the content index — reindex first, crawl second
+
+A Site Search crawl does **not** read the database. It builds its bundle from a **search over the
+content index**:
+
+```java
+// FileAssetBundler:205 — same shape in HTMLPageAsContentBundler and URLMapBundler
+searchResults.addAll(this.conAPI.searchIndex(luceneQuery + " +live:true", ...));
+```
+
+That search is phase-routed, so in Phases 2/3 it is served by **OpenSearch**. If the OpenSearch
+*content* mirror has not been rebuilt by a full reindex, the crawl simply cannot see the content that
+is missing from it — and writes a Site Search index containing only what it found. Observed on a
+Phase-3 crawl: the content index held 685 live documents on Elasticsearch and 21 on OpenSearch (never
+reindexed), and the resulting Site Search index came out with **14 documents** instead of ~443. The
+crawl answered its query correctly; the corpus it queried was 3% complete.
+
+This is worse than the read-time cliff above, in three ways:
+
+1. **The crawl reports success.** Nothing warns that the input corpus was nearly empty — the counts it
+   logs are of what it bundled, so they look internally consistent.
+2. **The bundlers swallow search failures at `Logger.debug`** (`FileAssetBundler:206-208, 213-215`).
+   Even a hard search error surfaces as nothing more than a smaller bundle.
+3. **The damage outlives its cause.** Reindexing the content store afterwards fixes the content mirror
+   but does *not* repair the Site Search index that was already built from the empty one — it keeps
+   its 14 documents until it is crawled again. Nor will the readiness report flag it: the index exists
+   on OpenSearch, which in Phase 3 is exactly the expected topology, so the row reads healthy. The
+   defect is *inside* the index, not in its shape.
+
+**Ordering rule:** a Site Search crawl is only meaningful once the content index of the phase's
+**read** engine is complete. In Phases 2/3 that means **full content reindex first, Site Search crawl
+second** — the reverse order silently produces a truncated index that looks fine everywhere.
+
+**The crawl warns when it is about to do this.** `SiteSearchJobImpl` checks how much of the content
+the index it is about to read actually holds — the read engine's copy measured against the database,
+the same `osIndexedPercent` / `esIndexedPercent` the readiness endpoint reports — and logs a `WARN` naming the index, the engine, the
+percentage, and the fact that reindexing afterwards will not repair the result:
+
+```
+Site Search crawl starting against an INCOMPLETE content index: 'working_20260811191012' on
+OpenSearch holds 3.06% of the 686 contentlets the database has. A crawl builds its corpus by
+querying that index, so it can only index what it finds there — this crawl will produce a partial
+Site Search index, and reindexing the content later will NOT repair it (it must be crawled again).
+Run a full reindex first.
+```
+
+It is **advisory only**: it never stops the crawl, and any failure to measure is swallowed — a
+diagnostic must not be able to break indexing. Only the engine the phase actually reads from is
+checked, so an incomplete OpenSearch mirror stays silent in Phases 0/1 where the crawl queries a
+complete Elasticsearch.
+
+**Off by default — switch it on while you are investigating.** Set
+`SITE_SEARCH_CRAWL_MIN_CONTENT_INDEXED_PERCENT` to the percentage below which you want the warning
+(`95` is the intended value: warn when the index is missing more than 5% of the content). `0`, the
+default, means the check never runs.
+
+It is opt-in because measuring is not free and buys no behaviour: each crawl that has it enabled
+costs one sequential scan of `contentlet_version_info` — a single statement returning both the
+working and live denominators — plus one stats call and one document count per engine, six engine
+round-trips in all. Measured at ~15 ms for 171k rows, ~22 ms for 453k (roughly 10 ms of that is
+fixed parallel-scan setup, so smaller tables do not get proportionally cheaper). Negligible against
+a crawl that runs for minutes, but it is a recurring cost on a schedule for a message only someone
+diagnosing a migration is looking for. Turn it on, read it, turn it off.
+
+Two guards run before anything touches the database, both plain config reads: the switch above, and
+the migration phase — Phase 0 is skipped even when enabled, since with no second engine there is no
+mirror that could have been left behind.
+
+Note the readiness endpoint does catch the precondition: an unreconciled content mirror shows as
+`COUNT_DRIFT` on `WORKING`/`LIVE` with `safeToAdvance: false`. It only *reports*, though — nothing
+stops a promotion or a crawl from proceeding anyway.
+
+#### Migration-readiness endpoint (pre-phase-change advisory)
+
+`GET /api/v1/index/migration/readiness` is an internal, read-only report a support technician runs
+**before changing the migration phase** to see whether it is safe and, if not, what to do. It never
+mutates anything — the fix is always the operator re-running the crawl / reindex, which self-heals
+through the write-path gate above.
+
+- **Not public.** The resource is `@Hidden` (absent from the OpenAPI / API-playground schema) and
+  gated to CMS administrators who **also** hold the migration support role
+  (`OS_MIGRATION_INDEX_VISIBILITY_ROLE_KEY`, default `os_migration_qa`) — a plain admin without the
+  role is not enough. Anyone else gets a 403, so regular users never learn a migration is running.
+- **What it reports.** The current phase with its read/write engines and a `dualWrite` flag; an
+  overall verdict — `safeToAdvance` (toward OpenSearch-only) and `safeToRollback` (downgrade) with an
+  `outOfSyncCount`, a human `summary`, and per-index `blockers`; and the per-index ES↔OS mirror diff
+  for **both** mirrored families — the versioned content indices (`working`/`live`) and the Site
+  Search indices. `content` is a keyed object by slot (`WORKING` / `LIVE` — a fixed pair);
+  `siteSearch` is a list (an open set). Each entry carries `{indexName, es:{exists,docCount,physicalName},
+  os:{exists,docCount,physicalName}, driftPercent, verdict, recommendation}` — `physicalName` is the
+  full name as stored on each server (cluster-prefixed; `.os`-tagged on OpenSearch), and
+  `driftPercent` is the signed % the OpenSearch (mirror) count deviates from the Elasticsearch
+  (original) — negative = behind, positive = ahead, `null` when a count is unknown — with verdict `IN_SYNC` /
+  `MISSING_COUNTERPART` / `COUNT_DRIFT`. The top level also carries the `clusterId` embedded in every
+  physical name. The response is the model itself (no `ResponseEntityView` envelope).
+- **Site Search entries also carry the `alias`, per engine.** `es.alias` / `os.alias` hold the alias
+  that engine has attached to the index (omitted when there is none; never present on content rows,
+  which are addressed by name only). Per engine on purpose: an index can hold its alias on one side
+  and not the other — e.g. created before dual-write started, counterpart built later — and that
+  asymmetry is what the operator needs to see. It is what makes the report usable at all, since a
+  site-search index is known by its alias, never by its `sitesearch_<timestamp>_<uuid>` name. One
+  alias lookup per engine covers the whole set, not one per index. When an alias is itself shaped
+  like an index name, `recommendation` appends a NOTE: that is the fingerprint of the crawl overwrite
+  fixed in issue #36983 — the fix stops new occurrences but cannot restore an alias already lost, so
+  this is the only way to find the indices that still need theirs restored. It never changes
+  `verdict`: the verdict measures data integrity (existence + counts), while a damaged alias costs no
+  data and must not block a phase change.
+- **Stateless, from live counts.** Every field is derived at request time. Counts are **exact and
+  current**: both halves issue a real count query per index — Site Search through
+  `SiteSearchAPI.documentCount`, the content half through
+  `ContentletIndexOperations.getIndexDocumentCount`. Neither uses a search hit total (which the ES/OS
+  clients cap at 10,000 and would hide drift on large indices). Both reconcilers query the two engine
+  leaves directly, not the phase-aware router, so the report shows both sides in every phase.
+- **Why the count is a query and not `_stats` `docs.count`.** The content half still calls
+  `getIndicesStats()` — but only to decide **existence**, one call per engine covering the whole index
+  set, so both slots are settled from a single snapshot. The count itself must not come from there:
+  `docs.count` is a per-shard counter that only advances when the shard refreshes, so it trails a
+  just-written document by seconds. During that window the document is already searchable while the
+  report still shows the previous number — and a support technician checking whether a publish reached
+  OpenSearch reads that as a **lost write**. This endpoint is the source of truth for exactly that
+  question, so it must never report a number the engine can already contradict (issue #36983).
+- **Content rows also say how much of the database's content each engine actually holds.** `databaseDocCount` is how many documents
+  the index should hold per `contentlet_version_info` (keyed by `identifier, lang, variant_id` — the
+  same unit as an index document), and `esIndexedPercent` / `osIndexedPercent` are each engine
+  measured against it. This is the only signal in the report that does not come from a search engine,
+  and that is the point: **`driftPercent` compares the two engines against each other, which stops
+  being an answer once one of them is the only one left.** In Phase 3 a mirror that was never rebuilt
+  has nothing to be diffed against and reads unremarkably, while `osIndexedPercent` still says `3.06`. When a
+  copy is materially incomplete the `recommendation` names it and spells out the fallout — including
+  that a Site Search crawl builds its corpus from a query against this index. It never changes the
+  `verdict`, which states a different fact (the ES↔OS relationship).
+
+  **The denominator is an exact count.** `SELECT COUNT(*) AS working, COUNT(live_inode) AS live FROM
+  contentlet_version_info` — one row per `(identifier, lang, variant_id)`, the same unit as an index
+  document, so a complete index reads exactly `100.0` (verified against a live install: 686/685,
+  matching the index counts exactly). PostgreSQL runs it as a `Parallel Seq Scan` — `COUNT(live_inode)`
+  needs the column, so the heap is read — measured at **15 ms / 171k rows, 21 ms / 394k, 22 ms / 453k**,
+  roughly linear at ~50 ns per row on a warm cache. It runs on an admin-only endpoint on demand and once
+  per crawl, never on a write path. Kept as one statement on purpose: splitting it lets `COUNT(*)` alone
+  use a `Parallel Index Only Scan` (17 ms), but the live half stays a sequential scan regardless (nearly
+  every row has a live version, so the index buys nothing), and the two together measured 41 ms against
+  28 ms combined. Not the `pg_class.reltuples` estimate on purpose: that drifts a few points
+  between `ANALYZE` runs and surfaced as an indexed percentage slightly over 100%, which reads as a defect. With
+  exact counts, above 100% means the index holds documents the database no longer has — orphans from a
+  delete that never propagated, worth looking at rather than rounding away. Site Search rows have no
+  such denominator (their corpus is crawled pages and files), so the fields are absent there.
+
+- **What a count still cannot tell you.** A number that does not move is not proof that nothing was
+  written: the document id is `identifier_languageId_variant`, so re-publishing content already present
+  in that index is an **update**, and the total stays put. And in a dual-write phase the OpenSearch copy
+  only ever receives what changes *from that point on* — a mirror sitting at 15 of 683 documents is the
+  expected state until a full reindex, so a `+1` there is easy to misread as "nothing happened". To
+  settle it for one specific write, ask for the **document**:
+
+  ```bash
+  curl -s "http://<os-host>:9200/<clusterPrefix><index>.os/_doc/<identifier>_<languageId>_DEFAULT"
+  # "found": true with the modDate of your edit ⇒ the dual-write landed
+  ```
+- **`safeToRollback` needs no history.** A downgrade routes reads back to Elasticsearch, so it is
+  unsafe when any index's ES copy is behind its OpenSearch counterpart (`esDocCount < osDocCount`, or
+  the ES copy missing) — that delta, typically content written while OpenSearch served reads, would be
+  silently absent after the downgrade until a full reindex. That is derivable from the same snapshot,
+  so no per-phase state is persisted. An **unmeasurable** count on either engine (reported as `-1`)
+  also makes it unsafe: it is never compared numerically, because `100 < -1` would otherwise read as
+  a green while OpenSearch may hold more documents.
+- **`outOfSyncCount` is phase-aware.** In Phase 0 the OpenSearch counterparts have not been built yet
+  — they are created during dual-write — so a missing OpenSearch copy is the expected state and is not
+  counted; otherwise the count would contradict the "nothing to reconcile yet" summary next to it. Any
+  *other* mismatch (an OpenSearch index with no ES source, a drift between two existing copies) is
+  still unexpected in Phase 0 and stays counted and named in the summary.
+
+Because this endpoint is the source of truth for migration/QA, the index portlets no longer reveal
+`.os` indices by role: `MigrationIndexVisibility` is now purely phase-based (hidden in Phases 0/1/2,
+shown in Phase 3, for everyone). The role key is retained only to gate this endpoint.
+
+##### How to read the readiness report
+
+**Access — both conditions, or 403.** The caller must be a **CMS administrator** *and* hold the
+migration support role. The role key comes from `OS_MIGRATION_INDEX_VISIBILITY_ROLE_KEY` (default
+`os_migration_qa`); the check is `MigrationReadinessResource.isMigrationSupportUser`. A plain admin
+without the role gets a 403, and so does a role holder who is not an admin — deliberate, so a regular
+user never learns a migration is running. The endpoint is `@Hidden`, so it is absent from
+`openapi.yaml` and from the API playground: it will not show up by browsing, only by knowing the URL.
+
+```bash
+# Backend session or basic auth; both the admin role and the support role are required.
+curl -u admin@dotcms.com:admin http://localhost:8080/api/v1/index/migration/readiness | jq
+```
+
+If it returns 403, grant the `os_migration_qa` role to the admin user (Roles & Permissions), or point
+`OS_MIGRATION_INDEX_VISIBILITY_ROLE_KEY` at a role they already hold. There is no envelope: the JSON
+**is** the report.
+
+**Read it top-down, in this order:**
+
+1. **`phase`** — `current`/`name`, plus `readEngine`, `writeEngines` and `dualWrite`. Everything below
+   is relative to this: which engine answers searches *right now*, and which ones receive writes.
+2. **`verdict.safeToAdvance` / `verdict.safeToRollback`** — the go/no-go pair. They answer different
+   questions and are not opposites: *advance* is blocked when the OpenSearch mirror is behind
+   (promoting would lose data on the OpenSearch-only phase); *rollback* is blocked when OpenSearch is
+   **ahead** (downgrading would hide the delta until a reindex). Both can be `false` at once.
+3. **`verdict.summary` + `verdict.blockers`** — the sentence to paste into a ticket, then the per-index
+   list of what to fix. An empty `blockers` with `safeToAdvance: false` cannot happen; if `blockers` is
+   non-empty, each entry names the index and the action.
+4. **`content` (keyed `WORKING`/`LIVE`) and `siteSearch` (list)** — the evidence behind the verdict.
+
+**Per-index row.** `es` and `os` each carry `{exists, docCount, physicalName}` — plus `alias` on Site
+Search rows. Then:
+
+| Field | How to read it |
+|---|---|
+| `verdict` | `IN_SYNC` · `MISSING_COUNTERPART` (one engine lacks the index) · `COUNT_DRIFT` (both hold it, different counts) |
+| `driftPercent` | `(OS − ES) / ES × 100`, rounded to 2 decimals. `0.0` in sync · negative = mirror **behind** (blocks *advance*) · positive = mirror **ahead** (blocks *rollback*) · `-100.0` mirror empty/absent · `+100.0` the original is empty but the mirror holds data · `null` a count could not be measured |
+| `databaseDocCount` + `esIndexedPercent` / `osIndexedPercent` | Content rows only. What percentage of the database's content each engine actually holds — measured **against the database**, not against the other engine — the one completeness signal that still works in Phase 3, where there is nothing left to diff. `100.0` = complete; `3.06` = the mirror was never rebuilt. Absent for Site Search and when a count could not be measured |
+| `docCount: -1` | The count could **not** be measured. Never read it as "zero" — the verdict treats it as out of sync on purpose |
+| `physicalName` | The exact name on that server (cluster-prefixed; `.os`-tagged on OpenSearch) — copy/paste it into `_cat/indices` to verify by hand |
+| `recommendation` | The concrete action (re-crawl / reindex). A trailing `NOTE:` flags an alias that is really an index name (see above) |
+
+**In Phase 3, a row's `verdict` is not the health signal.** Elasticsearch stops receiving writes at the
+cutover, so its copy is frozen there and drifts from OpenSearch from then on. A healthy install keeps
+showing `COUNT_DRIFT` on its content rows, and `MISSING_COUNTERPART` on any index that exists on one
+engine only. The row `verdict` still states that Elasticsearch ↔ OpenSearch fact, because a rollback
+depends on it (`safeToRollback` compares the same two counts). What says whether Phase 3 is healthy is
+`verdict.outOfSyncCount`,
+the summary and each row's `recommendation`, and they judge OpenSearch against the database
+(`osIndexedPercent`) instead (issue #38951):
+
+- A content row whose OpenSearch copy matches the database needs no action, whatever Elasticsearch
+  holds. Its `recommendation` says the difference matters only for a rollback, and it never carries an
+  incomplete-copy `NOTE:` for Elasticsearch.
+- A content row whose OpenSearch copy is missing, or below 95% of the database, is counted, and its
+  `recommendation` asks for a full reindex.
+- An OpenSearch copy that exists but could not be counted (`docCount: -1`) is counted too, but as an
+  unknown: the row and the summary say to re-run the check once OpenSearch answers, never to rebuild.
+  An Elasticsearch count that failed is not counted; it only makes `safeToRollback` false.
+- A Site Search index that exists only on Elasticsearch is the copy kept from before the cutover: the
+  first re-crawl in Phase 3 builds a new index, under a new name, on OpenSearch alone. It is not
+  counted when its alias is served by an OpenSearch index. When no OpenSearch index serves its alias,
+  searches against it return nothing, so it is counted and the fix is a re-crawl, not a reindex.
+
+**Worked example — the downgrade case.** After going 3 → 2 → 1, a Site Search index created by a
+crawl while in Phase 3 exists **only** on OpenSearch:
+
+```json
+{ "indexName": "sitesearch_20260811155758_6c1f7101-…",
+  "es": { "exists": false, "docCount": 0,   "physicalName": "cluster_x.sitesearch_20260811155758_6c1f7101-…" },
+  "os": { "exists": true,  "docCount": 412, "physicalName": "cluster_x.sitesearch_20260811155758_6c1f7101-….os",
+          "alias": "sitesearch-ph-3" },
+  "driftPercent": 100.0, "verdict": "MISSING_COUNTERPART" }
+```
+
+(A Site Search row, so it carries no `databaseDocCount` / `*IndexedPercent`: those exist only for the
+content indices, whose denominator is the database.)
+
+Read as: the index and its alias are intact on OpenSearch, but in Phase 1 reads come from
+Elasticsearch, where it does not exist — so **its content is unsearchable until it is re-crawled**,
+and `safeToRollback` is `false` because OpenSearch holds documents Elasticsearch does not. A phase
+change never builds counterparts retroactively; only a crawl (or reindex, for content) does.
+
+Note this is exactly the information the *portlet* could not show before issue #36983: the index list
+is a union of both engines while alias resolution was single-engine, so that row rendered with a blank
+Alias. The endpoint never had that blind spot — it queries both engine leaves directly, in every
+phase — which is why it stays the source of truth even when a portlet column looks empty.
+
+##### Worked example — activating a pre-migration backup content index
+
+dotCMS lets an administrator activate an **old inactive index** (Maintenance → Index → *Make Default*,
+or `PUT /api/es/activateindex/…`) to roll back to a previous reindex. If that index **predates the
+migration**, it never went through the OpenSearch create fan-out, so it has **no OpenSearch
+counterpart** — and activation does not build one.
+
+**What the code actually does.** `ContentletIndexAPIImpl.activateIndex` repoints *both* stores by pure
+name transformation: the OpenSearch pointer is set to `operationsOS.toPhysicalName(name)` =
+`<cluster>.<name>.os`, with **no `indexExists` check, no create and no guard** (delete has
+`assertIndexNotActive`; activate has no equivalent). The OpenSearch store now names an index that has
+never existed. In Phases 1/2 the shadow writes to it are best-effort and swallowed, so nothing
+complains.
+
+**Why it is dangerous rather than merely wrong:**
+
+| Phase | What you see |
+|---|---|
+| 1 | Nothing. Silent divergence — writes to the OpenSearch counterpart go nowhere |
+| 2 | Still works: the Phase-2 read fallback drops back to Elasticsearch, but logs an `ERROR` per read — the early-warning signal |
+| 3 | No fallback exists. The OpenSearch pointer names an index that was never created → empty results or an exception, which reads to the customer as **lost content** |
+
+**What the readiness endpoint says — and when it can say it.** Once the backup is activated it *is*
+the `WORKING`/`LIVE` pointer, so the very next call reports it:
+
+```json
+"content": {
+  "WORKING": {
+    "indexName": "working_20251114093012",
+    "es": { "exists": true,  "docCount": 148230, "physicalName": "cluster_x.working_20251114093012" },
+    "os": { "exists": false, "docCount": 0,      "physicalName": "cluster_x.working_20251114093012.os" },
+    "databaseDocCount": 148230,
+    "esIndexedPercent": 100.0,
+    "osIndexedPercent": 0.0,
+    "driftPercent": -100.0,
+    "verdict": "MISSING_COUNTERPART",
+    "recommendation": "The OpenSearch copy of content index 'working_20251114093012' is missing. Run a full reindex to rebuild it before promoting to the OpenSearch-only phase."
+  }
+}
+```
+
+In Phases 1/2 this also flips `verdict.safeToAdvance` to `false` and names the index in
+`verdict.blockers` — the promotion gate does its job. **The fix is a full reindex**: that is the only
+path that fans out through the router and materializes the OpenSearch copy (a phase change never
+does, and neither does activation).
+
+**Three traps worth knowing before relying on this:**
+
+1. **You cannot pre-check a backup.** The content half of the report covers only the *active*
+   working/live pair, so a divergent backup is invisible while it sits inactive. Sequence: activate →
+   call readiness → reindex if it reports `MISSING_COUNTERPART` → only then change phase.
+2. **In Phase 3 the verdict does not protect you.** `safeToAdvance` is forced `true` there (there is no
+   phase beyond 3), so a backup activated *while already in Phase 3* still reads green at the top
+   level. Read the per-index rows and `outOfSyncCount`, never the boolean alone — and note this is
+   precisely the phase where the failure is immediate and customer-visible.
+3. **The endpoint reports, it never repairs.** It will not block the activation, and re-running it
+   changes nothing on its own.
+
+Note `osIndexedPercent: 0.0` next to `esIndexedPercent: 100.0`: that pair is the one part of this row
+that keeps its meaning in Phase 3, where there is no Elasticsearch side left and `driftPercent` has
+nothing to compare.
+
+The durable fix — reconcile-on-activate, rebuilding the counterpart asynchronously through the
+existing reindex machinery (a synchronous copy of a large index is not viable, and a naive
+point-in-time copy would lose concurrent writes) — is **not implemented**. Until it is, the operational
+rule stands: after activating any pre-migration index, run a full reindex before touching the phase.
+
+#### Endpoints under `/api/v1/index/migration` are hidden and role-gated
+
+Every endpoint under `/api/v1/index/migration` is a support tool, not a public API. Each one is
+`@Hidden` on the class and on the method (absent from `openapi.yaml` and the API playground) and
+admits only users for whom `MigrationReadinessResource.isMigrationSupportUser` is true: a CMS
+administrator who also holds the role named by `OS_MIGRATION_INDEX_VISIBILITY_ROLE_KEY`. A new
+endpoint there reuses that method rather than its own check, so changing the role key moves all of
+them together.
+
+#### Index drift endpoint (which documents differ)
+
+The readiness report says *how many* documents an index lacks; it cannot say *which*.
+`GET /api/v1/index/migration/drift` lists them: the documents on which `contentlet_version_info` and
+the slot's **OpenSearch** index disagree (issue #38752). It compares against OpenSearch only, in
+Phases 1–3; Phase 0 has no OpenSearch target and answers 409.
+
+```bash
+curl -u admin@dotcms.com:admin \
+  "http://localhost:8080/api/v1/index/migration/drift?index=working&limit=200" | jq
+# then pass the returned cursor until none comes back
+curl -u admin@dotcms.com:admin \
+  "http://localhost:8080/api/v1/index/migration/drift?index=working&limit=200&cursor=<cursor>" | jq
+```
+
+| Parameter | Rules |
+|---|---|
+| `index` | `working` or `live` (required) |
+| `limit` | 1–1000 rows per call, default 1000 |
+| `cursor` | the value the previous call returned; absent to start |
+| `contentType` | content type variable, at most 255 characters |
+| `since` | ISO-8601 instant; keeps rows whose `version_ts` is at or after it |
+
+**What a row says.** `status` is one of:
+
+| Status | Meaning |
+|---|---|
+| `MISSING` | The database has the row (on `live`, a live version); the index has no document for it |
+| `EXTRA` | The index has a document whose key has no database row — or, on `live`, whose row has no live version. Also every document with no `identifier_dotraw` |
+| `STALE` | Both have it, but the index holds another inode than the database |
+
+Rows carry keys and inodes only (`identifier`, `languageId`, `variantId`, `documentId`, `inode`,
+`indexedInode`), never field values. The working slot considers every row, archived content included.
+
+**`journal` — what the reindex queue knows.** Each row is annotated from `dist_reindex_journal` for its
+identifier: `parked` (retries exhausted, `ReindexEntry.isParkedPriority`), `retrying`
+(`ReindexQueueFactory.FAILED_PREDICATE` and not parked), `queued` (any other row) or `none`. With
+several rows the most severe wins, and `journalReason` is the `index_val` of the deciding row
+(`retrying` / `parked` only; returned as stored, never logged). What it can tell depends on the phase,
+and the response repeats it as a notice:
+
+| Phase | `none` | `retrying` / `parked` |
+|---|---|---|
+| 1 | The expected outcome of an OpenSearch write failure: the shadow write is fire-and-forget, only logged, and the queue row is removed as done | A failure of either engine; the queue does not say which |
+| 2 | Also a `FORCE` / `WAIT_FOR` save whose synchronous OpenSearch write failed (thrown to the saving user, never retried), or a loss with no trace | A failure of either engine |
+| 3 | A synchronous save whose error only the saving user saw, or a loss with no trace | An OpenSearch failure |
+
+**Repairing what it lists.** The report only reads; the repair goes through the existing reindex
+machinery. Re-run the report afterwards to confirm.
+
+| You see | Do |
+|---|---|
+| `MISSING` or `STALE` rows of one content type | `POST /api/v1/esindex/reindex?contentType=<variable>`: queues every content of that type for reindex |
+| Rows with `journal: parked` | `POST /api/v1/index/failed/retry`: requeues the parked records (after fixing the cause in `journalReason`) |
+| `EXTRA` rows, or drift spread over many types | A full reindex (`POST /api/v1/esindex/reindex` with no `contentType`): builds a new index from the database, so documents with no database row are not carried over. It also deletes the parked records first |
+
+A reindex by content type only queues what the database has, so it never removes an `EXTRA`
+document: there is no row to queue for it.
+
+**How a walk goes.** A walk is a sequence of calls joined by the cursor; nothing is kept on the server.
+It first reads `contentlet_version_info` in primary key order, 1000 keys per window, and looks each
+window up in the index by `_id` (finds `MISSING` and `STALE`). Then it counts and reports the
+documents without `identifier_dotraw` (at most one window of them; `orphansWithoutIdentifier` gives the
+total when there are more). Those documents share no value a cursor could resume from, so they are
+reported as one block: a call with too few rows left ends just before them and the next call reports
+them whole; a `limit` below the block (`min(total, 1000)`) answers 400. Then it pages the index with `search_after` on `identifier_dotraw`,
+`languageid`, `variant`, `inode_dotraw`, looking each page up by primary key (finds `EXTRA`). A page
+never ends inside a group of documents sharing all four values; a group larger than one window cannot
+be paged and fails the call with 503 naming the values.
+
+Each page is a point-in-time view of the rows it read, not a snapshot of the slot: content saved
+during a walk can show up as drift and be gone a minute later. The cursor is tied to the slot and to
+the physical index; if the slot points to another index (a reindex switched it), the next call
+answers 409 and the walk must restart. No cursor in the response means the walk is complete.
+`stoppedOnDeadline: true` means the call ran out of time and returned what it had; keep following
+the cursor. A call can stop up to about a second before its deadline: a search that could not finish
+in the time left is not sent, since OpenSearch would only cancel it. The deadline holds from the
+call's first request, so a call can also come back with no rows and the same cursor; following it
+retries the same step. If that keeps happening, one step does not fit in the deadline: raise
+`INDEX_DRIFT_DEADLINE_MILLIS`.
+
+**Filters.** `contentType` keeps database rows of that type and index documents whose own
+`contenttype` matches (an `EXTRA` document has no database row to ask). `since` keeps rows changed at
+or after it and skips the index-to-database half entirely, because an `EXTRA` document has no
+`version_ts`. A filter never makes a step read more: the database window is still 1000 keys, filtered
+in memory, so a filter that matches little only means more calls.
+
+**What it costs the instance.** The endpoint only reads. One call runs at a time across the
+cluster: a node-local permit turns away a concurrent call on the node before it takes a connection,
+and `pg_try_advisory_xact_lock(38752, 1)` inside one `READ ONLY` transaction turns away a call on any
+other node. Both answer 429. The transaction shows as `application_name = 'dotcms-index-drift'` in
+`pg_stat_activity` and the lock disappears with it. Every call is bounded by the three
+`INDEX_DRIFT_*` limits in [Configuration](#configuration); OpenSearch searches read no `_source` and
+carry `cancel_after_time_interval`; only the orphan count (a `size: 0` search) tracks total hits.
+
+**It can hold up schema maintenance.** The call's transaction keeps a read lock on
+`contentlet_version_info`, `identifier` and `dist_reindex_journal` until the call ends. Ordinary
+reads and writes never wait on it, but an operation that needs one of those tables exclusively —
+`ALTER TABLE`, `DROP`, `TRUNCATE`, `VACUUM FULL`, a non-concurrent `REINDEX` — waits for the call,
+and every later read and write of that table, content saves included, queues behind that operation
+while it waits. The wait is at most the deadline plus one statement limit: about 15 s with the
+defaults (`INDEX_DRIFT_DEADLINE_MILLIS` 10 s, `INDEX_DRIFT_STATEMENT_TIMEOUT_MILLIS` 5 s) and at most
+60 s at the ceilings (the deadline never exceeds 30 s and the statement limit never exceeds the
+deadline). The bound holds when OpenSearch stops answering too: each search stops waiting on the
+client side just after its `cancel_after_time_interval`, not at `OS_SOCKET_TIMEOUT`. With several
+`OS_*` hosts configured the client tries the next host after a timeout, so with several hung hosts
+the wait is a multiple of that. Do not run the report during a rolling upgrade or schema maintenance: a startup task on
+another node that alters one of these tables is exactly the operation that would wait.
+
+| Status | When |
+|---|---|
+| 400 | A bad `index`, `limit`, `since`, `contentType` or cursor; the message names the parameter. Also a `limit` too small for the documents without `identifier_dotraw`, which are reported together; the message gives the smallest `limit` that works. Also a cursor sent with other `contentType` or `since` values than the call that issued it: a cursor resumes only the walk it came from |
+| 403 | Not a migration support user; the body is only `Access denied` |
+| 409 | Phase 0; no OpenSearch index recorded for the slot or it does not exist; the cursor's index is no longer the slot's; the Elasticsearch and OpenSearch index stores name different indices for the slot (a switchover whose best-effort copy to the OpenSearch store failed, so the two stores no longer agree on what production reads); in phases 2 and 3, the OpenSearch store has no index for the slot, so production cannot search it; a new full reindex realigns them |
+| 429 | Another drift call is running on any node |
+| 503 | A time limit was hit; OpenSearch failed, timed out or lost shards; a tie group larger than one window |
+
+The response is the page itself, with no `ResponseEntityView` envelope.
+
 #### Tag manipulation is the sole responsibility of `IndexTag`
 
 All read/write of the vendor marker on an index name MUST go through the `IndexTag` enum.
@@ -312,6 +1027,16 @@ so a future change of the literal — or its removal — does not require touchi
 - A worker picks up a unit of work and writes/deletes from the index
 - **Writes always happen after a DB commit** to guarantee DB ↔ index consistency
 
+### Failures
+- One journal row stands for every document of an identifier (each language, working and live,
+  each engine in Phase 2). It is deleted only after the whole batch reported back and **every**
+  document of it succeeded, so a sibling's success never erases a failure (#37270)
+- Each failure adds 1 to the row's priority; when `RETRY_FAILED_INDEX_TIMES` runs out the row is
+  **parked** at `ERROR (400)` + its priority and the worker stops reading it
+- A parked row comes back only through `POST /api/v1/index/failed/retry` (Maintenance → Index →
+  *Retry skipped Reindex Records*), a new save of the content, or a full reindex.
+  `GET /api/v1/index/failed` lists every row that failed at least once, `parked` or `retrying`
+
 ### Write triggers
 | Trigger                    | Live            | Working         |
 |----------------------------|-----------------|-----------------|
@@ -371,6 +1096,41 @@ single-index cluster.
   expensive on very large customers), not as a code-level exclusion.
 - Safety guards (e.g. the active-index delete guard, which blocks deleting the live/working index)
   exist to **reproduce** the single-index UX, not to protect OS from the operator.
+
+### Index pointer ops (`activateIndex` / `deactivateIndex`) are name-driven, not existence-checked
+
+`activateIndex` and `deactivateIndex` update the **pointer stores** (`indicies` for ES,
+`VersionedIndices` for OS) by index **name** — they deliberately do **not** verify that the named
+index exists in the cluster. This is load-bearing for the mirror model: during **migration catchup**
+the ES and OS names diverge (see "Index name divergence between providers") and the OS physical index
+may not be built yet, so activation mirrors the pointer **optimistically** and lets catchup fill in
+the OS side. The contract is asserted in `ContentletIndexAPIImplMigrationIntegrationTest` — *"the OS
+DB pointer reflects the name passed in, regardless of which index the OS cluster actually holds"* and
+*"deactivateIndex never validates cluster existence … a pointer-store update driven by the name
+pattern, not by cluster state"*.
+
+**Do not add a hard existence guard to `activateIndex`.** The failure it would target is real:
+reactivating an **old, pre-migration backup index** (kept as a rollback point) that never received an
+OS copy leaves OS pointing at a non-existent index → in Phase 3 (no ES fallback) search returns empty
+= "content lost". But at activation time the dangerous case is **indistinguishable** from the
+legitimate one:
+
+- ✅ the OS copy will exist in a moment — normal dual-write **catchup** (the index is being built), vs.
+- ❌ the OS copy will never exist — an old backup that nothing is migrating.
+
+Both are "no OS copy right now". A point-in-time `indexExists` check cannot tell "not built **yet**"
+from "**never** built", so a hard guard blocks the legitimate catchup too and breaks normal migration
+operation. This was tried and reverted (PR #36880): the guard failed 6 integration tests in the
+OpenSearch Upgrade Suite that assert exactly this catchup behavior — the tests are the design
+contract, not stale coverage.
+
+**The intended mitigation is the migration-readiness endpoint, not a guard on activate.** An active
+index with no OS counterpart is a *state to report*, not a per-operation precondition to enforce. The
+readiness endpoint (see "Migration-readiness endpoint (pre-phase-change advisory)") detects a
+`MISSING_COUNTERPART` for the active working/live and marks the phase **not safe to advance** —
+gating the Phase-3 promotion, which is where the real damage would occur. Reactivating an un-mirrored
+backup is recovered the normal way: turn the migration off (set the phase to 0) to roll back freely,
+or run a full reindex to rebuild the OS side.
 
 ## Design Rules
 

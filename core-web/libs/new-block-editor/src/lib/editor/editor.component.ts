@@ -13,16 +13,16 @@ import {
     input,
     numberAttribute,
     OnDestroy,
+    OnInit,
     output,
     signal
 } from '@angular/core';
 import { ControlValueAccessor, NG_VALUE_ACCESSOR } from '@angular/forms';
 
-import { ConfirmationService } from 'primeng/api';
-import { ConfirmDialog } from 'primeng/confirmdialog';
 import { DialogService } from 'primeng/dynamicdialog';
 
 import { type AnyExtension, Editor, type JSONContent } from '@tiptap/core';
+import { emojis } from '@tiptap/extension-emoji';
 import { type EditorView } from '@tiptap/pm/view';
 
 import { DotMessageService } from '@dotcms/data-access';
@@ -42,21 +42,21 @@ import { EditorToolbarStore } from './components/toolbar/editor-toolbar.store';
 import { ToolbarComponent } from './components/toolbar/toolbar.component';
 import { syncCharacterStatsFromEditor } from './editor-character-stats';
 import { handleEditorProseMirrorClick } from './editor-chrome-click';
-import { handleMediaDrop } from './editor.utils';
+import { type MediaUploaders } from './extensions/asset-uploader/asset-uploader.extension';
 import { createEditorExtensions } from './extensions/editor-extensions';
 import { type ContentletEditEvent } from './extensions/nodes/contentlet/contentlet.extension';
 import { SELECTION_PRESERVE_KEY } from './extensions/selection-preserve.extension';
-import { ContentletEditUrlService } from './services/contentlet-edit-url.service';
 import { DotUploadService } from './services/dot-upload.service';
 import { EditorModalService } from './services/editor-modal.service';
 import { EditorPopoverService } from './services/editor-popover.service';
 import { EditorStore } from './store/editor.store';
+import { contentMatchesEditorDocument } from './utils/content-match.utils';
+import { healEmojiHtml, healEmojiNodes } from './utils/emoji-heal.utils';
 import { loadRemoteExtensions, parseCustomBlocksField } from './utils/remote-extensions.loader';
-
-/** Stringifies the editor document for form output (plain ProseMirror JSON, no extra attrs). */
-function editorDocumentJsonText(editor: Editor): string {
-    return JSON.stringify(editor.getJSON());
-}
+import {
+    preserveUnknownNodesInDocument,
+    restoreUnknownBlockNodes
+} from './utils/unknown-block.utils';
 
 /**
  * Keeps "scroll the caret into view" confined to the editor's own scroll container.
@@ -123,21 +123,12 @@ function parseAllowedContentTypes(field: DotCMSContentTypeField | undefined): st
     return field?.fieldVariables?.find((v) => v.key === 'contentTypes')?.value ?? '';
 }
 
-/** True when {@link parsed} represents the same document already in {@link editor}. */
-function editorContentMatchesParsed(editor: Editor, parsed: string | JSONContent): boolean {
-    const currentJson = editorDocumentJsonText(editor);
-    if (typeof parsed === 'string') {
-        const trimmed = parsed.trimStart();
-        if (trimmed.startsWith('{')) {
-            try {
-                return JSON.stringify(JSON.parse(parsed)) === currentJson;
-            } catch {
-                return false;
-            }
-        }
-        return parsed === editor.getHTML();
-    }
-    return JSON.stringify(parsed) === currentJson;
+function getKnownNodeNames(editor: Editor): Set<string> {
+    return new Set(Object.keys(editor.schema.nodes));
+}
+
+function getKnownMarkNames(editor: Editor): Set<string> {
+    return new Set(Object.keys(editor.schema.marks));
 }
 
 /**
@@ -174,15 +165,19 @@ function normalizeEditorContent(
     selector: 'dot-block-editor',
     changeDetection: ChangeDetectionStrategy.OnPush,
     styleUrls: ['./editor.component.css'],
+    host: {
+        // Turns the host into a full-height flex column when `fillHeight` is set, so the
+        // editor stretches to fill a bounded parent (e.g. the UVE sidebar drawer) instead
+        // of collapsing to its default fixed height. See `:host(.dot-block-editor--fill-height)`.
+        '[class.dot-block-editor--fill-height]': 'fillHeight()'
+    },
     providers: [
         EditorStore,
         SlashMenuService,
         EditorPopoverService,
         EditorModalService,
         EditorToolbarStore,
-        ContentletEditUrlService,
         DialogService,
-        ConfirmationService,
         {
             provide: NG_VALUE_ACCESSOR,
             useExisting: forwardRef(() => DotCMSEditorComponent),
@@ -200,7 +195,6 @@ function normalizeEditorContent(
         LinkPopoverComponent,
         AssetByUrlPopoverComponent,
         ToolbarComponent,
-        ConfirmDialog,
         DotMessagePipe
     ],
     template: `
@@ -208,6 +202,7 @@ function normalizeEditorContent(
             <div [class]="panelClass()">
                 @if (editor(); as ed) {
                     <dot-toolbar
+                        class="shrink-0"
                         [editor]="ed"
                         [isFullscreen]="isFullscreen()"
                         (fullscreenToggle)="toggleFullscreen()"
@@ -215,18 +210,19 @@ function normalizeEditorContent(
                     <div
                         class="editor-scroll-container relative overflow-y-auto overscroll-contain"
                         [class.editor-scroll-container--locked]="anyOverlayOpen()"
-                        [style]="
-                            isFullscreen()
-                                ? 'flex: 1; min-height: 0;'
-                                : 'height: 500px; resize: vertical; min-height: 200px;'
-                        ">
+                        [style]="scrollContainerStyle()">
+                        <!--
+                            role / aria-multiline / aria-label are NOT here: ngx-tiptap mounts
+                            ProseMirror's contenteditable as a CHILD of this element, so this
+                            div never receives focus. Naming it left the element a screen reader
+                            actually lands on unnamed, and declared a second, nested
+                            role="textbox". Those three now ride on the contenteditable itself,
+                            via editorProps.attributes in buildEditor().
+                        -->
                         <div
                             tiptap
                             [editor]="ed"
                             class="prose max-w-none"
-                            role="textbox"
-                            aria-multiline="true"
-                            [attr.aria-label]="'dot.block.editor.editor.aria-label' | dm"
                             aria-haspopup="listbox"
                             aria-controls="slash-command-menu"
                             [attr.aria-expanded]="menuService.isOpen()"
@@ -235,7 +231,7 @@ function normalizeEditorContent(
                     </div>
 
                     <div
-                        class="flex items-center gap-4 border-t border-gray-100 px-8 py-3 text-sm text-gray-500"
+                        class="flex shrink-0 items-center gap-4 border-t border-gray-100 px-8 py-3 text-sm text-gray-500"
                         aria-live="polite"
                         [attr.aria-label]="'dot.block.editor.editor.stats.aria-label' | dm">
                         <span>
@@ -267,13 +263,12 @@ function normalizeEditorContent(
                     <dot-image-popover [editor]="ed" />
                     <dot-link-popover [editor]="ed" />
                     <dot-asset-by-url-popover [editor]="ed" />
-                    <p-confirmdialog [style]="{ width: '32rem', maxWidth: '90vw' }" />
                 }
             </div>
         </div>
     `
 })
-export class DotCMSEditorComponent implements OnDestroy, ControlValueAccessor {
+export class DotCMSEditorComponent implements OnInit, OnDestroy, ControlValueAccessor {
     /** Slash menu state; used by the template for ARIA on the ProseMirror surface. */
     protected readonly menuService = inject(SlashMenuService);
 
@@ -283,7 +278,7 @@ export class DotCMSEditorComponent implements OnDestroy, ControlValueAccessor {
     /** Opens/closes caret-anchored popovers and supplies payloads (e.g. link edit context). */
     private readonly popovers = inject(EditorPopoverService);
 
-    /** Uploads user-dropped image and video files to dotCMS. */
+    /** Uploads user-dropped image, video, and audio files to dotCMS. */
     private readonly dotUpload = inject(DotUploadService);
 
     /** Document root for fullscreen scroll lock and global key listeners. */
@@ -309,6 +304,18 @@ export class DotCMSEditorComponent implements OnDestroy, ControlValueAccessor {
      * character limit, custom styles, count bar visibility, and custom remote extensions.
      */
     readonly field = input<DotCMSContentTypeField | undefined>(undefined);
+
+    /**
+     * The name announced for the editable surface.
+     *
+     * The field's own name when there is one: on a content type with several rich-text fields the
+     * generic string is identical for all of them, so a screen reader cannot tell which one is
+     * focused. Falls back to the translated generic label where the editor runs standalone, with
+     * no field behind it.
+     */
+    protected readonly $accessibleName = computed(
+        () => this.field()?.name || this.dotMessageService.get('dot.block.editor.editor.aria-label')
+    );
 
     /**
      * The DotCMS contentlet currently being edited.
@@ -339,6 +346,18 @@ export class DotCMSEditorComponent implements OnDestroy, ControlValueAccessor {
      * originating outside the editor (e.g. required, custom validators).
      */
     readonly hasError = input(false, { transform: booleanAttribute });
+
+    /**
+     * When true, the editor stretches to fill 100% of its parent's height instead of
+     * using the default fixed, resizable height. The toolbar and stats bar keep their
+     * natural height; the scroll surface consumes the remaining space.
+     *
+     * Set by hosts that render the editor inside a bounded container — e.g. the UVE
+     * block-editor sidebar drawer — where the editor should fill the available height
+     * (minus the drawer's own footer buttons). Requires the parent to give the host a
+     * definite height (the host becomes a flex column via `dot-block-editor--fill-height`).
+     */
+    readonly fillHeight = input(false, { transform: booleanAttribute });
 
     /**
      * Emits the editor document as a ProseMirror JSON object on every change.
@@ -396,13 +415,30 @@ export class DotCMSEditorComponent implements OnDestroy, ControlValueAccessor {
     private pendingValue: string | JSONContent | null = null;
 
     /**
+     * The raw `value` reference most recently loaded into the editor, or `undefined` when
+     * nothing has been loaded yet.
+     *
+     * Compared by identity, never serialized. This exists because the value effect below is
+     * re-run by Angular without any of its inputs changing: selecting a node with an Angular
+     * node view makes `ngx-tiptap` write that node view's `selected` input, and Angular's
+     * `setInput` marks every ancestor view dirty, which re-flushes this component's effects
+     * (#36985). Measured: wrapping the effect's reads in `untracked()` — leaving it with zero
+     * dependencies — does not stop it re-running, so narrowing dependencies cannot fix this.
+     *
+     * Identity is the right gate because `setInput` returns early when the new value is
+     * `Object.is`-equal to the previous one, so on a spurious re-run the host has written
+     * nothing and `value()` yields the very same object.
+     */
+    #loadedValue: string | JSONContent | undefined = undefined;
+
+    /**
      * Buffers a {@link setDisabledState} call that arrives before the editor exists.
      * Applied right after {@link buildEditor} returns.
      */
     private pendingDisabled: boolean | null = null;
 
     /**
-     * Constructs the underlying TipTap editor with dotCMS extensions, drop handling,
+     * Constructs the underlying TipTap editor with dotCMS extensions, upload handling,
      * and stats sync. Returns the new instance instead of assigning it, so the caller
      * can pin it inside the {@link editor} signal in a single, atomic update.
      *
@@ -410,28 +446,32 @@ export class DotCMSEditorComponent implements OnDestroy, ControlValueAccessor {
      * `customBlocks` field variable. Empty for the fast path.
      */
     private buildEditor(remoteExtensions: AnyExtension[]): Editor {
+        const uploaders: MediaUploaders = {
+            uploadImage: (file) => this.dotUpload.uploadImage(file),
+            uploadVideo: (file) => this.dotUpload.uploadVideo(file),
+            uploadAudio: (file) => this.dotUpload.uploadAudio(file)
+        };
         const editor: Editor = new Editor({
             onCreate: ({ editor }) => syncCharacterStatsFromEditor(editor, this.stats),
             onUpdate: ({ editor }) => {
                 syncCharacterStatsFromEditor(editor, this.stats);
-                const json = this.withDocStats(editor.getJSON());
-                this.onChange(JSON.stringify(json));
-                this.valueChange.emit(json);
+                this.emitValue(editor);
             },
             onBlur: () => {
                 this.onTouched();
             },
             editorProps: {
-                handleDrop: (view, event, slice, moved) =>
-                    handleMediaDrop(
-                        editor,
-                        view,
-                        event as DragEvent,
-                        slice,
-                        moved,
-                        (file) => this.dotUpload.uploadImage(file),
-                        (file) => this.dotUpload.uploadVideo(file)
-                    ),
+                // ProseMirror owns the contenteditable, and ngx-tiptap mounts it as a child of
+                // the host div — so this is the only way to put attributes on the element that
+                // actually takes focus. Binding them in the template puts them on the parent,
+                // which announces nothing.
+                attributes: {
+                    role: 'textbox',
+                    'aria-multiline': 'true',
+                    'aria-label': this.$accessibleName()
+                },
+                // Drops and pastes of files live in the `assetUploader` extension, registered
+                // through `createEditorExtensions` with `uploaders` below.
                 handleScrollToSelection: (view) => scrollCaretIntoEditorContainer(view)
             },
             extensions: createEditorExtensions(
@@ -439,7 +479,8 @@ export class DotCMSEditorComponent implements OnDestroy, ControlValueAccessor {
                 parseAllowedBlocks(this.field()),
                 this.injector,
                 this.dotMessageService,
-                remoteExtensions
+                remoteExtensions,
+                uploaders
             ),
             content: ''
         });
@@ -447,9 +488,132 @@ export class DotCMSEditorComponent implements OnDestroy, ControlValueAccessor {
     }
 
     /**
-     * Pins a freshly built editor inside the {@link editor} signal and drains any
-     * value / disabled state that arrived through {@link ControlValueAccessor} while
-     * the editor was still mounting on the slow path.
+     * Pushes the editor's current document out to the host — the reactive-form control and the
+     * `valueChange` output.
+     *
+     * Shared by {@link buildEditor}'s `onUpdate` and by {@link loadContent} when the emoji heal
+     * rewrote something, so both paths emit the identical shape. They used to differ, which is
+     * how a healed document could sit in the editor while the form control still held the
+     * unhealed string.
+     */
+    private emitValue(editor: Editor): void {
+        const currentJson = editor.getJSON();
+        const json = this.withDocStats({
+            ...currentJson,
+            content: restoreUnknownBlockNodes(currentJson.content ?? [])
+        });
+
+        this.onChange(JSON.stringify(json));
+        this.valueChange.emit(json);
+    }
+
+    /**
+     * Replaces the editor's document with `content`, normalizing it first: unknown node types
+     * become the `dotUnsupportedBlock` placeholder so custom blocks survive the round trip, and
+     * legacy `emoji` nodes become the text they should always have been.
+     *
+     * Every load goes through here — the initial one from {@link commitEditor}, later host
+     * pushes from the `value` effect, and reactive-forms writes from {@link writeValue} — so
+     * there is one place where the document is replaced rather than three near-copies.
+     *
+     * **Order matters, and the heal must run LAST.** An earlier revision ran it first and claimed
+     * the order made no difference. It does: `preserveUnknownBlockNodes` swallows an unknown node
+     * whole into `attrs.originalNode`, which `unknown-block.util.ts` documents as inert data kept
+     * byte-for-byte as stored — the mark pass skips `dotUnsupportedBlock` precisely to honour that.
+     * Healing first meant rewriting `emoji` nodes nested inside a customer's custom block before
+     * that payload was stashed, so the "original" restored on save was not the original.
+     *
+     * Running the heal after makes the payload structurally unreachable — it lives in `attrs`, and
+     * `healNode` only recurses into `content` — rather than relying on a known-node-name list
+     * staying in sync.
+     */
+    private loadContent(editor: Editor, content: string | JSONContent): void {
+        const parsed = normalizeEditorContent(content);
+
+        if (typeof parsed === 'string') {
+            // A non-JSON string value is treated as HTML by `normalizeEditorContent`. dotCMS does
+            // not store Story Block fields that way, but hosts embedding the editor can pass HTML —
+            // and that markup can carry rendered emoji spans, so it needs healing too.
+            //
+            // `transformPastedHTML` does NOT cover this: it only runs on paste. Without the call
+            // below, the `fallbackImage` span's inner `<img src="cdn.jsdelivr.net/…">` is left
+            // exposed and `DotImage` claims it as a dotCMS image node.
+            const healedHtml = healEmojiHtml(parsed, emojis);
+
+            editor.commands.setContent(healedHtml, { emitUpdate: false });
+
+            // Emit for the same reason the JSON path does: without it the host keeps the unhealed
+            // string and a plain Save throws the repair away. Gated on the heal having actually
+            // rewritten something, so an HTML value with no emoji span leaves the form pristine.
+            if (healedHtml !== parsed) {
+                this.emitHealedValue(editor);
+            }
+
+            return;
+        }
+
+        const preserved = preserveUnknownNodesInDocument(
+            parsed,
+            getKnownNodeNames(editor),
+            getKnownMarkNames(editor)
+        );
+        const healed = healEmojiNodes(preserved, emojis);
+
+        editor.commands.setContent(healed, { emitUpdate: false });
+
+        // `emitUpdate: false` above is deliberate: a host push or a reactive-forms write must not
+        // look like an author edit. But when the heal actually rewrote something, the document in
+        // the editor no longer matches the value the host is holding, and without an emit the
+        // repair is lost the moment the author saves without typing anything — which is exactly
+        // what they would do, having seen the © render correctly.
+        //
+        // `healEmojiNodes` returns the SAME reference when it changed nothing, so this fires only
+        // for content that actually carried an `emoji` node. Everything else is untouched and the
+        // form stays pristine.
+        //
+        // Deferred to a microtask because `writeValue` is one of this method's callers, and
+        // calling `onChange` synchronously inside it trips Angular's "value changed after it was
+        // checked" check (NG0100).
+        if (healed !== preserved) {
+            this.emitHealedValue(editor);
+        }
+    }
+
+    /**
+     * Emits after a healing load.
+     *
+     * Deferred to a microtask because `writeValue` is one of `loadContent`'s callers, and calling
+     * `onChange` synchronously inside it trips Angular's "value changed after it was checked"
+     * check (NG0100).
+     *
+     * FINDING 5: the stats sync is not incidental. `withDocStats` bails when `charCount()` is `<= 0`
+     * and `syncCharacterStatsFromEditor` runs only from `onCreate` / `onUpdate` — and this path
+     * sets content with `emitUpdate: false`, so nothing had refreshed the count. Without the sync
+     * the healed emit silently drops `charCount`, `wordCount` and `readingTime` from the stored
+     * document.
+     */
+    private emitHealedValue(editor: Editor): void {
+        queueMicrotask(() => {
+            if (editor.isDestroyed) {
+                return;
+            }
+
+            syncCharacterStatsFromEditor(editor, this.stats);
+            this.emitValue(editor);
+        });
+    }
+
+    /**
+     * Pins a freshly built editor inside the {@link editor} signal and loads the initial
+     * document — from the {@link ControlValueAccessor} write that arrived while the editor was
+     * still mounting, or from the `value` input when the host is the web component.
+     *
+     * This is the single load point for both hosts, which is why no host detection is needed:
+     * the reactive-forms host never sets `value`, and the web-component host never calls
+     * `writeValue`. It deliberately mirrors the legacy editor, which loads once in
+     * `editor.on('create')` and does not react to `value` afterwards — and does not have
+     * #36985 as a result. `on('create')` itself is unusable here because it fires inside
+     * `new Editor(...)`, before {@link editor} is set on the line below.
      */
     private commitEditor(editor: Editor): void {
         this.editor.set(editor);
@@ -459,12 +623,21 @@ export class DotCMSEditorComponent implements OnDestroy, ControlValueAccessor {
             this.pendingDisabled = null;
         }
 
+        // Reactive forms take precedence: a `writeValue` that arrived during mounting is the
+        // authoritative content for that host. Only one of the two ever has a value.
         if (this.pendingValue !== null) {
-            const parsed = normalizeEditorContent(this.pendingValue);
-            if (!editorContentMatchesParsed(editor, parsed)) {
-                editor.commands.setContent(parsed, { emitUpdate: false });
+            if (this.pendingValue !== '') {
+                this.loadContent(editor, this.pendingValue);
             }
             this.pendingValue = null;
+
+            return;
+        }
+
+        const initial = this.value();
+        if (initial) {
+            this.#loadedValue = initial;
+            this.loadContent(editor, initial);
         }
     }
 
@@ -504,17 +677,38 @@ export class DotCMSEditorComponent implements OnDestroy, ControlValueAccessor {
     }
 
     /** Backdrop/layout classes for the outer wrapper (fullscreen dimmer vs inline). */
-    protected readonly wrapperClass = computed(() =>
-        this.isFullscreen()
-            ? 'fixed inset-0 z-[9998] flex items-center justify-center bg-black/50'
-            : ''
-    );
+    protected readonly wrapperClass = computed(() => {
+        if (this.isFullscreen()) {
+            return 'fixed inset-0 z-[9998] flex items-center justify-center bg-black/50';
+        }
+
+        // Fill mode: become a flex column that consumes the host's full height so the panel
+        // below can stretch. `min-h-0` lets it shrink inside a flex parent.
+        return this.fillHeight() ? 'flex flex-col h-full min-h-0' : '';
+    });
 
     /** Inner panel sizing and chrome classes (fullscreen vs default card layout). */
-    protected readonly panelClass = computed(() =>
-        this.isFullscreen()
-            ? 'relative flex flex-col w-[90vw] h-[90vh] rounded-lg border border-gray-200 bg-white overflow-hidden'
-            : 'relative rounded-lg border border-gray-200'
+    protected readonly panelClass = computed(() => {
+        if (this.isFullscreen()) {
+            return 'relative flex flex-col w-[90vw] h-[90vh] rounded-lg border border-gray-200 bg-white overflow-hidden';
+        }
+
+        // Fill mode: flex column that grows to fill the wrapper, so the toolbar + stats bar
+        // take their natural height and the scroll surface consumes the rest.
+        return this.fillHeight()
+            ? 'relative flex flex-col flex-1 min-h-0 overflow-hidden rounded-lg border border-gray-200'
+            : 'relative rounded-lg border border-gray-200';
+    });
+
+    /**
+     * Inline styles for the scroll surface. In fullscreen or fill mode it flexes to consume
+     * the remaining height (toolbar + stats bar excluded); otherwise it uses the default
+     * fixed, user-resizable height.
+     */
+    protected readonly scrollContainerStyle = computed(() =>
+        this.isFullscreen() || this.fillHeight()
+            ? 'flex: 1; min-height: 0;'
+            : 'height: 500px; resize: vertical; min-height: 200px;'
     );
 
     /**
@@ -551,18 +745,28 @@ export class DotCMSEditorComponent implements OnDestroy, ControlValueAccessor {
             this.store.setLanguageId(id);
         });
 
-        // Sync value input → editor (for web component / non-CVA usage).
-        // Guard: skip when value is empty to avoid overriding CVA-set content on init;
-        // skip when unchanged so two-way [value] + (valueChange) does not reset the cursor.
-        // Also tracks `editor()` so the effect re-fires once the slow-path editor mounts.
+        // Sync value input → editor, for the web-component host where there is no
+        // ControlValueAccessor. The initial load happens in `commitEditor`; this effect exists
+        // only to pick up a host that later swaps in a different document.
+        //
+        // Angular re-runs this effect whenever any descendant Angular node view writes an input
+        // — which happens every time a `dotContent` or `codeBlock` node is selected. Nothing it
+        // reads has changed on those runs, so the identity check below is what makes a click
+        // free. Do NOT replace it with a content comparison: that is what #36985 was, and the
+        // whole point is to answer without inspecting the document at all.
+        //
+        // Bail order is load-bearing. Emptiness must be tested before the latch, or `''` latches
+        // and content never loads. The editor and drag bails must NOT latch either, or the
+        // value would be discarded and never retried (#36976 — a setContent mid-drag turns a
+        // move into a duplicate).
         effect(() => {
             const v = this.value();
             if (!v) return;
+            if (v === this.#loadedValue) return;
             const ed = this.editor();
-            if (!ed) return;
-            const parsed = normalizeEditorContent(v);
-            if (editorContentMatchesParsed(ed, parsed)) return;
-            ed.commands.setContent(parsed, { emitUpdate: false });
+            if (!ed || ed.view.dragging) return;
+            this.#loadedValue = v;
+            this.loadContent(ed, v);
         });
 
         // Preserve selection highlight while any popover or slash menu is open
@@ -591,12 +795,24 @@ export class DotCMSEditorComponent implements OnDestroy, ControlValueAccessor {
                 this.document.body.style.overflow = '';
             });
         });
+    }
 
-        // Editor init: fast path (no customBlocks) is synchronous so existing tests
-        // and consumers see no behaviour change. Slow path (customBlocks set) defers
-        // construction until the remote ES-module URLs resolve — TipTap's schema is
-        // frozen at construction time, so adding extensions later is impossible
-        // without destroying the editor and losing ProseMirror state.
+    /**
+     * Builds the TipTap editor once the `field` input is bound.
+     *
+     * This MUST run in {@link ngOnInit}, not the constructor: `field` is a signal
+     * `input()` and Angular binds inputs *after* construction, so reading `this.field()`
+     * in the constructor always sees `undefined` — which silently skips every customer's
+     * `customBlocks` remote extensions (the editor would boot without them and then fail
+     * to parse stored content that references their node types). See #36646.
+     *
+     * Fast path (no customBlocks) builds synchronously. Slow path (customBlocks set) defers
+     * construction until the remote ES-module URLs resolve — TipTap's schema is frozen at
+     * construction time, so extensions must all be present before `new Editor`. `writeValue`
+     * / `setDisabledState` arriving before the editor mounts are buffered via
+     * {@link pendingValue} / {@link pendingDisabled} and drained in {@link commitEditor}.
+     */
+    ngOnInit(): void {
         const parsedCustomBlocks = parseCustomBlocksField(this.field());
         if (parsedCustomBlocks.extensions.length === 0) {
             this.commitEditor(this.buildEditor([]));
@@ -664,9 +880,16 @@ export class DotCMSEditorComponent implements OnDestroy, ControlValueAccessor {
             this.pendingValue = content ?? '';
             return;
         }
-        const parsed = normalizeEditorContent(content);
-        if (editorContentMatchesParsed(ed, parsed)) return;
-        ed.commands.setContent(parsed, { emitUpdate: false });
+        if (ed.view.dragging) return;
+
+        // The only call site that still compares documents. Angular reactive forms can
+        // legitimately write more than once — `setValue`, `patchValue`, `reset` — and unlike the
+        // `value` input there is no stable reference to latch on, because the host stringifies.
+        // The value effect uses an identity latch instead, and `commitEditor` is a one-shot
+        // drain that needs no guard at all.
+        if (contentMatchesEditorDocument(ed, content ?? '')) return;
+
+        this.loadContent(ed, content ?? '');
     }
 
     /** @inheritdoc */

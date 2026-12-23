@@ -22,6 +22,7 @@ import java.sql.SQLException;
 import java.sql.Savepoint;
 import java.util.*;
 import java.util.concurrent.TimeUnit;
+import java.util.function.Supplier;
 import java.util.jar.JarEntry;
 import java.util.jar.JarFile;
 import java.util.stream.Collectors;
@@ -743,13 +744,13 @@ public class HibernateUtil {
                         out.append(new String(b, 0, n));
                     }
                     Logger.debug(HibernateUtil.class,
-                            "Loading Hibernate Mapping from: " + plugin.getName());
+                            () -> "Loading Hibernate Mapping from: " + plugin.getName());
                     cfg.addXML(out.toString());
                 }
             } catch (IOException e) {
-                Logger.debug(HibernateUtil.class, "IOException: " + e.getMessage(), e);
+                Logger.debug(HibernateUtil.class, e, () -> "IOException: " + e.getMessage());
             } catch (MappingException e) {
-                Logger.debug(HibernateUtil.class, "MappingException: " + e.getMessage(), e);
+                Logger.debug(HibernateUtil.class, e, () -> "MappingException: " + e.getMessage());
             }
         }
         Logger.debug(HibernateUtil.class, "Done loading Hibernate Mappings from plugins ");
@@ -1061,6 +1062,59 @@ public class HibernateUtil {
         } else {
             listener.run();
         }
+    }
+
+    /**
+     * Returns the synchronous commit listener registered under {@code tag} in the current
+     * transaction, creating and registering it first when there is none yet.
+     * <p>
+     * Use it when every call in one transaction should add to a single listener instead of
+     * registering one listener per call. {@link #addCommitListener(String, Runnable)} cannot do
+     * that: it replaces whatever is already registered under the tag, so only the last call's
+     * work would run. The listener lives in this class's own per-thread state, so a commit, a
+     * rollback, {@link #closeSession()} or a new {@link #startTransaction()} discards it with
+     * every other listener.
+     *
+     * @param tag     identifies the listener within the transaction
+     * @param factory creates the listener the first time it is asked for in a transaction
+     * @param <T>     the listener's type
+     * @return the transaction's listener; empty when no transaction is open or listeners are
+     * disabled for this thread, in which case the caller should do the work at once, as
+     * {@link #addCommitListener(String, Runnable)} would
+     */
+    @SuppressWarnings("unchecked")
+    public static <T extends Runnable> Optional<T> getOrAddSyncCommitListener(final String tag,
+            final Supplier<T> factory) {
+        if (!DbConnectionFactory.inTransaction()
+                || getTransactionListenersStatus() == TransactionListenerStatus.DISABLED) {
+            return Optional.empty();
+        }
+        final Runnable registered = syncCommitListeners.get()
+                .computeIfAbsent(tag, key -> new DotSyncRunnable(factory.get()));
+        return Optional.of((T) ((DotSyncRunnable) registered).getRunnable());
+    }
+
+    /**
+     * Returns the synchronous commit listener that
+     * {@link #getOrAddSyncCommitListener(String, Supplier)} registered under {@code tag} in the
+     * current transaction, without registering one when there is none. Use it on paths that only
+     * need to know what the transaction has done so far, so a read does not leave a listener behind
+     * in every transaction it runs in.
+     *
+     * @param tag identifies the listener within the transaction
+     * @param <T> the listener's type
+     * @return the listener registered under the tag; empty when there is none. This looks only at
+     * the thread's listener map: a transaction ended without going through this class (for
+     * example {@code DbConnectionFactory.closeAndCommit}) leaves its listeners in place, so a
+     * caller that must not act on a finished transaction's listener also checks
+     * {@link DbConnectionFactory#inTransaction()}
+     */
+    @SuppressWarnings("unchecked")
+    public static <T extends Runnable> Optional<T> getSyncCommitListener(final String tag) {
+        final Runnable registered = syncCommitListeners.get().get(tag);
+        return registered instanceof DotSyncRunnable
+                ? Optional.of((T) ((DotSyncRunnable) registered).getRunnable())
+                : Optional.empty();
     }
 
     public static void addRollbackListener(Runnable listener) {

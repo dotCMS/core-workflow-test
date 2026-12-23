@@ -4,9 +4,6 @@ import { isFolder } from './functions';
 
 export const WORKFLOW_ACTION_ID = {
     NEW: 'NEW',
-    SAVE_AS_DRAFT: 'EDIT',
-    GOT_TO_EDIT_CONTENTLET: 'GOT_TO_EDIT_CONTENTLET',
-    GOT_TO_EDIT_PAGE: 'GOT_TO_EDIT_PAGE',
     PUBLISH: 'PUBLISH',
     UNPUBLISH: 'UNPUBLISH',
     ARCHIVE: 'ARCHIVE',
@@ -15,8 +12,9 @@ export const WORKFLOW_ACTION_ID = {
     DESTROY: 'DESTROY',
     COPY: 'COPY',
     MOVE: 'MOVE',
-    RENAME: 'RENAME',
-    DOWNLOAD: 'DOWNLOAD'
+    DOWNLOAD: 'DOWNLOAD',
+    LOCK: 'LOCK',
+    UNLOCK: 'UNLOCK'
 } as const;
 
 export type WORKFLOW_ACTION_ID = (typeof WORKFLOW_ACTION_ID)[keyof typeof WORKFLOW_ACTION_ID];
@@ -56,104 +54,17 @@ export interface ContentDriveWorkflowAction {
     name: string;
     id: WORKFLOW_ACTION_ID;
     showWhen?: ActionShowConditions;
-    /**
-     * Optional confirmation message key to display before executing the action.
-     * When present, the user will be prompted to confirm before the action is executed.
-     * The value should be a message key that will be translated via DotMessageService.
-     */
-    confirmationMessage?: string;
 }
 
-const GOT_TO_EDIT_CONTENTLET_ACTION: ContentDriveWorkflowAction = {
-    name: 'content.drive.worflow.action.edit-content',
-    id: WORKFLOW_ACTION_ID.GOT_TO_EDIT_CONTENTLET,
-    showWhen: {
-        isSingleSelection: true,
-        noneArchived: true,
-        isContentlet: true,
-        noneFolder: true
-    }
-};
-
-const GOT_TO_EDIT_PAGE_ACTION: ContentDriveWorkflowAction = {
-    name: 'content.drive.worflow.action.edit-page',
-    id: WORKFLOW_ACTION_ID.GOT_TO_EDIT_PAGE,
-    showWhen: {
-        isSingleSelection: true,
-        noneArchived: true,
-        isPage: true,
-        noneFolder: true
-    }
-};
-
-const SAVE_AS_DRAFT_ACTION: ContentDriveWorkflowAction = {
-    name: 'content.drive.worflow.action.save-draft',
-    id: WORKFLOW_ACTION_ID.SAVE_AS_DRAFT,
-    showWhen: {
-        noneArchived: true,
-        noneFolder: true
-    }
-};
-
-const PUBLISH_ACTION: ContentDriveWorkflowAction = {
-    name: 'Default-Action-Publish',
-    id: WORKFLOW_ACTION_ID.PUBLISH,
-    showWhen: {
-        noneArchived: true,
-        noneLive: true,
-        noneFolder: true
-    }
-};
-
-const UNPUBLISH_ACTION: ContentDriveWorkflowAction = {
-    name: 'Default-Action-Unpublish',
-    id: WORKFLOW_ACTION_ID.UNPUBLISH,
-    // Unpublish: showOn: ["LISTING", "LOCKED", "PUBLISHED", "UNLOCKED"]
-    showWhen: {
-        noneArchived: true,
-        allLive: true,
-        noneFolder: true
-    }
-};
-
-const ARCHIVE_ACTION: ContentDriveWorkflowAction = {
-    name: 'Default-Action-Archive',
-    id: WORKFLOW_ACTION_ID.ARCHIVE,
-    // Archive: showOn: ["LISTING", "ARCHIVED", "UNPUBLISHED", "UNLOCKED"]
-    showWhen: {
-        noneArchived: true,
-        noneFolder: true
-    }
-};
-
-const UNARCHIVE_ACTION: ContentDriveWorkflowAction = {
-    name: 'Default-Action-Unarchive',
-    id: WORKFLOW_ACTION_ID.UNARCHIVE,
-    showWhen: {
-        allArchived: true,
-        noneFolder: true
-    }
-};
-
-const DELETE_ACTION: ContentDriveWorkflowAction = {
-    name: 'Default-Action-Delete',
-    id: WORKFLOW_ACTION_ID.DELETE,
-    showWhen: {
-        allArchived: true,
-        noneFolder: true
-    },
-    confirmationMessage: 'content.drive.worflow.action.delete.confirm'
-};
-
-const RENAME_ACTION: ContentDriveWorkflowAction = {
-    name: 'content.drive.worflow.action.rename',
-    id: WORKFLOW_ACTION_ID.RENAME,
-    showWhen: {
-        isSingleSelection: true,
-        noneArchived: true,
-        noneFolder: true
-    }
-};
+/*
+ * Publish, Unpublish, Archive, Unarchive and Delete deliberately no longer live here. They are
+ * offered by the Workflow Center dialog's Quick Actions, which shows how many of the selected items
+ * each one applies to — something a flat toolbar button cannot express. Keeping them in both places
+ * meant the same action appeared twice, reached by two different code paths.
+ *
+ * Edit Content and Edit Page are gone from the toolbar too: a row opens its editor, and so does
+ * its context menu. The toolbar keeps the one action the dialog does not cover: Download.
+ */
 
 const DOWNLOAD_ACTION: ContentDriveWorkflowAction = {
     name: 'download',
@@ -165,22 +76,13 @@ const DOWNLOAD_ACTION: ContentDriveWorkflowAction = {
     }
 };
 
-export const DEFAULT_WORKFLOW_ACTIONS = [
-    // Edit actions (most frequent)
-    GOT_TO_EDIT_CONTENTLET_ACTION,
-    GOT_TO_EDIT_PAGE_ACTION,
-    RENAME_ACTION,
-    // Content state (publication lifecycle)
-    SAVE_AS_DRAFT_ACTION,
-    PUBLISH_ACTION,
-    UNPUBLISH_ACTION,
-    // Asset operations
-    DOWNLOAD_ACTION,
-    // Removal actions (increasing severity)
-    ARCHIVE_ACTION,
-    UNARCHIVE_ACTION,
-    DELETE_ACTION
-];
+/**
+ * Actions shown as flat buttons in the toolbar when a selection is active.
+ *
+ * The publication-lifecycle and removal actions are intentionally absent, and so are the edit
+ * actions. See the note above `DOWNLOAD_ACTION`.
+ */
+export const DEFAULT_WORKFLOW_ACTIONS = [DOWNLOAD_ACTION];
 
 /**
  * Analyzes the selected items and returns conditions that determine

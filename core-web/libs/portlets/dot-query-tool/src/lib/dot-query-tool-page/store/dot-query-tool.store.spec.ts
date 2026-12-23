@@ -1,10 +1,13 @@
-import { createServiceFactory, mockProvider, SpectatorService } from '@openng/spectator/jest';
+import { createServiceFactory, mockProvider, SpectatorService } from '@openng/spectator/vitest';
 import { EMPTY, of, throwError } from 'rxjs';
+import { Mock, vi } from 'vitest';
 
 import {
+    buildPersistedQueryKey,
     DotCurrentUserService,
     DotHttpErrorManagerService,
-    DotMessageService
+    DotMessageService,
+    DotPropertiesService
 } from '@dotcms/data-access';
 import { ComponentStatus } from '@dotcms/dotcms-models';
 
@@ -31,28 +34,37 @@ const MOCK_RESPONSE = {
 
 describe('DotQueryToolStore', () => {
     let spectator: SpectatorService<InstanceType<typeof DotQueryToolStore>>;
-    let searchSpy: jest.Mock;
+    let searchSpy: Mock;
 
     const createService = createServiceFactory({
         service: DotQueryToolStore,
         providers: [
             mockProvider(DotQueryToolService, {
-                search: jest.fn().mockReturnValue(of(MOCK_RESPONSE))
+                search: vi.fn().mockReturnValue(of(MOCK_RESPONSE))
             }),
-            mockProvider(DotHttpErrorManagerService, { handle: jest.fn() }),
-            mockProvider(DotMessageService, { get: jest.fn().mockReturnValue('') }),
+            mockProvider(DotHttpErrorManagerService, { handle: vi.fn() }),
+            mockProvider(DotMessageService, { get: vi.fn().mockReturnValue('') }),
             mockProvider(DotCurrentUserService, {
-                getCurrentUser: jest.fn().mockReturnValue(of({ admin: true }))
+                getCurrentUser: vi.fn().mockReturnValue(of({ admin: true }))
+            }),
+            // Neutral: the store reads no flag (#38303). Provided so a stray read is observable.
+            mockProvider(DotPropertiesService, {
+                getFeatureFlags: vi.fn().mockReturnValue(of({}))
             })
         ]
     });
 
     beforeEach(() => {
+        window.localStorage.clear();
         spectator = createService();
         spectator.flushEffects();
-        searchSpy = spectator.inject(DotQueryToolService).search as jest.Mock;
+        searchSpy = spectator.inject(DotQueryToolService).search as Mock;
         searchSpy.mockClear();
         searchSpy.mockReturnValue(of(MOCK_RESPONSE));
+    });
+
+    afterEach(() => {
+        window.localStorage.clear();
     });
 
     it('initialises with INIT status and default pagination', () => {
@@ -64,6 +76,20 @@ describe('DotQueryToolStore', () => {
 
     it('hydrates isAdmin from the current user service', () => {
         expect(spectator.service.isAdmin()).toBe(true);
+    });
+
+    // #38303 (R14) — the page opens every result through the opener, which picks the editor, so the
+    // store reads no flag.
+    describe('feature flags', () => {
+        it('should fetch none', () => {
+            expect(
+                (spectator.inject(DotPropertiesService).getFeatureFlags as Mock).mock.calls.length
+            ).toBe(0);
+        });
+
+        it('should expose no flags slice', () => {
+            expect('flags' in spectator.service).toBe(false);
+        });
     });
 
     describe('setters', () => {
@@ -176,7 +202,7 @@ describe('DotQueryToolStore', () => {
         it('routes errors through DotHttpErrorManagerService and sets ERROR status', () => {
             const error = { status: 500 } as unknown;
             searchSpy.mockReturnValueOnce(throwError(() => error));
-            const handler = spectator.inject(DotHttpErrorManagerService).handle as jest.Mock;
+            const handler = spectator.inject(DotHttpErrorManagerService).handle as Mock;
 
             spectator.service.setQuery('+live:true');
             spectator.service.runSearch();
@@ -205,5 +231,53 @@ describe('DotQueryToolStore', () => {
         it('hasLoadedResults reflects loaded state plus non-empty contentlets', () => {
             expect(spectator.service.hasLoadedResults()).toBe(true);
         });
+    });
+});
+
+describe('DotQueryToolStore persistedQuery', () => {
+    const persistedKey = buildPersistedQueryKey('query-tool');
+
+    const createService = createServiceFactory({
+        service: DotQueryToolStore,
+        providers: [
+            mockProvider(DotQueryToolService, {
+                search: vi.fn().mockReturnValue(of(MOCK_RESPONSE))
+            }),
+            mockProvider(DotHttpErrorManagerService, { handle: vi.fn() }),
+            mockProvider(DotMessageService, { get: vi.fn().mockReturnValue('') }),
+            mockProvider(DotCurrentUserService, {
+                getCurrentUser: vi.fn().mockReturnValue(of({ admin: true }))
+            })
+        ]
+    });
+
+    beforeEach(() => {
+        window.localStorage.clear();
+    });
+
+    afterEach(() => {
+        window.localStorage.clear();
+    });
+
+    it('hydrates query from the persisted-query storage key', () => {
+        window.localStorage.setItem(persistedKey, JSON.stringify('+live:true'));
+
+        const spectator = createService();
+        spectator.flushEffects();
+
+        expect(spectator.service.query()).toBe('+live:true');
+    });
+
+    it('clearPersistedQuery empties the query and removes the stored entry', () => {
+        window.localStorage.setItem(persistedKey, JSON.stringify('+live:true'));
+
+        const spectator = createService();
+        spectator.flushEffects();
+        expect(spectator.service.query()).toBe('+live:true');
+
+        spectator.service.clearPersistedQuery();
+
+        expect(spectator.service.query()).toBe('');
+        expect(window.localStorage.getItem(persistedKey)).toBeNull();
     });
 });

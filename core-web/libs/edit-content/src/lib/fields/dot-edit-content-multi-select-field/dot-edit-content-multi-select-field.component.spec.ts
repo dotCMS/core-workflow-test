@@ -1,4 +1,5 @@
-import { SpectatorHost, createHostFactory } from '@openng/spectator/jest';
+import { SpectatorHost, createHostFactory } from '@openng/spectator/vitest';
+import { vi } from 'vitest';
 
 import { Component } from '@angular/core';
 import { FormControl, FormGroup, ReactiveFormsModule } from '@angular/forms';
@@ -27,15 +28,15 @@ export class MockFormComponent {
 // https://jestjs.io/docs/manual-mocks#mocking-methods-which-are-not-implemented-in-jsdom
 Object.defineProperty(window, 'matchMedia', {
     writable: true,
-    value: jest.fn().mockImplementation((query) => ({
+    value: vi.fn().mockImplementation((query) => ({
         matches: false,
         media: query,
         onchange: null,
-        addListener: jest.fn(), // deprecated
-        removeListener: jest.fn(), // deprecated
-        addEventListener: jest.fn(),
-        removeEventListener: jest.fn(),
-        dispatchEvent: jest.fn()
+        addListener: vi.fn(), // deprecated
+        removeListener: vi.fn(), // deprecated
+        addEventListener: vi.fn(),
+        removeEventListener: vi.fn(),
+        dispatchEvent: vi.fn()
     }))
 });
 
@@ -146,5 +147,46 @@ describe('DotEditContentMultiselectFieldComponent', () => {
             }
         ];
         expect(spectator.query(MultiSelect).options).toEqual(expectedList);
+    });
+});
+
+describe('DotEditContentMultiselectFieldComponent — selected values that match no option', () => {
+    let spectator: SpectatorHost<DotEditContentMultiSelectFieldComponent, MockFormComponent>;
+
+    const createHost = createHostFactory({
+        component: DotEditContentMultiSelectFieldComponent,
+        host: MockFormComponent,
+        imports: [ReactiveFormsModule],
+        detectChanges: false
+    });
+
+    const setup = (values: string, selected: string[] | null) => {
+        const field = { ...MULTI_SELECT_FIELD_MOCK, values };
+
+        spectator = createHost(
+            `<form [formGroup]="formGroup">
+                <dot-edit-content-multi-select-field [field]="field" [contentlet]="contentlet" />
+            </form>`,
+            {
+                hostProps: {
+                    formGroup: new FormGroup({
+                        [field.variable]: new FormControl(selected)
+                    }),
+                    field,
+                    contentlet: createFakeContentlet({ [field.variable]: selected })
+                }
+            }
+        );
+        spectator.detectChanges();
+    };
+
+    it('should show a selected value that matches no option under its own text, not "null"', () => {
+        setup('One|one\r\nTwo|two', ['one', 'Biology']);
+
+        const multiSelect = spectator.query(MultiSelect);
+
+        expect(multiSelect?.options).toContainEqual({ label: 'Biology', value: 'Biology' });
+        expect(multiSelect?.label()).toBe('One, Biology');
+        expect(multiSelect?.label()).not.toContain('null');
     });
 });

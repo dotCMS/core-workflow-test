@@ -1,7 +1,14 @@
-import { patchState, signalStore, withHooks, withState, withMethods } from '@ngrx/signals';
+import {
+    patchState,
+    signalStore,
+    signalStoreFeature,
+    type,
+    withHooks,
+    withState,
+    withMethods
+} from '@ngrx/signals';
 
-import { inject } from '@angular/core';
-import { ActivatedRoute } from '@angular/router';
+import { inject, Signal } from '@angular/core';
 
 import {
     ComponentStatus,
@@ -18,32 +25,33 @@ import {
 } from '@dotcms/dotcms-models';
 
 import { withActivities } from './features/activities/activities.feature';
-import { withContent, DialogInitializationOptions } from './features/content/content.feature';
+import { withContent } from './features/content/content.feature';
 import { withFieldVisibility } from './features/field-visibility/field-visibility.feature';
 import { withForm } from './features/form/form.feature';
+import { withFormEditability } from './features/form-editability/form-editability.feature';
 import { withHistory } from './features/history/history.feature';
 import { withInformation } from './features/information/information.feature';
 import { withLocales } from './features/locales/locales.feature';
 import { withLock } from './features/lock/lock.feature';
-import { withSidebar } from './features/sidebar/sidebar.feature';
 import { withUI } from './features/ui/ui.feature';
 import { withUser } from './features/user/user.feature';
+import { withWorkflowSelection } from './features/workflow/workflow-selection.feature';
 import { withWorkflow } from './features/workflow/workflow.feature';
 
 import { CurrentContentActionsWithScheme } from '../models/dot-edit-content-field.type';
-import { FormValues } from '../models/dot-edit-content-form.interface';
+import { EditContentFormState } from '../models/dot-edit-content-form.interface';
 import {
     Activity,
     DotContentletState,
     UIState,
     DotPushPublishHistoryItem
 } from '../models/dot-edit-content.model';
+import { EDIT_CONTENT_HOST } from '../services/host/edit-content-host.model';
 
 export interface EditContentState {
     // Root state
     state: ComponentStatus;
     error: string | null;
-    isDialogMode: boolean;
 
     // Content state
     contentType: DotCMSContentType | null;
@@ -65,10 +73,6 @@ export interface EditContentState {
     currentContentActions: CurrentContentActionsWithScheme;
     currentStep: WorkflowStep | null;
     lastTask: WorkflowTask | null;
-    workflow: {
-        status: ComponentStatus;
-        error: string | null;
-    };
     // Status of the allowed-actions re-fetch (updateCurrentContentActions). Lets the UI
     // disable the workflow actions while the list is being refreshed (e.g. after a lock toggle).
     actionsStatus: {
@@ -76,12 +80,53 @@ export interface EditContentState {
         error: string | null;
     };
     workflowActionSuccess: DotCMSContentlet | null;
+    /**
+     * Assigning workflow schemes to a content type that has none, from the Actions tab
+     * (#38648). Keyed by `contentTypeId`: the options and the denied flag belong to that type
+     * only, so another content type starts clean without any reset in the init paths.
+     */
+    workflowAssign: {
+        /** The content type the options and the denied flag belong to. */
+        contentTypeId: string | null;
+        /** Non-archived schemes offered for assignment, as the backend returns them. */
+        options: DotCMSWorkflow[];
+        /** Load status of `options`: INIT, LOADING, LOADED or ERROR. */
+        optionsStatus: ComponentStatus;
+        /** IDLE, or SAVING while the assign request chain runs. */
+        status: ComponentStatus;
+        /** True once assigning to `contentTypeId` came back 403. */
+        denied: boolean;
+    };
+    /**
+     * Whether the user can open the Workflows portlet, for the link in the "no workflow actions"
+     * message. `null` until asked; asked only when that message shows.
+     */
+    canAccessWorkflowSchemes: boolean | null;
+    /**
+     * Whether the user may edit content types in general (STRUCTURES write permission), so the
+     * assign controls start disabled for users who may not. `null` until asked; asked once, when a
+     * content type with no scheme is shown. Not per type: a 403 on assign still means denied.
+     */
+    canEditContentTypes: boolean | null;
 
     // User state
-    currentUser: DotCurrentUser;
+    /** The logged-in user; `null` until `loadCurrentUser` answers, or when it fails. */
+    currentUser: DotCurrentUser | null;
 
     // UI state
+    /** UI preferences saved in sessionStorage on every change (see `withUI`). */
     uiState: UIState;
+    /**
+     * Index of the form tab shown now, into `tabs`. Kept outside `uiState` so it is never saved:
+     * only the tab of the contentlet just closed is remembered, in `uiState.lastTab` (#38858).
+     */
+    activeTab: number;
+    /**
+     * Opens or closes the sidebar for the current item only, over the saved `uiState.isSidebarOpen`
+     * (`null`: no override). Set when content locked by someone else opens a sidebar the user keeps
+     * closed; kept outside `uiState` so it is never saved to sessionStorage (#38655).
+     */
+    sidebarOpenOverride: boolean | null;
 
     // Information state
     information: {
@@ -91,14 +136,35 @@ export interface EditContentState {
     };
 
     // Lock state
-    lockError: string | null;
     lockStatus: ComponentStatus;
-    canLock: boolean;
-    lockSwitchLabel: string;
+    /**
+     * The backend's answer to `_canlock` for the current contentlet: `null` until it has
+     * answered, so an unchecked lock is never mistaken for a denied one (see `isReadOnly`).
+     */
+    canLock: boolean | null;
 
     // Form state
-    formValues: FormValues;
-    formStatus: 'init' | 'valid' | 'invalid';
+    /** Values, saved baseline and edited fields of the form; the source of truth for dirty. */
+    form: EditContentFormState;
+    /**
+     * Open loading reports per field variable; values those fields take are load-time writes. A
+     * count, so a torn-down form and its rebuild can't clear each other's report; outside `form`
+     * so rebuilding the form state keeps it.
+     */
+    loadingFields: Record<string, number>;
+    /**
+     * Whether the author has tried to save or publish at least once.
+     *
+     * Required-field errors are gated on this rather than on the control's `touched` flag, so
+     * tabbing through an empty required field no longer turns it red before the author has
+     * attempted anything. One-way for the item: once a save has been attempted, later errors
+     * surface immediately, which is the intent — the editor has moved from "being filled in" to
+     * "being corrected". Reset only when the form is built for another item (`initFormState`).
+     *
+     * Deliberately not a form-wide status: after one field is fixed the form can still be
+     * invalid because of another, yet the fixed field must clear on its own.
+     */
+    hasAttemptedSubmit: boolean;
 
     // Locales state
     locales: DotLanguage[] | null;
@@ -107,18 +173,18 @@ export interface EditContentState {
     currentIdentifier: string | null;
     localesStatus: {
         status: ComponentStatus;
-        error: string;
+        error: string | null;
     };
     /**
-     * Set by switchLocale (dialog mode) when a translated-locale switch is pending
-     * confirmation. The layout component watches this, shows the unsaved-changes
-     * dialog if needed, then calls confirmPendingLocaleSwitch or cancelPendingLocaleSwitch.
+     * Inode of the content we were editing right before switching to an
+     * untranslated locale (populate/manual). The new translation has no inode yet,
+     * so related-content navigation uses this as the trail origin (the version we
+     * came from) instead of starting a fresh trail.
      */
-    pendingLocaleInode: string | null;
+    translationSourceInode: string | null;
 
     // Activities state
     activities: Activity[];
-    activityViewState: 'idle' | 'create';
     activitiesStatus: {
         status: ComponentStatus;
         error: string | null;
@@ -168,6 +234,12 @@ export interface EditContentState {
      * Used to pre-fill form fields (e.g., folderPath for Host or Folder).
      */
     queryParams: EditContentQueryParams;
+
+    /**
+     * The experiment variant the editor was opened on, from the host's identity (#38303). Every
+     * workflow action fires in it; `null` means the default variant.
+     */
+    variantName: string | null;
 }
 
 /**
@@ -183,7 +255,6 @@ export const initialRootState: EditContentState = {
     // Root state
     state: ComponentStatus.INIT,
     error: null,
-    isDialogMode: false,
 
     // Content state
     contentType: null,
@@ -198,15 +269,20 @@ export const initialRootState: EditContentState = {
     currentContentActions: {},
     currentStep: null,
     lastTask: null,
-    workflow: {
-        status: ComponentStatus.INIT,
-        error: null
-    },
     actionsStatus: {
         status: ComponentStatus.INIT,
         error: null
     },
     workflowActionSuccess: null,
+    workflowAssign: {
+        contentTypeId: null,
+        options: [],
+        optionsStatus: ComponentStatus.INIT,
+        status: ComponentStatus.IDLE,
+        denied: false
+    },
+    canAccessWorkflowSchemes: null,
+    canEditContentTypes: null,
 
     // User state
     currentUser: null,
@@ -214,12 +290,14 @@ export const initialRootState: EditContentState = {
     // UI state
     uiState: {
         view: 'form',
-        activeTab: 0,
+        lastTab: null,
         isSidebarOpen: true,
         activeSidebarTab: 0,
         isBetaMessageVisible: true,
         localeSelectorTab: 'all'
     },
+    activeTab: 0,
+    sidebarOpenOverride: null,
 
     // Information state
     information: {
@@ -229,14 +307,13 @@ export const initialRootState: EditContentState = {
     },
 
     // Lock state
-    lockError: null,
     lockStatus: ComponentStatus.IDLE,
-    canLock: false,
-    lockSwitchLabel: 'edit.content.unlocked',
+    canLock: null,
 
     // Form state
-    formValues: {},
-    formStatus: 'init',
+    form: { values: {}, baseline: {}, editedFields: {}, itemKey: null },
+    loadingFields: {},
+    hasAttemptedSubmit: false,
 
     // Locales state
     locales: null,
@@ -247,11 +324,10 @@ export const initialRootState: EditContentState = {
         status: ComponentStatus.INIT,
         error: null
     },
-    pendingLocaleInode: null,
+    translationSourceInode: null,
 
     // Activities state
     activities: [],
-    activityViewState: 'idle',
     activitiesStatus: {
         status: ComponentStatus.INIT,
         error: null
@@ -280,10 +356,13 @@ export const initialRootState: EditContentState = {
     loadingVersionInode: null,
 
     // Field visibility state (controlled by BridgeAPI)
-    hiddenFields: {} as Record<string, boolean>,
+    hiddenFields: {},
 
     // Query params from URL
-    queryParams: {}
+    queryParams: {},
+
+    // Experiment variant from the host identity
+    variantName: null
 };
 
 /**
@@ -297,9 +376,23 @@ export const DotEditContentStore = signalStore(
     withUI(),
     withContent(),
     withWorkflow(),
-    withSidebar(),
     withInformation(),
-    withLock(),
+    // Grouped because signalStore() has a typed limit on the number of features. The workflow
+    // selection reads the read-only and lock-permission computeds, so it comes after withLock.
+    signalStoreFeature(
+        {
+            state: type<EditContentState>(),
+            props: type<{
+                isLoaded: Signal<boolean>;
+                getResetWorkflowAction: Signal<DotCMSWorkflowAction | undefined>;
+            }>(),
+            methods: type<{ openSidebarTemporarily(): void }>()
+        },
+        withLock(),
+        // The form's single permission model; reads isReadOnly / isPermissionsSettled.
+        withFormEditability(),
+        withWorkflowSelection()
+    ),
     withForm(),
     withFieldVisibility(),
     withLocales(),
@@ -313,75 +406,34 @@ export const DotEditContentStore = signalStore(
     }),
     // Add methods after all features to have access to all store methods
     // Now that withUI comes before withContent, this method can access both UI and content methods
-    withMethods((store) => {
-        // Inject ActivatedRoute in the proper injection context (within the factory function)
-        const activatedRoute = inject(ActivatedRoute);
+    withMethods((store, host = inject(EDIT_CONTENT_HOST)) => ({
+        /**
+         * Initializes the editor from the identity resolved by the host — the
+         * route params in full-screen, the dialog config in overlay mode. This is
+         * the single, presentation-agnostic entry point (there is no separate
+         * route-vs-dialog path). Called once by the layout after the store exists. The experiment
+         * variant, when the host names one, is kept so every save fires in it.
+         */
+        initialize(): void {
+            const { inode, contentTypeId, folderPath, variantName } = host.resolveIdentity();
 
-        return {
-            /**
-             * Initializes the store for dialog mode with the provided parameters.
-             * This method handles all the logic for dialog initialization including:
-             * - Enabling dialog mode
-             * - Initializing content based on provided parameters
-             * - Handling both new content creation and existing content editing
-             *
-             * @param options - The dialog initialization options
-             * @param options.contentTypeId - Content type ID for creating new content
-             * @param options.contentletInode - Contentlet inode for editing existing content
-             */
-            initializeDialogMode(options: DialogInitializationOptions): void {
-                const { contentTypeId, contentletInode } = options;
-
-                // Enable dialog mode to prevent route-based initialization
-                store.enableDialogMode();
-
-                // Initialize based on provided parameters
-                if (contentTypeId) {
-                    store.initializeNewContent(contentTypeId);
-                } else if (contentletInode) {
-                    store.initializeExistingContent({
-                        inode: contentletInode,
-                        depth: DotContentletDepths.TWO
-                    });
-                }
-            },
-
-            /**
-             * Initializes the store for route-based mode using ActivatedRoute parameters.
-             * This method should be called by route-based components after the store is created.
-             * It will only initialize if dialog mode is not enabled.
-             */
-            initializeAsPortlet(): void {
-                // Skip route-based initialization if in dialog mode
-                if (store.isDialogMode()) {
-                    return;
-                }
-
-                // Use the ActivatedRoute that was injected in the closure
-                const params = activatedRoute.snapshot?.params;
-                const queryParams = activatedRoute.snapshot?.queryParams;
-
-                // Store query params first (synchronous) so they are available
-                // when the async content initialization completes and the form reads them.
-                const supportedQueryParams: EditContentQueryParams = {};
-                if (queryParams?.['folderPath']) {
-                    supportedQueryParams.folderPath = queryParams['folderPath'];
-                }
-
-                patchState(store, { queryParams: supportedQueryParams });
-
-                if (params) {
-                    const contentType = params['contentType'];
-                    const inode = params['id'];
-
-                    // TODO: refactor this when we will use EditContent as sidebar
-                    if (inode) {
-                        store.initializeExistingContent({ inode, depth: DotContentletDepths.TWO });
-                    } else if (contentType) {
-                        store.initializeNewContent(contentType);
-                    }
-                }
+            // Store query params first (synchronous) so they are available when the
+            // async content initialization completes and the form reads them.
+            const supportedQueryParams: EditContentQueryParams = {};
+            if (folderPath) {
+                supportedQueryParams.folderPath = folderPath;
             }
-        };
-    })
+
+            patchState(store, {
+                queryParams: supportedQueryParams,
+                variantName: variantName ?? null
+            });
+
+            if (inode) {
+                store.initializeExistingContent({ inode, depth: DotContentletDepths.TWO });
+            } else if (contentTypeId) {
+                store.initializeNewContent(contentTypeId);
+            }
+        }
+    }))
 );

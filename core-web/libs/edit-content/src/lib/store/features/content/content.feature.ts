@@ -5,7 +5,6 @@ import { forkJoin, of, pipe } from 'rxjs';
 
 import { HttpErrorResponse } from '@angular/common/http';
 import { computed, inject } from '@angular/core';
-import { Title } from '@angular/platform-browser';
 import { Router } from '@angular/router';
 
 import { switchMap } from 'rxjs/operators';
@@ -24,24 +23,20 @@ import {
     DotContentletDepth,
     FeaturedFlags
 } from '@dotcms/dotcms-models';
-import { GlobalStore } from '@dotcms/store';
 
+import { EDIT_CONTENT_NAVIGATION_OVERRIDE } from '../../../models/edit-content-navigation-override';
 import { DotEditContentService } from '../../../services/dot-edit-content.service';
-import { transformFormDataFn } from '../../../utils/functions.util';
-import { parseCurrentActions, parseWorkflows } from '../../../utils/workflows.utils';
+import { EDIT_CONTENT_HOST } from '../../../services/host/edit-content-host.model';
+import { contentHeading } from '../../../utils/content-heading.util';
+import { resolveSidebarOpen, transformFormDataFn } from '../../../utils/functions.util';
+import {
+    getContentletStateFromStatus,
+    getRememberedWorkflowScheme,
+    parseCurrentActions,
+    parseWorkflowsWithDefault
+} from '../../../utils/workflows.utils';
 import { EditContentState } from '../../edit-content.store';
-
-const DEFAULT_TITLE_PLATFORM = 'dotcms.content.management.platform.title';
-
-/**
- * Options for initializing the store in dialog mode
- */
-export interface DialogInitializationOptions {
-    /** Content type ID for creating new content */
-    contentTypeId?: string;
-    /** Contentlet inode for editing existing content */
-    contentletInode?: string;
-}
+import { resolveTabOnLoad } from '../ui/remembered-tab';
 
 export function withContent() {
     return signalStoreFeature(
@@ -68,26 +63,6 @@ export function withContent() {
              * @returns {boolean} True if there is an error in the store, false otherwise.
              */
             hasError: computed(() => !!store.error()),
-
-            /**
-             * Returns computed form data.
-             *
-             * @return {Object} The form data containing `contentlet` and `contentType`.
-             * - contentlet: The current contentlet from the store.
-             * - contentType: The current content type from the store.
-             */
-            formData: computed(() => {
-                return {
-                    contentlet: store.contentlet(),
-                    contentType: store.contentType()
-                };
-            }),
-
-            /**
-             * Computed property that transforms the layout of the current content type
-             * into tabs and returns them.
-             */
-            tabs: computed(() => transformFormDataFn(store.contentType())),
 
             /**
              * Computed property that determines if the current content type is an HTML Page.
@@ -128,7 +103,65 @@ export function withContent() {
             /**
              * Computed property that determines if the store's status is equal to ComponentStatus.SAVING.
              */
-            isSaving: computed(() => store.state() === ComponentStatus.SAVING)
+            isSaving: computed(() => store.state() === ComponentStatus.SAVING),
+
+            /**
+             * True while new content is being fetched but the previously loaded
+             * content is still in the store (an in-place reload — e.g. navigating
+             * the related-content breadcrumb). `initializeExistingContent` sets the
+             * state to LOADING without clearing `contentType`/`contentlet`, so the
+             * layout can keep the old data on screen behind a non-destructive
+             * loading overlay (stale-while-revalidate) instead of collapsing the
+             * whole editor to a blank screen. False on the very first load, when
+             * there is no prior content to show.
+             */
+            isReloading: computed(
+                () => store.state() === ComponentStatus.LOADING && !!store.contentType()
+            ),
+
+            /**
+             * True when BOTH sides of the editor are ready: the content (left) is
+             * LOADED and the sidebar's initial data (right — reference pages and
+             * activities) has settled. Used to hold the initial loading state until
+             * the whole screen is populated, instead of revealing the form while the
+             * sidebar still loads.
+             *
+             * There is nothing to wait for — so it returns as soon as the content is
+             * LOADED — when the sidebar is closed (its data never loads) or the
+             * content is new / has no identifier (reference pages and activities only
+             * load for existing content). ERROR counts as settled so a failed sidebar
+             * request never hangs the editor behind the loader.
+             */
+            isFullyLoaded: computed(() => {
+                if (store.state() !== ComponentStatus.LOADED) {
+                    return false;
+                }
+
+                // An existing content is not fully loaded until the backend has said whether
+                // the user may edit it: showing the form earlier renders it enabled and flips
+                // it to read-only when `_canlock` answers (#38724 R4). New content has no lock.
+                if (store.contentlet()?.identifier && store.canLock() === null) {
+                    return false;
+                }
+
+                // A sidebar opened only for this item (content locked by someone else) loads its
+                // sections too, so it is waited for like a saved-open one (#38655).
+                const isSidebarOpen = resolveSidebarOpen(
+                    store.sidebarOpenOverride(),
+                    store.uiState().isSidebarOpen
+                );
+
+                if (!isSidebarOpen || !store.contentlet()?.identifier) {
+                    return true;
+                }
+
+                const settled = (status: ComponentStatus) =>
+                    status === ComponentStatus.LOADED || status === ComponentStatus.ERROR;
+
+                return (
+                    settled(store.information().status) && settled(store.activitiesStatus().status)
+                );
+            })
         })),
         withMethods(
             (
@@ -139,9 +172,11 @@ export function withContent() {
                 dotHttpErrorManagerService = inject(DotHttpErrorManagerService),
                 router = inject(Router),
                 dotWorkflowService = inject(DotWorkflowService),
-                title = inject(Title),
                 dotMessageService = inject(DotMessageService),
-                globalStore = inject(GlobalStore)
+                host = inject(EDIT_CONTENT_HOST),
+                // Only Content Drive provides it (#37759, FR-028, FR-029).
+                // Remove with the legacy editor.
+                navigationOverride = inject(EDIT_CONTENT_NAVIGATION_OVERRIDE, { optional: true })
             ) => ({
                 /**
                  * Initializes the state for creating new content of a specified type.
@@ -175,32 +210,28 @@ export function withContent() {
                             }).pipe(
                                 tapResponse({
                                     next: ({ contentType, schemes }) => {
-                                        // Convert the schemes to an object with the schemeId as the key
-                                        const parsedSchemes = parseWorkflows(schemes);
-                                        const schemeIds = Object.keys(parsedSchemes);
-                                        // If we have only one scheme, we set it as the default one
-                                        const defaultSchemeId =
-                                            schemeIds.length === 1 ? schemeIds[0] : null;
-                                        // Parse the actions as an object with the schemeId as the key
+                                        const {
+                                            schemes: parsedSchemes,
+                                            defaultSchemeId,
+                                            defaultScheme
+                                        } = parseWorkflowsWithDefault(
+                                            schemes,
+                                            getRememberedWorkflowScheme(contentType.id)
+                                        );
                                         const parsedCurrentActions = parseCurrentActions(
-                                            parsedSchemes[defaultSchemeId]?.actions || []
+                                            defaultScheme?.actions ?? []
                                         );
 
                                         const titleString = `${dotMessageService.get('New')} ${contentType.variable}`;
 
-                                        // Dialog overlays another route context (e.g. UVE); skip title
-                                        // and breadcrumb updates to avoid overwriting the host page title
-                                        // and stacking duplicate trails with the shell breadcrumb.
-                                        if (!store.isDialogMode()) {
-                                            title.setTitle(
-                                                `${titleString} - ${dotMessageService.get(DEFAULT_TITLE_PLATFORM)}`
-                                            );
-                                            globalStore.addNewBreadcrumb({
-                                                label: titleString,
-                                                target: '_self',
-                                                url: `/dotAdmin/#/content/new/${contentType.variable}`
-                                            });
-                                        }
+                                        // The host decides whether these apply: the full-screen
+                                        // host updates the title/breadcrumb, the dialog host
+                                        // no-ops them (it overlays another route context).
+                                        host.setContentTitle(titleString);
+                                        host.addBreadcrumb({
+                                            label: titleString,
+                                            url: `/dotAdmin/#/content/new/${contentType.variable}`
+                                        });
 
                                         patchState(store, {
                                             contentType,
@@ -210,7 +241,14 @@ export function withContent() {
                                             state: ComponentStatus.LOADED,
                                             initialContentletState: 'new',
                                             error: null,
-                                            hiddenFields: {}
+                                            hiddenFields: {},
+                                            // New content has no lock: a sidebar opened only for
+                                            // the previous item goes back to the saved preference.
+                                            sidebarOpenOverride: null,
+                                            // New content opens on the first tab and has no
+                                            // identifier to remember a tab for (#38858).
+                                            activeTab: 0,
+                                            uiState: { ...store.uiState(), lastTab: null }
                                         });
                                     },
                                     error: (error: HttpErrorResponse) => {
@@ -249,7 +287,49 @@ export function withContent() {
                         switchMap(({ inode, depth }) => {
                             patchState(store, {
                                 state: ComponentStatus.LOADING,
-                                hiddenFields: {}
+                                hiddenFields: {},
+                                // The full-screen editor now reuses its component across
+                                // content navigations, so the store persists. Clear the
+                                // previous content's volatile, content-scoped slices to
+                                // prevent leaks (version/push-publish lists accumulate for
+                                // infinite scroll; the compare/historical views belong to
+                                // the old inode). `contentlet`/`contentType` are kept on
+                                // purpose so the previous content stays rendered until the
+                                // new data loads (stale-while-revalidate).
+                                //
+                                // Reference pages + activities are reset to LOADING so that,
+                                // during an in-place reload, `isFullyLoaded` stays false until
+                                // they are re-fetched for the new content (the store-level
+                                // effects in `withInformation`/`withActivities` refire when the
+                                // contentlet swaps). Without this, their stale LOADED status
+                                // from the previous content would make `isFullyLoaded` briefly
+                                // true and drop the reload overlay before they actually reloaded.
+                                information: {
+                                    status: ComponentStatus.LOADING,
+                                    error: null,
+                                    relatedContent: '0'
+                                },
+                                activitiesStatus: {
+                                    status: ComponentStatus.LOADING,
+                                    error: null
+                                },
+                                versions: [],
+                                versionsPagination: null,
+                                versionsStatus: {
+                                    status: ComponentStatus.INIT,
+                                    error: null
+                                },
+                                pushPublishHistory: [],
+                                pushPublishHistoryPagination: null,
+                                pushPublishHistoryStatus: {
+                                    status: ComponentStatus.INIT,
+                                    error: null
+                                },
+                                isViewingHistoricalVersion: false,
+                                historicalVersionInode: null,
+                                originalContentlet: null,
+                                compareContentlet: null,
+                                translationSourceInode: null
                             });
 
                             return dotEditContentService.getContentById({ id: inode, depth }).pipe(
@@ -282,49 +362,95 @@ export function withContent() {
                                         contentlet,
                                         workflowStatus
                                     }) => {
-                                        // Convert the schemes to an object with the schemeId as the key
-                                        const parsedSchemes = parseWorkflows(schemes);
+                                        const { step, task, scheme } = workflowStatus;
+                                        // Content already in a step keeps its scheme; otherwise the
+                                        // scheme remembered for the type is pre-selected.
+                                        const {
+                                            schemes: parsedSchemes,
+                                            defaultSchemeId,
+                                            defaultScheme
+                                        } = parseWorkflowsWithDefault(
+                                            schemes,
+                                            scheme
+                                                ? null
+                                                : getRememberedWorkflowScheme(contentType.id)
+                                        );
+                                        const isOnlyScheme =
+                                            Object.keys(parsedSchemes).length === 1;
                                         // Parse the actions as an object with the schemeId as the key
                                         const parsedCurrentActions =
                                             parseCurrentActions(currentContentActions);
 
-                                        const { step, task, scheme } = workflowStatus;
-                                        // If there's only one workflow scheme, use that scheme's ID
-                                        // Otherwise use the ID from the workflow status if available
-                                        const schemeIds = Object.keys(parsedSchemes);
+                                        // The only scheme, otherwise the one from the workflow status
+                                        // or the remembered one
                                         const currentSchemeId =
-                                            schemeIds.length === 1
-                                                ? schemeIds[0]
-                                                : scheme?.id || null;
+                                            defaultSchemeId ?? (scheme?.id || null);
+                                        // A remembered scheme starts on its first step, as picking it does
+                                        const currentStep =
+                                            !isOnlyScheme && defaultScheme
+                                                ? defaultScheme.firstStep
+                                                : step;
 
-                                        // If there's no scheme or step, content is considered in 'reset' state
+                                        // No scheme or no step: the content is in 'reset' state
                                         const initialContentletState =
-                                            !scheme || !step ? 'reset' : 'existing';
+                                            getContentletStateFromStatus(workflowStatus);
 
-                                        const titleString = `${contentlet.title}`;
+                                        // Content with no title of its own is headed by its
+                                        // type's name, not the identifier dotCMS titles it with.
+                                        const titleString = contentHeading(
+                                            contentlet,
+                                            contentType.name
+                                        );
 
-                                        // Dialog overlays another route context (e.g. UVE); skip title
-                                        // and breadcrumb updates to avoid overwriting the host page title
-                                        // and stacking duplicate trails with the shell breadcrumb.
-                                        if (!store.isDialogMode()) {
-                                            title.setTitle(
-                                                `${titleString} - ${dotMessageService.get(DEFAULT_TITLE_PLATFORM)}`
-                                            );
-                                            globalStore.addNewBreadcrumb({
-                                                label: titleString,
-                                                target: '_self',
-                                                url: `/dotAdmin/#/content/${contentlet.inode}`
-                                            });
-                                        }
+                                        // The host decides whether these apply: the full-screen
+                                        // host updates the title/breadcrumb, the dialog host
+                                        // no-ops them (it overlays another route context).
+                                        host.setContentTitle(titleString);
+                                        host.addBreadcrumb({
+                                            label: titleString,
+                                            url: `/dotAdmin/#/content/${contentlet.inode}`
+                                        });
+
+                                        // A sidebar opened only for one item (content locked
+                                        // by someone else) belongs to that item: a different
+                                        // item goes back to the saved preference. A save or a
+                                        // locale switch keeps the identifier, so a sidebar the
+                                        // user closed stays closed (#38655).
+                                        const isSameItem =
+                                            store.contentlet()?.identifier ===
+                                            contentlet.identifier;
+
+                                        // The same item reloading in place keeps its tab; the
+                                        // contentlet just closed reopens on its remembered tab;
+                                        // anything else opens the first tab (#38858).
+                                        const { activeTab, lastTab } = resolveTabOnLoad(
+                                            transformFormDataFn(contentType),
+                                            contentlet.identifier,
+                                            isSameItem ? store.activeTab() : null,
+                                            store.uiState().lastTab
+                                        );
 
                                         patchState(store, {
+                                            ...(isSameItem ? {} : { sidebarOpenOverride: null }),
+                                            activeTab,
+                                            uiState: { ...store.uiState(), lastTab },
                                             contentType,
                                             currentSchemeId,
                                             schemes: parsedSchemes,
                                             currentContentActions: parsedCurrentActions,
                                             contentlet,
+                                            // Unknown until this content's own `_canlock`
+                                            // answers (the lock feature re-checks when the
+                                            // contentlet swaps); keeping the previous answer
+                                            // would render the new item with the previous
+                                            // item's permission (#38724 R4). Reset here, when
+                                            // the new content lands, not when the load starts:
+                                            // a failed load keeps the previous contentlet,
+                                            // which is never re-checked, so its answer must
+                                            // stay or the loader never settles.
+                                            canLock: null,
                                             state: ComponentStatus.LOADED,
-                                            currentStep: step,
+                                            currentStep,
                                             lastTask: task,
                                             initialContentletState,
                                             hiddenFields: {}
@@ -336,6 +462,16 @@ export function withContent() {
                                             error: 'edit.content.sidebar.information.error.initializing.content'
                                         });
                                         dotHttpErrorManagerService.handle(error);
+
+                                        // Remove with the legacy editor.
+                                        if (
+                                            navigationOverride?.leaveOnLoadError(
+                                                host.resolveIdentity()
+                                            )
+                                        ) {
+                                            return;
+                                        }
+
                                         router.navigate(['/c/content']);
                                     }
                                 })
@@ -372,6 +508,18 @@ export function withContent() {
                                 .pipe(
                                     tapResponse({
                                         next: () => {
+                                            // Remove with the legacy editor.
+                                            if (
+                                                navigationOverride?.switchToLegacyEditor(
+                                                    host.resolveIdentity(),
+                                                    contentlet ?? null,
+                                                    // Set: the update above already read its id.
+                                                    contentType!.variable
+                                                )
+                                            ) {
+                                                return;
+                                            }
+
                                             // Redirect to legacy edit content page
                                             router.navigate([`/c/content/`, contentlet.inode]);
                                         },

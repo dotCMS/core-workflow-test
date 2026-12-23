@@ -1,14 +1,17 @@
 package com.dotmarketing.util;
 
 /**
- * Set of Portlet constants
+ * The product's portlet id registry: every portlet id the product declares as its own. A tool
+ * declared here is a product tool even when it is stored in the database the way an admin-made
+ * custom content tool is (see {@link #LANGUAGE_VARIABLES}). The id is derived from the constant
+ * name in lower case with underscores turned into dashes, unless given explicitly.
  */
 public enum PortletID {
 
     CALENDAR,
     CATEGORIES,
-    CATEGORIES_LEGACY("categories-legacy"),
     CONFIGURATION, 
+    CONFIGURATION_BETA("configuration-beta"),
     CONTAINERS,
     CONTENT,
     CONTENT_TYPES,
@@ -16,16 +19,14 @@ public enum PortletID {
     DIRECTOR,
     DYNAMIC_PLUGINS,
     PLUGINS,
-    PLUGINS_LEGACY("plugins-legacy"),
     ES_SEARCH,
-    ES_SEARCH_LEGACY("es-search-legacy"),
     EVENTS,
     EVENTS_APPROVAL,
+    /** The Experiments tool; also gates the Variants REST resource that serves it. */
+    EXPERIMENTS,
     FOLDERS,
     FORMS, 
-    HTML_PAGES,
     JOBS,
-    LANGUAGES, 
     LEGACY_PAGE_VIEWS,
     LINKS,
     LINK_CHECKER,
@@ -33,19 +34,24 @@ public enum PortletID {
     MY_ACCOUNT,
     PERSONAS,
     PUBLISHING_QUEUE,
+    /**
+     * The Angular Publishing Queue portlet while it ships as a beta. When it is promoted, update the
+     * portlets accepted by {@code PublishingResource}.
+     */
+    PUBLISHING_QUEUE_BETA("publishing-queue-beta"),
     PUBLISHING_QUEUE_LEGACY("publishing-queue-legacy"),
     QUERY_TOOL,
-    QUERY_TOOL_LEGACY("query-tool-legacy"),
     TAGS,
-    TAGS_LEGACY("tags-legacy"),
     TEMPLATES,
     TIME_MACHINE,
     REPORTS,
     RULES,
-    ROLES, 
+    /** The Angular Roles portlet. */
+    ROLES,
     SITES,
     SITE_BROWSER,
     SITE_SEARCH,
+    /** The Angular Users portlet. */
     USERS,
     VANITY_URLS,
     WEB_EVENT_REGISTRATIONS,
@@ -56,7 +62,27 @@ public enum PortletID {
     ANALYTICS_DASHBOARD,
     USAGE,
     VELOCITY_PLAYGROUND("velocity_playground"),
-    VELOCITY_PLAYGROUND_LEGACY("velocity_playground-legacy");
+    DOT_AUTH("dotAuth"),
+    /** The Tools portlet, which owns the navigation sections and the tools inside them. */
+    TOOLS,
+    /**
+     * Beta-period alias for the Network portlet. The cluster nodes endpoint accepts it alongside
+     * {@link #CONFIGURATION} while the Angular Network portlet ships opt-in as {@code network-beta}.
+     * Remove when the Network portlet is promoted (#37875).
+     */
+    NETWORK_BETA("network-beta"),
+    /**
+     * The Observability portlet, shipped as an opt-in Beta under {@code observability-beta}: it is declared in
+     * {@code portlet.xml} but added to no default layout, so an administrator places it in a layout to use it.
+     */
+    OBSERVABILITY_BETA("observability-beta"),
+    /**
+     * Language Variables ships with the product but is created as a database row by
+     * {@code Task241016AddCustomLanguageVariablesPortletToLayout}, in the same shape as an
+     * admin-made custom content tool. Declaring it here keeps it a product tool: it is never
+     * flagged custom and cannot be removed through the custom-tool delete.
+     */
+    LANGUAGE_VARIABLES("c_Language-Variables");
 
     private final String url;
 

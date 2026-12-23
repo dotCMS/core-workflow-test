@@ -1,13 +1,8 @@
 /* eslint-disable @typescript-eslint/no-explicit-any */
 
-import {
-    Component,
-    ComponentFactoryResolver,
-    DebugElement,
-    Directive,
-    Injectable,
-    Input
-} from '@angular/core';
+import { vi } from 'vitest';
+
+import { Component, DebugElement, Directive, Injectable, Input } from '@angular/core';
 import { ComponentFixture, TestBed, waitForAsync } from '@angular/core/testing';
 import {
     ReactiveFormsModule,
@@ -147,7 +142,6 @@ describe('ContentTypeFieldsPropertiesFormComponent', () => {
             imports: [ReactiveFormsModule, DotSafeHtmlPipe, DotMessagePipe],
             providers: [
                 UntypedFormBuilder,
-                ComponentFactoryResolver,
                 { provide: FieldPropertyService, useClass: TestFieldPropertiesService },
                 { provide: DotMessageService, useValue: messageServiceMock }
             ]
@@ -177,7 +171,7 @@ describe('ContentTypeFieldsPropertiesFormComponent', () => {
         beforeEach(() => {
             // Spy BEFORE creating component
             const service = TestBed.inject(FieldPropertyService);
-            jest.spyOn(service, 'getProperties').mockReturnValue([
+            vi.spyOn(service, 'getProperties').mockReturnValue([
                 'property1',
                 'property2',
                 'property3',
@@ -202,7 +196,7 @@ describe('ContentTypeFieldsPropertiesFormComponent', () => {
         });
 
         it('should emit false to valid when saveFieldProperties is called', () => {
-            jest.spyOn(comp.valid, 'emit');
+            vi.spyOn(comp.valid, 'emit');
             comp.saveFieldProperties();
 
             expect(comp.valid.emit).toHaveBeenCalledWith(false);
@@ -214,14 +208,14 @@ describe('ContentTypeFieldsPropertiesFormComponent', () => {
         beforeEach(() => {
             // Spy BEFORE creating component
             const service = TestBed.inject(FieldPropertyService);
-            jest.spyOn(service, 'getProperties').mockReturnValue([
+            vi.spyOn(service, 'getProperties').mockReturnValue([
                 'searchable',
                 'required',
                 'unique',
                 'indexed',
                 'listed'
             ]);
-            jest.spyOn(service, 'existsComponent').mockReturnValue(true);
+            vi.spyOn(service, 'existsComponent').mockReturnValue(true);
             createHostComponent();
         });
 
@@ -242,7 +236,7 @@ describe('ContentTypeFieldsPropertiesFormComponent', () => {
         });
 
         // TODO: fix because is failing intermittently
-        xit('should set system indexed and required true when you select unique', () => {
+        it.skip('should set system indexed and required true when you select unique', () => {
             comp.form.get('indexed').setValue(false);
             comp.form.get('required').setValue(false);
 
@@ -260,12 +254,8 @@ describe('ContentTypeFieldsPropertiesFormComponent', () => {
         beforeEach(() => {
             // Spy BEFORE creating component
             const service = TestBed.inject(FieldPropertyService);
-            jest.spyOn(service, 'getProperties').mockReturnValue([
-                'searchable',
-                'unique',
-                'listed'
-            ]);
-            jest.spyOn(service, 'existsComponent').mockReturnValue(true);
+            vi.spyOn(service, 'getProperties').mockReturnValue(['searchable', 'unique', 'listed']);
+            vi.spyOn(service, 'existsComponent').mockReturnValue(true);
             createHostComponent();
         });
 
@@ -281,13 +271,13 @@ describe('ContentTypeFieldsPropertiesFormComponent', () => {
         beforeEach(() => {
             // Spy BEFORE creating component
             const service = TestBed.inject(FieldPropertyService);
-            jest.spyOn(service, 'getProperties').mockReturnValue([
+            vi.spyOn(service, 'getProperties').mockReturnValue([
                 'property1',
                 'searchable',
                 'unique',
                 'listed'
             ]);
-            jest.spyOn(service, 'existsComponent').mockReturnValue(true);
+            vi.spyOn(service, 'existsComponent').mockReturnValue(true);
             createHostComponent();
         });
 
@@ -298,15 +288,71 @@ describe('ContentTypeFieldsPropertiesFormComponent', () => {
                     comp.form.controls[property].disabled &&
                     !mockFieldPropertyService.isDisabledInEditMode(property)
                 ) {
-                    fail();
+                    expect.fail();
                 }
             });
         });
     });
 
+    describe('values validation', () => {
+        const createWithField = (field: Partial<DotCMSContentTypeField>) => {
+            const service = TestBed.inject(FieldPropertyService);
+            vi.spyOn(service, 'getProperties').mockReturnValue(['values']);
+            vi.spyOn(service, 'existsComponent').mockReturnValue(true);
+            vi.spyOn(service, 'isDisabledInEditMode').mockReturnValue(false);
+
+            hostFixture = TestBed.createComponent(DotHostTesterComponent);
+            hostComp = hostFixture.componentInstance;
+            hostComp.mockDFormFieldData = {
+                ...dotcmsContentTypeFieldBasicMock,
+                ...field
+            } as DotCMSContentTypeField;
+            hostFixture.detectChanges();
+            comp = hostFixture.debugElement.query(
+                By.css('dot-content-type-fields-properties-form')
+            ).componentInstance;
+        };
+
+        it.each([DotCMSClazzes.MULTI_SELECT, DotCMSClazzes.CHECKBOX])(
+            'should reject an option value with a comma for %s',
+            (clazz) => {
+                createWithField({ clazz, id: undefined });
+                comp.form.controls['values'].setValue('Science|science, math');
+
+                expect(comp.form.controls['values'].errors).toEqual({
+                    optionValueWithComma: { options: ['Science|science, math'] }
+                });
+            }
+        );
+
+        it.each([DotCMSClazzes.SELECT, DotCMSClazzes.RADIO, DotCMSClazzes.CUSTOM_FIELD])(
+            'should accept commas in the values of %s',
+            (clazz) => {
+                createWithField({ clazz, id: undefined });
+                comp.form.controls['values'].setValue('Science|science, math');
+
+                expect(comp.form.controls['values'].valid).toBe(true);
+            }
+        );
+
+        it('should accept the saved options of an existing field until they are changed', () => {
+            createWithField({
+                clazz: DotCMSClazzes.MULTI_SELECT,
+                id: '123',
+                values: 'Science|science, math'
+            });
+
+            expect(comp.form.controls['values'].valid).toBe(true);
+
+            comp.form.controls['values'].setValue('Science|science, math\r\nArt|art');
+
+            expect(comp.form.controls['values'].valid).toBe(false);
+        });
+    });
+
     describe('transformFormValue', () => {
         beforeEach(() => {
-            jest.spyOn(mockFieldPropertyService, 'getProperties').mockReturnValue([
+            vi.spyOn(mockFieldPropertyService, 'getProperties').mockReturnValue([
                 'property1',
                 'property2'
             ]);
@@ -316,7 +362,7 @@ describe('ContentTypeFieldsPropertiesFormComponent', () => {
             beforeEach(() => {
                 // Spy BEFORE creating component
                 const service = TestBed.inject(FieldPropertyService);
-                jest.spyOn(service, 'getProperties').mockReturnValue(['property1', 'property2']);
+                vi.spyOn(service, 'getProperties').mockReturnValue(['property1', 'property2']);
                 createHostComponent();
             });
 

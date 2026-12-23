@@ -7,23 +7,31 @@ import {
     DestroyRef,
     forwardRef,
     inject,
+    Injector,
     input,
-    OnInit
+    OnInit,
+    untracked
 } from '@angular/core';
 import { takeUntilDestroyed } from '@angular/core/rxjs-interop';
-import { NG_VALUE_ACCESSOR } from '@angular/forms';
+import { AbstractControl, NgControl, NG_VALUE_ACCESSOR } from '@angular/forms';
 
 import { MenuItem } from 'primeng/api';
 import { ButtonModule } from 'primeng/button';
 import { DialogService, DynamicDialogRef } from 'primeng/dynamicdialog';
 import { MenuModule } from 'primeng/menu';
+import { SkeletonModule } from 'primeng/skeleton';
 import { TableModule, TableRowReorderEvent } from 'primeng/table';
 import { TagModule } from 'primeng/tag';
 
 import { filter } from 'rxjs/operators';
 
 import { DotMessageService } from '@dotcms/data-access';
-import { DotCMSContentlet, DotCMSContentTypeField, DotLanguage } from '@dotcms/dotcms-models';
+import {
+    ContentTypeRelationshipField,
+    DotCMSContentlet,
+    DotCMSFieldTypes,
+    DotLanguage
+} from '@dotcms/dotcms-models';
 import {
     DotContentletStatusBadgeComponent,
     DotContentThumbnailComponent,
@@ -31,15 +39,35 @@ import {
 } from '@dotcms/ui';
 
 import { RelationshipFieldStore } from './../../store/relationship-field.store';
-import { FooterComponent } from './../dot-select-existing-content/components/footer/footer.component';
-import { DotSelectExistingContentComponent } from './../dot-select-existing-content/dot-select-existing-content.component';
-import { PaginationComponent } from './../pagination/pagination.component';
+import { AddRelationshipsComponent } from './../add-relationships/add-relationships.component';
 
-import { EditContentDialogData } from '../../../../models/dot-edit-content-dialog.interface';
-import { FIELD_TYPES } from '../../../../models/dot-edit-content-field.enum';
 import { LanguagePipe } from '../../../../pipes/language.pipe';
+import { EDIT_CONTENT_HOST } from '../../../../services/host/edit-content-host.model';
 import { DotEditContentStore } from '../../../../store/edit-content.store';
 import { BaseControlValueAccessor } from '../../../shared/base-control-value-accesor';
+import { DEFAULT_RELATIONSHIP_COLUMNS } from '../../dot-edit-content-relationship-field.constants';
+import { TableColumn, TableColumnType } from '../../models/relationship.models';
+
+/**
+ * Revision of the contentlet data a relationship field initialises from: the version
+ * (`identifier|inode|languageId|modDate`) and the field's own related items. Lock,
+ * unlock and release lock replace the contentlet with the same values plus new lock
+ * fields (`lock.feature.ts`), so they yield the same revision; a new version, another
+ * item or a server-side change of the relationship yield a new one.
+ *
+ * @param contentlet - The contentlet the field renders; null while manually translating.
+ * @param variable - The relationship field variable.
+ * @returns A string that only changes when the field has to re-initialise.
+ */
+function relationshipRevisionOf(contentlet: DotCMSContentlet | null, variable: string): string {
+    if (!contentlet) {
+        return '';
+    }
+
+    const { identifier, inode, languageId, modDate } = contentlet;
+
+    return `${identifier}|${inode}|${languageId}|${modDate}|${JSON.stringify(contentlet[variable] ?? null)}`;
+}
 
 @Component({
     selector: 'dot-relationship-field',
@@ -48,14 +76,21 @@ import { BaseControlValueAccessor } from '../../../shared/base-control-value-acc
         TagModule,
         ButtonModule,
         MenuModule,
+        SkeletonModule,
         DotMessagePipe,
         DotContentletStatusBadgeComponent,
         DotContentThumbnailComponent,
-        LanguagePipe,
-        PaginationComponent
+        LanguagePipe
     ],
     templateUrl: './dot-relationship-field.component.html',
     styleUrl: './dot-relationship-field.component.scss',
+    host: {
+        // The field's value is a collection, so no single control can carry `<label for>`. The
+        // widget is the named thing, via the label's id. No aria-required: ARIA defines that
+        // attribute on radiogroup, not on a plain group.
+        role: 'group',
+        '[attr.aria-labelledby]': "'label-' + $field().variable"
+    },
     changeDetection: ChangeDetectionStrategy.OnPush,
     providers: [
         RelationshipFieldStore,
@@ -95,9 +130,34 @@ export class DotRelationshipFieldComponent
     readonly #destroyRef = inject(DestroyRef);
 
     /**
+     * Injector used to resolve this control's `NgControl` lazily (in an effect,
+     * not the constructor) so we can reset its dirty state after programmatic
+     * value syncs — resolving `NgControl` in the constructor would create a
+     * circular dependency with the `formControlName` directive.
+     */
+    readonly #injector = inject(Injector);
+    #ngControl: NgControl | null | undefined;
+
+    /**
+     * The form control backing this field, or null if not yet available.
+     * Resolved on first use and cached.
+     */
+    #control(): AbstractControl | null {
+        this.#ngControl ??= this.#injector.get(NgControl, null);
+
+        return this.#ngControl?.control ?? null;
+    }
+
+    /**
+     * Presentation port. Opening related content, or creating it, is delegated to it: the host
+     * decides between a panel and an in-place reload, so the field never opens one itself.
+     */
+    readonly #host = inject(EDIT_CONTENT_HOST);
+
+    /**
      * A readonly private field that holds an instance of the DialogService.
      * This service is injected using Angular's dependency injection mechanism.
-     * It is used to manage dialog interactions within the component.
+     * It is used to open the existing-content picker.
      */
     readonly #dialogService = inject(DialogService);
 
@@ -107,14 +167,6 @@ export class DotRelationshipFieldComponent
      * @type {DynamicDialogRef | null}
      */
     #dialogRef: DynamicDialogRef | null = null;
-
-    /**
-     * Tracks whether the initial value synchronization has already happened.
-     * Used to avoid marking the control as touched on the first (programmatic)
-     * value sync so a required, empty field does not show its validation error
-     * before the user interacts with it.
-     */
-    #hasSyncedInitialValue = false;
 
     /**
      * A signal that holds the menu items for the relationship field.
@@ -129,14 +181,18 @@ export class DotRelationshipFieldComponent
                 label: this.#dotMessageService.get(
                     'dot.file.relationship.field.table.existing.content'
                 ),
-                disabled: isDisabledCreateNewContent || this.$isDisabled(),
+                automationId: 'relationship-existing-content-item',
+                disabled: isDisabledCreateNewContent || this.$isInteractionDisabled(),
                 command: () => {
                     this.showExistingContentDialog();
                 }
             },
             {
                 label: this.#dotMessageService.get('dot.file.relationship.field.table.new.content'),
-                disabled: isDisabledCreateNewContent || this.$isDisabled() || !isNewEditorEnabled,
+                disabled:
+                    isDisabledCreateNewContent ||
+                    this.$isInteractionDisabled() ||
+                    !isNewEditorEnabled,
                 command: () => {
                     this.showCreateNewContentDialog();
                 }
@@ -149,7 +205,7 @@ export class DotRelationshipFieldComponent
      *
      * @memberof DotEditContentFileFieldComponent
      */
-    $field = input.required<DotCMSContentTypeField>({ alias: 'field' });
+    $field = input.required<ContentTypeRelationshipField>({ alias: 'field' });
 
     /**
      * DotCMS Contentlet
@@ -185,20 +241,68 @@ export class DotRelationshipFieldComponent
             ? this.#editContentStore.currentLocale()
             : undefined;
 
+        // Track the contentlet through its revision, not its reference: a lock toggle hands
+        // down a new object with the same data, and re-initialising on it would restore the
+        // saved relationships over the user's unsaved edits (#38724 R5).
+        this.#contentletRevision();
+        const contentlet = untracked(() => this.$contentlet());
+
         return {
             field: this.$field(),
-            contentlet: this.$contentlet(),
+            contentlet,
             targetLanguageId: locale?.id,
             targetLanguage: locale
         };
     });
 
     /**
+     * Revision of the contentlet data this field initialises from (see
+     * {@link relationshipRevisionOf}). Equal strings do not notify, so `$inputs` — and the
+     * store initialisation it drives — only re-run when that data changed.
+     */
+    readonly #contentletRevision = computed(() =>
+        relationshipRevisionOf(this.$contentlet(), this.$field().variable)
+    );
+
+    /**
      * Computed signal that holds the total number of columns.
      *
      * @memberof DotEditContentRelationshipFieldComponent
      */
-    $totalColumns = computed(() => this.store.columns().length + this.store.staticColumns());
+    $totalColumns = computed(() => this.$columns().length + this.store.staticColumns());
+
+    /**
+     * The table's data columns; the defaults stand in until the store's load answers, so the
+     * skeleton rows get cells.
+     */
+    protected readonly $columns = computed((): TableColumn[] => {
+        const columns = this.store.columns();
+
+        return columns.length || !this.$isLoading() ? columns : DEFAULT_RELATIONSHIP_COLUMNS;
+    });
+
+    /**
+     * Whether related content can be navigated to by clicking its title. Enabled
+     * whenever the field is enabled — the host decides how navigation happens
+     * (router in full-screen, in-place reload in a dialog). A disabled/read-only
+     * field renders plain (non-link) titles.
+     *
+     * @memberof DotRelationshipFieldComponent
+     */
+    $canNavigate = computed(() => !this.$isDisabled());
+
+    /** Whether the stored related items are loading for the first time; re-inits keep the rows. */
+    override readonly $isLoading = this.store.isLoading;
+
+    /** The column kinds the template switches on. */
+    protected readonly columnType = TableColumnType;
+
+    /** Placeholder rows shown while loading; only their count and title widths matter. */
+    protected readonly skeletonRows: { width: string }[] = [
+        { width: '55%' },
+        { width: '70%' },
+        { width: '45%' }
+    ];
 
     /**
      * Creates an instance of DotEditContentRelationshipFieldComponent.
@@ -231,7 +335,7 @@ export class DotRelationshipFieldComponent
      * @param index - The index of the item to delete.
      */
     deleteItem(inode: string) {
-        if (this.$isDisabled()) {
+        if (this.$isInteractionDisabled()) {
             return;
         }
 
@@ -239,24 +343,154 @@ export class DotRelationshipFieldComponent
     }
 
     /**
+     * Asks the editor's host to open a related content for editing (#38303, R8). The host decides
+     * how: over the full-screen editor it opens a panel, so the editor stays mounted with its
+     * unsaved edits; inside a panel it replaces the panel's content in place, with a breadcrumb.
+     *
+     * The field names the breadcrumb's origin (`from`), since inside a panel only the field knows
+     * what it is showing: the current content, or, for an unsaved new translation (no inode yet),
+     * the version the translation came from. Without a usable origin, or when the origin is the
+     * item itself, it names none and the host starts a fresh trail.
+     *
+     * No-op when navigation is disabled (a disabled field), when the item has no
+     * inode, or when it points at the content already open.
+     *
+     * @param item The related contentlet whose title was clicked.
+     */
+    openRelated(item: DotCMSContentlet): void {
+        if (!this.$canNavigate() || !item?.inode) {
+            return;
+        }
+
+        const current = this.#editContentStore.contentlet();
+        // Navigating to the content already open is a no-op.
+        if (current?.inode === item.inode) {
+            return;
+        }
+
+        this.#host.openContent({
+            // The type tells a side panel whether the item can replace its content in place
+            // (new editor) or needs a panel of its own (legacy editor) (#38664).
+            request: {
+                mode: 'edit',
+                inode: item.inode,
+                title: item.title ?? '',
+                contentType: item.contentType
+            },
+            source: 'relationship',
+            from: this.#relatedOrigin(item.inode),
+            onSaved: (contentlet) => this.#refreshRelatedItem(contentlet)
+        });
+    }
+
+    /**
+     * The origin of the in-place breadcrumb when the author opens `targetInode` from this field:
+     * the content open in the editor, or, for an unsaved new translation, the version it came from
+     * (`translationSourceInode`). Undefined when there is none, or when it is the target itself,
+     * which tells the host to start a fresh trail.
+     *
+     * The origin is labeled with the current content's title only when it IS the current content.
+     * The source version of a translation is another content: it gets an empty title, so its
+     * already-cached title stands (`registerTitle` ignores empty titles).
+     */
+    #relatedOrigin(targetInode: string): { inode: string; title: string } | undefined {
+        const current = this.#editContentStore.contentlet();
+        const originInode = current?.inode ?? this.#editContentStore.translationSourceInode();
+
+        if (!originInode || originInode === targetInode) {
+            return undefined;
+        }
+
+        return {
+            inode: originInode,
+            title: originInode === current?.inode ? (current?.title ?? '') : ''
+        };
+    }
+
+    /**
+     * Places each save of content created from this field: the first save adds the row, later
+     * saves of the same content refresh it (FR-030). The panel the host opens reports every save,
+     * not only the last, so adding on each one would list the same content several times.
+     *
+     * Adding goes through `setData`, a user change that dirties the form, since relating new
+     * content is an edit to the relationship. Refreshing goes through `refreshItem`, a load.
+     */
+    #upsertRelatedItem(contentlet: DotCMSContentlet): void {
+        const listed = this.store.data().some((item) => item.identifier === contentlet.identifier);
+
+        if (listed) {
+            this.#refreshRelatedItem(contentlet);
+
+            return;
+        }
+
+        this.store.setData([...this.store.data(), this.#withResolvedLanguage(contentlet)]);
+    }
+
+    /**
+     * Refreshes the row of a related content that was just edited in a side panel, so the table
+     * shows its new title and status instead of the version from before the edit.
+     *
+     * The store does the replacing (see its `refreshItem`); this only resolves the language first,
+     * since that needs the editor's locales and the relationship store has no access to them.
+     */
+    #refreshRelatedItem(contentlet: DotCMSContentlet): void {
+        this.store.refreshItem(this.#withResolvedLanguage(contentlet));
+    }
+
+    /**
+     * Fills in a saved contentlet's `language` object so the Locales column can render it.
+     *
+     * Related items normally reach the table through the parent's `depth` fetch, where each child
+     * carries a full `DotLanguage` (`{ language: 'English', languageCode: 'en', ... }`) — which is
+     * what the `language` pipe formats. A contentlet returned by a workflow action does NOT: it
+     * carries only `languageId`, so the pipe yields an empty label and the column renders blank
+     * until the parent is saved and the field re-initializes from a depth fetch.
+     *
+     * Both paths that put a just-saved contentlet in the table (creating content from this field,
+     * and refreshing a row edited in a side panel) therefore resolve the language here, from the
+     * locales the editor has already loaded — every system language, so a lookup by id always
+     * resolves. Left untouched when the contentlet already has one, or when the id cannot be
+     * matched (the column stays blank rather than showing something wrong).
+     */
+    #withResolvedLanguage(contentlet: DotCMSContentlet): DotCMSContentlet {
+        if (contentlet.language) {
+            return contentlet;
+        }
+
+        const locale = this.#editContentStore
+            .locales()
+            ?.find((candidate) => candidate.id === contentlet.languageId);
+
+        return locale ? { ...contentlet, language: locale } : contentlet;
+    }
+
+    /**
      * Shows the existing content dialog.
      */
     showExistingContentDialog() {
-        if (this.$isDisabled()) {
+        if (this.$isInteractionDisabled()) {
             return;
         }
 
         const contentType = this.store.contentType();
+        const relationships = this.store.relationships();
 
-        // Don't open dialog if contentType or its ID is null (invalid field data)
-        if (!contentType?.id) {
+        // Don't open dialog if contentType or its ID is null (invalid field data), nor without
+        // the relationship descriptor: `prepareField` publishes both together, so either being
+        // absent means the field never loaded and there is nothing to pick against.
+        if (!contentType?.id || !relationships) {
             return;
         }
 
         const hasSiteFolder = this.#hasHostFolderField();
         const contentlet = this.$contentlet();
+        const localeId = this.#editContentStore.currentLocale()?.id;
 
-        this.#dialogRef = this.#dialogService.open(DotSelectExistingContentComponent, {
+        this.#dialogRef = this.#dialogService.open(AddRelationshipsComponent, {
+            // The dialog renders its own header (title + full screen + ✕), so PrimeNG's chrome
+            // header is hidden to avoid a second one stacked above it.
+            showHeader: false,
             appendTo: 'body',
             baseZIndex: 10000,
             closable: true,
@@ -266,22 +500,46 @@ export class DotRelationshipFieldComponent
             modal: true,
             resizable: false,
             position: 'center',
-            width: '90%',
-            height: '90%',
+            // Full screen runs through PrimeNG's own maximized state, driven from this
+            // dialog's header. No maximize button is rendered — PrimeNG's lives in the
+            // header we hid. The Image Editor omits this flag and still works, but the
+            // Asset Picker sets it deliberately and is the closer analogue.
+            maximizable: true,
+            // Windowed size as a single `width`/`height`, never `90%` capped by an inline
+            // `max-width`: those caps survive maximisation and keep clamping the dialog, which is
+            // why the full-screen toggle appeared to do nothing. Same reasoning — and the same
+            // shape — as the Asset Picker and the Image Editor.
+            //
+            // `.p-dialog` is capped at `max-height: 90%` by the theme, so asking for more than
+            // 90vh would have no effect anyway.
+            width: 'min(90vw, 114rem)',
+            height: 'min(90vh, 68rem)',
+            // The dialog fills its host so it can grow with the full-screen toggle.
+            contentStyle: { height: '100%', overflow: 'hidden', padding: '0' },
             maskStyleClass: 'p-dialog-mask-dynamic p-dialog-relationship-field',
-            style: { 'max-width': '1040px', 'max-height': '800px' },
             data: {
                 contentTypeId: contentType.id,
+                contentTypeName: contentType.name,
                 selectionMode: this.store.selectionMode(),
-                currentItemsIds: this.store.data().map((item) => item.inode),
-                cardinality: this.$field().relationships?.cardinality,
+                // The contentlets, not their ids. The dialog seeds its selection from these and
+                // never rebuilds it from a search response, so an already-related item the search
+                // does not return — another locale, a later page, an index that has not caught up
+                // (ADR-0018) — is still related when the editor confirms.
+                selected: this.store.data(),
+                // From the store, not the field: `prepareField` is what validated these, and the
+                // guard above means a field whose `relationships` the server left unusable never
+                // gets this far.
+                cardinality: relationships.cardinality,
                 parentContentTypeId: this.$field().contentTypeId,
                 fieldVariable: this.$field().variable,
-                isParentField: this.$field().relationships?.isParentField,
+                isParentField: relationships.isParentField,
                 currentContentIdentifier: contentlet?.identifier ?? null,
                 contentletContext: {
-                    languageId:
-                        contentlet?.languageId ?? this.#editContentStore.currentLocale()?.id,
+                    // A translation copied from another language keeps the source contentlet, and
+                    // its language, until the first save.
+                    languageId: this.#editContentStore.isCopyingLocale()
+                        ? localeId
+                        : (contentlet?.languageId ?? localeId),
                     ...(hasSiteFolder && {
                         host: contentlet?.host,
                         hostName: contentlet?.hostName,
@@ -289,16 +547,17 @@ export class DotRelationshipFieldComponent
                         url: contentlet?.url
                     })
                 }
-            },
-            header: this.#dotMessageService.get('dot.file.relationship.dialog.search.title'),
-            templates: {
-                footer: FooterComponent
             }
         });
 
         this.#dialogRef.onClose
             .pipe(
-                filter((items) => !!items),
+                // Nullish is a cancel and leaves the relationship alone — PrimeNG closes with
+                // `undefined` on X/Escape, and `null` reaches here too. An **empty array** is the
+                // opposite: a confirmed empty selection, which must be applied, because it is how
+                // the editor unrelates the last item. A truthiness check happens to admit `[]`,
+                // but only by accident; this states the rule.
+                filter((items): items is DotCMSContentlet[] => items != null),
                 takeUntilDestroyed(this.#destroyRef)
             )
             .subscribe((items: DotCMSContentlet[]) => {
@@ -309,82 +568,80 @@ export class DotRelationshipFieldComponent
     /**
      * Persists row order after a PrimeNG table row reorder.
      *
-     * Since `[value]` is now bound to a paginated slice (a new array from a computed signal),
-     * PrimeNG mutates that transient slice in-place via `ObjectUtils.reorderArray`, leaving
-     * the full `store.data()` untouched. We translate the slice-local `dragIndex` / `dropIndex`
-     * to global indices using the current pagination offset, then apply the reorder on a copy
-     * of the full data array and persist it back to the store.
+     * `[value]` is bound to a computed slice, so PrimeNG mutates that transient array in place via
+     * `ObjectUtils.reorderArray` and leaves the full `store.data()` untouched. The reorder is
+     * therefore applied to a copy of the whole list and persisted back.
+     *
+     * The indices need no translation: the rendered rows are a **prefix** of the data — the first
+     * `visibleCount` of them — so a row's index in the slice is its index in the list. That was not
+     * true while the table paged, which is why this used to add the page offset.
      */
     onRowReorder(event: TableRowReorderEvent) {
         const dragIndex = event?.dragIndex;
         const dropIndex = event?.dropIndex;
-        if (this.$isDisabled() || dragIndex == null || dropIndex == null) {
+        if (this.$isInteractionDisabled() || dragIndex == null || dropIndex == null) {
             return;
         }
 
-        const offset = this.store.pagination().offset;
-        const globalDragIndex = offset + dragIndex;
-        const globalDropIndex = offset + dropIndex;
-
         const reorderedData = [...this.store.data()];
-        const [movedItem] = reorderedData.splice(globalDragIndex, 1);
-        reorderedData.splice(globalDropIndex, 0, movedItem);
+        const [movedItem] = reorderedData.splice(dragIndex, 1);
+        reorderedData.splice(dropIndex, 0, movedItem);
 
         this.store.reorderData(reorderedData);
     }
 
     /**
-     * Opens the new content dialog for creating content using the Angular editor
+     * Asks the editor's host to create content of the related type, joined to this relationship
+     * (#38303, R8). The host opens the panel (over the full-screen editor, or stacked over the
+     * panel this editor is in); the field only places what it saves, on every save
+     * ({@link upsertRelatedItem}).
+     *
+     * The menu item that calls this stays disabled for a related type on the legacy editor.
      */
-    async showCreateNewContentDialog(): Promise<void> {
+    showCreateNewContentDialog(): void {
         const contentType = this.store.contentType();
-        if (this.$isDisabled() || !contentType) {
+        const relationships = this.store.relationships();
+        if (this.$isInteractionDisabled() || !contentType || !relationships) {
             return;
         }
 
-        const { DotEditContentDialogComponent } =
-            await import('../../../../components/dot-create-content-dialog/dot-create-content-dialog.component');
-
-        const dialogData: EditContentDialogData = {
-            mode: 'new',
-            contentTypeId: contentType.id,
-            relationshipInfo: {
-                parentContentletId: this.$contentlet()?.inode,
-                relationshipName: this.$field()?.variable,
-                isParent: this.$field().relationships?.isParentField ?? true
+        this.#host.openContent({
+            request: {
+                mode: 'new',
+                contentType: contentType.variable,
+                title: this.#dotMessageService.get(
+                    'contenttypes.content.create.contenttype',
+                    contentType.name
+                ),
+                relationship: {
+                    parentContentletId: this.$contentlet()?.inode,
+                    relationshipName: this.$field()?.variable,
+                    // The descriptor `prepareField` published, which already applied the
+                    // parent-side default for a payload that omitted the flag.
+                    isParent: relationships.isParentField
+                }
             },
-            onContentSaved: (contentlet: DotCMSContentlet) => {
-                // Add the created contentlet to the relationship
-                const currentData = this.store.data();
-                this.store.setData([...currentData, contentlet]);
-            }
-        };
-
-        this.#dialogRef = this.#dialogService.open(DotEditContentDialogComponent, {
-            appendTo: 'body',
-            baseZIndex: 10000,
-            closable: true,
-            closeOnEscape: true,
-            draggable: false,
-            keepInViewport: true,
-            modal: true,
-            resizable: true,
-            position: 'center',
-            width: '95%',
-            height: '95%',
-            maskStyleClass: 'p-dialog-mask-dynamic p-dialog-create-content',
-            style: { 'max-width': '1400px', 'max-height': '900px' },
-            data: dialogData,
-            header: `Create ${contentType.name}`
+            source: 'relationship',
+            onSaved: (contentlet) => this.#upsertRelatedItem(contentlet)
         });
     }
 
     /**
      * Syncs the formatted relationship value to the form control.
      *
-     * The control is only marked as touched on user-driven changes (second and
-     * subsequent emissions), never on the initial programmatic sync, so a
-     * required, empty field does not display its validation error on first render.
+     * `onChange` marks the control dirty. That is correct for genuine user edits
+     * (relate/unrelate/reorder), but not for programmatic population: the initial
+     * load and locale re-init both flow through here too.
+     *
+     * The unsaved-changes prompt doesn't depend on this: it follows the store's
+     * value-based `isFormDirty`. Marking the control pristine after a load keeps
+     * the control's own `dirty` flag accurate for whatever reads it, such as a
+     * custom field calling the form bridge's `getValidationState()`.
+     *
+     * We therefore drive dirty/touched off the store's `lastChangeSource`:
+     * - `'user'`: keep the control dirty and mark it touched.
+     * - `'load'`: revert the dirty state `onChange` just set (mark pristine), and
+     *   never mark touched (so a required empty field shows no error on render).
      *
      * @param value - The value to update.
      */
@@ -395,13 +652,14 @@ export class DotRelationshipFieldComponent
 
         this.onChange(value);
 
-        // Only mark the control as touched on genuine user-driven changes, not on the
-        // initial value sync — otherwise a required, empty field shows its validation
-        // error as soon as the form renders.
-        if (this.#hasSyncedInitialValue) {
+        // Read the source untracked: it is patched together with the data that
+        // drives this method, so it must not add itself as a reactive dependency.
+        const isUserChange = untracked(() => this.store.lastChangeSource()) === 'user';
+
+        if (isUserChange) {
             this.onTouched();
         } else {
-            this.#hasSyncedInitialValue = true;
+            this.#control()?.markAsPristine();
         }
     });
 
@@ -412,7 +670,7 @@ export class DotRelationshipFieldComponent
      * @param contentlet - The contentlet to initialize the store with.
      */
     readonly initialize = signalMethod<{
-        field: DotCMSContentTypeField;
+        field: ContentTypeRelationshipField;
         contentlet: DotCMSContentlet;
         targetLanguageId?: number;
         targetLanguage?: DotLanguage;
@@ -427,6 +685,6 @@ export class DotRelationshipFieldComponent
     readonly #hasHostFolderField = computed(() => {
         const fields = this.#editContentStore.contentType()?.fields ?? [];
 
-        return fields.some((f) => f.fieldType === FIELD_TYPES.HOST_FOLDER);
+        return fields.some((f) => f.fieldType === DotCMSFieldTypes.HOST_FOLDER);
     });
 }

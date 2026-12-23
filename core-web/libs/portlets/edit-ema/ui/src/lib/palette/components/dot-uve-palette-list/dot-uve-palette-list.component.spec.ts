@@ -1,20 +1,22 @@
-import { createComponentFactory, mockProvider, Spectator } from '@openng/spectator/jest';
+import { createComponentFactory, mockProvider, Spectator } from '@openng/spectator/vitest';
 import { of } from 'rxjs';
+import { Mock, Mocked, vi } from 'vitest';
 
 // Mock window.matchMedia for PrimeNG components
 Object.defineProperty(window, 'matchMedia', {
     writable: true,
-    value: jest.fn().mockImplementation((query) => ({
+    value: vi.fn().mockImplementation((query) => ({
         matches: false,
         media: query,
         onchange: null,
-        addListener: jest.fn(),
-        removeListener: jest.fn(),
-        addEventListener: jest.fn(),
-        removeEventListener: jest.fn(),
-        dispatchEvent: jest.fn()
+        addListener: vi.fn(),
+        removeListener: vi.fn(),
+        addEventListener: vi.fn(),
+        removeEventListener: vi.fn(),
+        dispatchEvent: vi.fn()
     }))
 });
+
 import { provideHttpClient } from '@angular/common/http';
 import { provideHttpClientTesting } from '@angular/common/http/testing';
 import { signal } from '@angular/core';
@@ -26,11 +28,16 @@ import { Menu } from 'primeng/menu';
 import {
     DotESContentService,
     DotFavoriteContentTypeService,
-    DotLocalstorageService,
     DotMessageService,
     DotPageContentTypeService
 } from '@dotcms/data-access';
-import { DEFAULT_VARIANT_ID, DotCMSContentlet, DotCMSContentType } from '@dotcms/dotcms-models';
+import {
+    DEFAULT_PALETTE_SORT,
+    DEFAULT_VARIANT_ID,
+    DotCMSContentlet,
+    DotCMSContentType,
+    DotPaletteSortOption
+} from '@dotcms/dotcms-models';
 import { GlobalStore } from '@dotcms/store';
 import { MockDotMessageService } from '@dotcms/utils-testing';
 
@@ -52,32 +59,28 @@ const mockStore = {
     searchParams: {
         selectedContentType: signal(''),
         filter: signal(''),
-        listType: signal(DotUVEPaletteListTypes.CONTENT),
-        orderby: signal('name' as 'name' | 'usage'),
-        direction: signal('ASC' as 'ASC' | 'DESC')
+        listType: signal(DotUVEPaletteListTypes.CONTENT)
     },
     currentView: signal(DotUVEPaletteListView.CONTENT_TYPES),
     status: signal(DotPaletteListStatus.LOADING),
     layoutMode: signal('grid' as 'grid' | 'list'),
+    sort: signal<DotPaletteSortOption>(DEFAULT_PALETTE_SORT),
     $isLoading: signal(false),
     $isEmpty: signal(false),
     $showListLayout: signal(false),
-    $currentSort: signal({
-        orderby: 'name' as 'name' | 'usage',
-        direction: 'ASC' as 'ASC' | 'DESC'
-    }),
     $isContentletsView: signal(false),
     $isContentTypesView: signal(true),
     $isFavoritesList: signal(false),
     // methods we assert on
-    getContentTypes: jest.fn(),
-    getContentlets: jest.fn(),
-    setLayoutMode: jest.fn(),
-    addFavorite: jest.fn().mockImplementation((contentType: DotCMSContentType) => {
+    getContentTypes: vi.fn(),
+    getContentlets: vi.fn(),
+    setLayoutMode: vi.fn(),
+    setSort: vi.fn(),
+    addFavorite: vi.fn().mockImplementation((contentType: DotCMSContentType) => {
         const current = mockStore.contenttypes();
         mockStore.contenttypes.set([...current, contentType]);
     }),
-    removeFavorite: jest.fn().mockImplementation((contentTypeId: string) => {
+    removeFavorite: vi.fn().mockImplementation((contentTypeId: string) => {
         const current = mockStore.contenttypes();
         mockStore.contenttypes.set(current.filter((ct) => ct.id !== contentTypeId));
     })
@@ -174,7 +177,7 @@ const setLoadedContentlets = ({
  * Advances timers to trigger debounced search
  */
 const advanceSearchDebounce = () => {
-    jest.advanceTimersByTime(400);
+    vi.advanceTimersByTime(400);
 };
 
 const basicContentType = {
@@ -196,7 +199,7 @@ const mockGlobalStore = {
 
 describe('DotUvePaletteListComponent', () => {
     let spectator: Spectator<DotUvePaletteListComponent>;
-    let store: jest.Mocked<InstanceType<typeof DotPaletteListStore>>;
+    let store: Mocked<InstanceType<typeof DotPaletteListStore>>;
 
     const createComponent = createComponentFactory({
         component: DotUvePaletteListComponent,
@@ -210,13 +213,13 @@ describe('DotUvePaletteListComponent', () => {
             {
                 provide: DotPageContentTypeService,
                 useValue: {
-                    get: jest.fn().mockReturnValue(
+                    get: vi.fn().mockReturnValue(
                         of({
                             contenttypes: [],
                             pagination: { currentPage: 1, perPage: 30, totalEntries: 0 }
                         })
                     ),
-                    getAllContentTypes: jest.fn().mockReturnValue(
+                    getAllContentTypes: vi.fn().mockReturnValue(
                         of({
                             contenttypes: [],
                             pagination: { currentPage: 1, perPage: 30, totalEntries: 0 }
@@ -227,18 +230,17 @@ describe('DotUvePaletteListComponent', () => {
             {
                 provide: DotFavoriteContentTypeService,
                 useValue: {
-                    getAll: jest.fn().mockReturnValue([]),
-                    isFavorite: jest.fn().mockReturnValue(false),
-                    add: jest.fn().mockReturnValue([]),
-                    remove: jest.fn().mockReturnValue([]),
-                    set: jest.fn().mockReturnValue([])
+                    getAll: vi.fn().mockReturnValue([]),
+                    isFavorite: vi.fn().mockReturnValue(false),
+                    add: vi.fn().mockReturnValue([]),
+                    remove: vi.fn().mockReturnValue([]),
+                    set: vi.fn().mockReturnValue([])
                 }
             },
-            DotLocalstorageService,
             {
                 provide: DotESContentService,
                 useValue: {
-                    get: jest.fn().mockReturnValue(
+                    get: vi.fn().mockReturnValue(
                         of({
                             contentlets: [],
                             pagination: { currentPage: 1, perPage: 30, totalEntries: 0 }
@@ -259,9 +261,12 @@ describe('DotUvePaletteListComponent', () => {
     });
 
     beforeEach(() => {
-        jest.useFakeTimers();
+        vi.useFakeTimers();
         // Reset mockGlobalStore signal
         mockGlobalStore.currentSiteId.set('demo.dotcms.com');
+        // Reset the saved view and sort, which some tests change
+        mockStore.layoutMode.set('grid');
+        mockStore.sort.set(DEFAULT_PALETTE_SORT);
 
         spectator = createComponent({
             providers: [mockProvider(DotPaletteListStore, mockStore)],
@@ -278,9 +283,9 @@ describe('DotUvePaletteListComponent', () => {
     });
 
     afterEach(() => {
-        jest.clearAllTimers();
-        jest.clearAllMocks();
-        jest.useRealTimers();
+        vi.clearAllTimers();
+        vi.clearAllMocks();
+        vi.useRealTimers();
     });
 
     it('search (content types): debounces and calls getContentTypes with filter and page 1', () => {
@@ -411,7 +416,7 @@ describe('DotUvePaletteListComponent', () => {
             expect(favoritesPanelComponent).toBeTruthy();
 
             // Create spy on the component's toggle method
-            const toggleSpy = jest.spyOn(favoritesPanelComponent, 'toggle');
+            const toggleSpy = vi.spyOn(favoritesPanelComponent!, 'toggle');
 
             // Trigger click on the add button
             const mockEvent = new MouseEvent('click');
@@ -464,6 +469,53 @@ describe('DotUvePaletteListComponent', () => {
 
             expect(emptyStateMessage).toBeTruthy();
             expect(emptyStateMessage?.textContent).toBe('uve.palette.empty.state.widgets.message');
+        });
+
+        describe('empty message from the host (Content Drive, #38089)', () => {
+            const DRIVE_EMPTY = {
+                icon: 'pi pi-folder-open',
+                title: 'content-drive.picker.empty.title',
+                message: 'content-drive.picker.empty.message'
+            };
+
+            const showEmptyContentTypes = () => {
+                spectator.fixture.componentRef.setInput('listType', DotUVEPaletteListTypes.CONTENT);
+                setEmptyState({ listType: DotUVEPaletteListTypes.CONTENT });
+                mockStore.currentView.set(DotUVEPaletteListView.CONTENT_TYPES);
+            };
+
+            it("should show the host's message when the list is empty with no search", () => {
+                showEmptyContentTypes();
+                spectator.fixture.componentRef.setInput('emptyMessage', DRIVE_EMPTY);
+                spectator.detectChanges();
+
+                expect(spectator.query('[data-testid="empty-state-message"]')?.textContent).toBe(
+                    'content-drive.picker.empty.message'
+                );
+            });
+
+            it('should still say no results when a search matches nothing', () => {
+                showEmptyContentTypes();
+                spectator.fixture.componentRef.setInput('emptyMessage', DRIVE_EMPTY);
+                spectator.detectChanges();
+
+                triggerSearch({ spectator, searchTerm: 'nothing matches' });
+                vi.advanceTimersByTime(300);
+                spectator.detectChanges();
+
+                expect(spectator.query('[data-testid="empty-state-message"]')?.textContent).toBe(
+                    'uve.palette.empty.search.state.message'
+                );
+            });
+
+            it("should keep UVE's own message when no host message is given", () => {
+                showEmptyContentTypes();
+                spectator.detectChanges();
+
+                expect(spectator.query('[data-testid="empty-state-message"]')?.textContent).toBe(
+                    'uve.palette.empty.state.contenttypes.message'
+                );
+            });
         });
 
         it('should display the search empty state message when search returns no results', () => {
@@ -557,7 +609,7 @@ describe('DotUvePaletteListComponent', () => {
             const menuComponent = spectator.query(Menu);
             expect(menuComponent).toBeTruthy();
 
-            const showSpy = jest.spyOn(menuComponent, 'show');
+            const showSpy = vi.spyOn(menuComponent!, 'show');
             const mockEvent = new MouseEvent('click');
             spectator.triggerEventHandler('[data-testid="sort-menu-button"]', 'onClick', mockEvent);
 
@@ -574,7 +626,7 @@ describe('DotUvePaletteListComponent', () => {
             const contextMenuComponent = spectator.query(ContextMenu);
             expect(contextMenuComponent).toBeTruthy();
 
-            const showSpy = jest.spyOn(contextMenuComponent, 'show');
+            const showSpy = vi.spyOn(contextMenuComponent!, 'show');
             const mockEvent = new MouseEvent('contextmenu');
             spectator.triggerEventHandler('dot-uve-palette-contenttype', 'contextMenu', mockEvent);
 
@@ -699,7 +751,7 @@ describe('DotUvePaletteListComponent', () => {
             spectator.detectChanges();
 
             const mockFavoriteService = spectator.inject(DotFavoriteContentTypeService);
-            (mockFavoriteService.isFavorite as jest.Mock).mockReturnValue(true);
+            (mockFavoriteService.isFavorite as Mock).mockReturnValue(true);
 
             spectator.triggerEventHandler(
                 'dot-uve-palette-contenttype',
@@ -729,7 +781,7 @@ describe('DotUvePaletteListComponent', () => {
             spectator.detectChanges();
 
             const mockFavoriteService = spectator.inject(DotFavoriteContentTypeService);
-            (mockFavoriteService.isFavorite as jest.Mock).mockReturnValue(true);
+            (mockFavoriteService.isFavorite as Mock).mockReturnValue(true);
 
             spectator.triggerEventHandler(
                 'dot-uve-palette-contenttype',
@@ -766,7 +818,7 @@ describe('DotUvePaletteListComponent', () => {
             spectator.detectChanges();
 
             // Clear previous calls
-            jest.clearAllMocks();
+            vi.clearAllMocks();
 
             // Update the siteId
             mockGlobalStore.currentSiteId.set('new-site.dotcms.com');
@@ -782,23 +834,22 @@ describe('DotUvePaletteListComponent', () => {
             );
         });
 
-        it('should include host parameter when sorting content types', () => {
+        it('should save the sort, then reload content types from page 1', () => {
             setLoadedContentTypes();
             spectator.detectChanges();
 
             // Clear initial calls
-            jest.clearAllMocks();
+            vi.clearAllMocks();
 
             // Trigger sort
             spectator.component['onSortSelect']({ orderby: 'usage', direction: 'DESC' });
 
-            expect(store.getContentTypes).toHaveBeenCalledWith(
-                expect.objectContaining({
-                    orderby: 'usage',
-                    direction: 'DESC',
-                    page: 1
-                })
-            );
+            expect(store.setSort).toHaveBeenCalledWith({ orderby: 'usage', direction: 'DESC' });
+            expect(store.getContentTypes).toHaveBeenCalledWith({ page: 1 });
+
+            const setSortOrder = (store.setSort as Mock).mock.invocationCallOrder[0];
+            const reloadOrder = (store.getContentTypes as Mock).mock.invocationCallOrder[0];
+            expect(setSortOrder).toBeLessThan(reloadOrder);
         });
 
         it('should pass host parameter with other store changes (languageId from UVEStore)', () => {
@@ -806,7 +857,7 @@ describe('DotUvePaletteListComponent', () => {
             spectator.detectChanges();
 
             // Clear initial calls
-            jest.clearAllMocks();
+            vi.clearAllMocks();
 
             // Change languageId via input (component now receives props, not store)
             spectator.setInput('languageId', 2);
@@ -827,7 +878,7 @@ describe('DotUvePaletteListComponent', () => {
             spectator.detectChanges();
 
             // Clear initial calls
-            jest.clearAllMocks();
+            vi.clearAllMocks();
 
             // Change pagePath via input (component now receives props, not store)
             spectator.setInput('pagePath', '/new-page');
@@ -870,6 +921,42 @@ describe('DotUvePaletteListComponent', () => {
         });
     });
 
+    describe('saved view and sort', () => {
+        /** The sort menu items, with whether each is marked as the current sort. */
+        const sortMenuState = () =>
+            (spectator.component['$menuItems']()[0].items ?? []).map((item) => ({
+                label: item.label,
+                isActive: item['isActive']
+            }));
+
+        it('should mark the store sort as current in the sort menu', () => {
+            mockStore.sort.set({ orderby: 'usage', direction: 'DESC' });
+            setLoadedContentTypes();
+            spectator.detectChanges();
+
+            expect(sortMenuState()).toEqual([
+                { label: 'uve.palette.menu.sort.option.popular', isActive: true },
+                { label: 'uve.palette.menu.sort.option.a-to-z', isActive: false },
+                { label: 'uve.palette.menu.sort.option.z-to-a', isActive: false }
+            ]);
+        });
+
+        it('should expose the saved view on the list container', () => {
+            mockStore.layoutMode.set('list');
+            setLoadedContentTypes();
+            spectator.detectChanges();
+
+            expect(spectator.query('[data-view]')?.getAttribute('data-view')).toBe('list');
+        });
+
+        it('should expose grid on the list container by default', () => {
+            setLoadedContentTypes();
+            spectator.detectChanges();
+
+            expect(spectator.query('[data-view]')?.getAttribute('data-view')).toBe('grid');
+        });
+    });
+
     describe('selection mode', () => {
         it('should render selectable cards when selectionMode is true', () => {
             spectator.fixture.componentRef.setInput('selectionMode', true);
@@ -895,7 +982,7 @@ describe('DotUvePaletteListComponent', () => {
             setLoadedContentTypes();
             spectator.detectChanges();
 
-            const emitSpy = jest.fn();
+            const emitSpy = vi.fn();
             spectator.output('selectContentType').subscribe(emitSpy);
 
             spectator.triggerEventHandler(
@@ -929,7 +1016,7 @@ describe('DotUvePaletteListComponent', () => {
             setLoadedContentTypes();
             spectator.detectChanges();
 
-            const emitSpy = jest.fn();
+            const emitSpy = vi.fn();
             spectator.output('selectContentType').subscribe(emitSpy);
 
             spectator.triggerEventHandler(
@@ -988,6 +1075,15 @@ describe('DotUvePaletteListComponent', () => {
             expect(spectator.component['$layoutMode']()).toBe('grid');
         });
 
+        it('should expose grid as the list view in selection mode, even when list is saved', () => {
+            spectator.fixture.componentRef.setInput('selectionMode', true);
+            mockStore.layoutMode.set('list');
+            setLoadedContentTypes();
+            spectator.detectChanges();
+
+            expect(spectator.query('[data-view]')?.getAttribute('data-view')).toBe('grid');
+        });
+
         it('should not show the context menu on card right-click in selection mode', () => {
             spectator.fixture.componentRef.setInput('selectionMode', true);
             setLoadedContentTypes();
@@ -996,7 +1092,7 @@ describe('DotUvePaletteListComponent', () => {
             const contextMenuComponent = spectator.query(ContextMenu);
             expect(contextMenuComponent).toBeTruthy();
 
-            const showSpy = jest.spyOn(contextMenuComponent, 'show');
+            const showSpy = vi.spyOn(contextMenuComponent!, 'show');
             spectator.triggerEventHandler(
                 'dot-uve-palette-contenttype',
                 'contextMenu',

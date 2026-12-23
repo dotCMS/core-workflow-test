@@ -1,6 +1,5 @@
 package com.dotcms.rendering.velocity.viewtools;
 
-import com.dotcms.content.elasticsearch.business.ESSearchResults;
 import com.dotcms.content.index.SearchAPI;
 import com.dotcms.content.index.domain.ContentSearchResponse;
 import com.dotcms.content.index.domain.ContentSearchResults;
@@ -15,7 +14,6 @@ import com.dotmarketing.util.Logger;
 import com.dotmarketing.util.PageMode;
 import com.dotcms.rendering.velocity.viewtools.content.ContentMap;
 
-import org.elasticsearch.action.search.SearchResponse;
 
 import java.util.ArrayList;
 import java.util.List;
@@ -28,8 +26,10 @@ import org.apache.velocity.tools.view.tools.ViewTool;
 
 import com.liferay.portal.model.User;
 
-// ES-DECOMMISSION: Velocity ViewTool exposes SearchResponse and ESSearchResults in deprecated
-// bridge methods. Already delegates to neutral SearchAPI — remove esSearch, esSearchRaw at R7 cutover.
+// ES-DECOMMISSION: the deprecated esSearch / esRaw bridge methods return Elasticsearch types on the
+// old path (Phases 0-1). At the R7 cutover remove only that old-path branch, which calls
+// ContentletAPI.esSearch / esSearchRaw; the Velocity methods themselves stay, always served by the
+// neutral search, so existing templates keep working.
 public class ESContentTool implements ViewTool {
 
 	private HttpServletRequest req;
@@ -88,27 +88,66 @@ public class ESContentTool implements ViewTool {
 	}
 
 	/**
-	 * @deprecated Use {@link #search(String)} for vendor-neutral access.
-	 *             This method returns Elasticsearch-specific types and will be removed in v26.08.04.
-	 *             Velocity templates using {@code $results.hits}, {@code $results.aggregations},
-	 *             or {@code $results.response} must migrate to the neutral equivalents exposed by
-	 *             {@link ContentSearchResults}.
+	 * Velocity {@code $estool.esSearch(...)}, kept for templates written against Elasticsearch.
+	 *
+	 * <p>Who answers depends on the migration phase (see {@link LegacyEsSearchRouting}): the old
+	 * Elasticsearch path in Phases 0 and 1, the vendor-neutral search from Phase 2 on, or whenever
+	 * {@code FEATURE_FLAG_OPEN_SEARCH_LEGACY_ES_SEARCH_COMPAT} turns it on. Either way the template
+	 * syntax keeps working: the neutral results answer the same member names
+	 * ({@code $r.totalResults}, {@code $r.count}, {@code $r.hits}, {@code $r.aggregations},
+	 * {@code $r.suggestions}, ...), and each element is still a {@link Contentlet}, not a
+	 * {@link ContentMap}, so {@code $item.map.fieldName} still resolves.</p>
+	 *
+	 * <p>The neutral path goes through {@link com.dotmarketing.portlets.contentlet.business.ContentletAPI#search},
+	 * so the same license handling as the old method applies. Plugin hooks are not the same: this
+	 * path runs the {@code search} pre- and post-hooks, not the deprecated {@code esSearch} ones, so a
+	 * plugin that watches these calls must implement {@code search}. In Phase 2 a
+	 * read that fails on OpenSearch is retried on Elasticsearch.</p>
+	 *
+	 * @param esQuery the Elasticsearch query, as JSON
+	 * @return the Elasticsearch {@code ESSearchResults} on the old path, or the neutral
+	 *         {@link ContentSearchResults} of {@link Contentlet}s
+	 * @throws DotSecurityException if the current {@link User} cannot run the search
+	 * @throws DotDataException if the search fails
+	 * @deprecated Bridged so existing templates keep working in every migration phase,
+ *             Phase 3 included. It is not being removed from the Velocity layer for now;
+ *             use {@link #search(String)} for new code.
 	 */
 	@Deprecated(forRemoval = true)
 	@SuppressWarnings("deprecation")
-	public ESSearchResults esSearch(final String esQuery) throws DotSecurityException, DotDataException {
+	public Object esSearch(final String esQuery) throws DotSecurityException, DotDataException {
+		if (LegacyEsSearchRouting.useNeutralSearch()) {
+			return APILocator.getContentletAPI().search(esQuery, mode.showLive, user, true).withLegacyBucketKeys();
+		}
 		return APILocator.getContentletAPI().esSearch(esQuery, mode.showLive, user, true);
 	}
 
 	/**
-	 * @deprecated Use {@link #raw(String)} for vendor-neutral access.
-	 *             This method returns an Elasticsearch-specific type and will be removed in v26.08.04.
-	 *             <p>Like {@link #raw(String)}, the query is lowercased before execution, so mixed-case
-	 *             field names resolve to the physical index field name.</p>
+	 * Velocity {@code $estool.esRaw(...)}, kept for templates written against Elasticsearch.
+	 *
+	 * <p>Routed like {@link #esSearch(String)}. On the neutral path the response answers the
+	 * Elasticsearch member names templates use ({@code $r.took}, {@code $r.hits.totalHits},
+	 * {@code $hit.version}, {@code $r.aggregations.asMap}, {@code $r.suggest.getSuggestion(...)},
+	 * ...), and printing it whole gives Elasticsearch-shaped JSON. A member with no neutral
+	 * counterpart renders as any unresolved reference does and logs a rate-limited warning.</p>
+	 *
+	 * <p>Like {@link #raw(String)}, the query is lowercased before execution, on both paths.</p>
+	 *
+	 * @param esQuery the Elasticsearch query, as JSON
+	 * @return the Elasticsearch {@code SearchResponse} on the old path, or the neutral
+	 *         {@link ContentSearchResponse}
+	 * @throws DotSecurityException if the current {@link User} cannot run the search
+	 * @throws DotDataException if the search fails
+	 * @deprecated Bridged so existing templates keep working in every migration phase,
+ *             Phase 3 included. It is not being removed from the Velocity layer for now;
+ *             use {@link #raw(String)} for new code.
 	 */
 	@Deprecated(forRemoval = true)
 	@SuppressWarnings("deprecation")
-	public SearchResponse esRaw(final String esQuery) throws DotSecurityException, DotDataException {
+	public Object esRaw(final String esQuery) throws DotSecurityException, DotDataException {
+		if (LegacyEsSearchRouting.useNeutralSearch()) {
+			return APILocator.getContentletAPI().searchRaw(esQuery, mode.showLive, user, true).withLegacyBucketKeys();
+		}
 		return APILocator.getContentletAPI().esSearchRaw(esQuery, mode.showLive, user, true);
 	}
 

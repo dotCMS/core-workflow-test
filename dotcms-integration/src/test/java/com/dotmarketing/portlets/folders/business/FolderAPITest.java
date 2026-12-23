@@ -27,6 +27,7 @@ import com.dotmarketing.business.APILocator;
 import com.dotmarketing.business.CacheLocator;
 import com.dotmarketing.business.IdentifierAPI;
 import com.dotmarketing.business.PermissionAPI;
+import com.dotmarketing.business.Permissionable;
 import com.dotmarketing.business.UserAPI;
 import com.dotmarketing.business.VersionableAPI;
 import com.dotmarketing.cache.FolderCache;
@@ -81,6 +82,7 @@ import java.util.ArrayList;
 import java.util.Date;
 import java.util.List;
 import java.util.Map;
+import java.util.stream.Collectors;
 
 import static com.dotcms.rendering.velocity.directive.ParseContainer.getDotParserContainerUUID;
 import static org.junit.Assert.assertEquals;
@@ -506,8 +508,12 @@ public class FolderAPITest extends IntegrationTestBase {//24 contentlets
 	}
 
 	/**
-	 * Test move folders with subfolders
-	 * @throws Exception
+	 * Method to test: {@link FolderAPI#move(Folder, Folder, User, boolean)}
+	 * Given Scenario: A folder holding links, live pages, a file and page content, with two
+	 * subfolders that hold their own links, pages and files, is moved into a new folder
+	 * ExpectedResult: The folder and both subfolders are found under the destination, each with
+	 * its links, live pages and files, and the page keeps its multi tree entry
+	 * @throws Exception if the test setup or the move fails
 	 */
 	@Test
 	public void move() throws Exception {
@@ -677,7 +683,10 @@ public class FolderAPITest extends IntegrationTestBase {//24 contentlets
 
 		List<IHTMLPage> pages = htmlPageAssetAPI
 				.getLiveHTMLPages(newftest1,user, false);
-		Assert.assertTrue(pages.size() == 1 && pages.get(0).getTitle().equals(page0Str));
+		Assert.assertTrue(String.format("Expected one live page titled [%s] in the moved folder [%s], found %d: %s",
+				page0Str, newftest1.getPath(), pages.size(),
+				pages.stream().map(IHTMLPage::getTitle).collect(Collectors.toList())),
+				pages.size() == 1 && pages.get(0).getTitle().equals(page0Str));
 
 		final Folder  newftest2 = folderAPI
 				.findFolderByPath(newftest1.getPath()+ftest2.getName(), host, user, false);
@@ -698,10 +707,132 @@ public class FolderAPITest extends IntegrationTestBase {//24 contentlets
 		Assert.assertNotNull(newftest3);
 
 		pages = htmlPageAssetAPI.getLiveHTMLPages(newftest3,user, false);
-		Assert.assertTrue(pages.size() == 1 && pages.get(0).getTitle().equals(page2Str));
+		Assert.assertTrue(String.format("Expected one live page titled [%s] in the moved folder [%s], found %d: %s",
+				page2Str, newftest3.getPath(), pages.size(),
+				pages.stream().map(IHTMLPage::getTitle).collect(Collectors.toList())),
+				pages.size() == 1 && pages.get(0).getTitle().equals(page2Str));
 
 		final List<MultiTree> mt= APILocator.getMultiTreeAPI().getMultiTrees(pages.get(0).getIdentifier());
 		Assert.assertTrue(mt.size() ==1 && mt.get(0).getParent2().equals(container.getIdentifier()) && mt.get(0).getChild().equals(contentAsset2.getIdentifier()) );
+	}
+
+	/**
+	 * Method to test: {@link FolderAPI#move(Folder, Folder, User, boolean)}
+	 * Given Scenario: A user who can read a folder but not edit it moves it into a folder where
+	 * they may add children
+	 * ExpectedResult: DotSecurityException, and the folder stays where it was
+	 */
+	@Test
+	public void move_toFolder_withoutEditOnSource_throwsDotSecurityException() throws Exception {
+		final Host site = new SiteDataGen().nextPersisted();
+		final Folder source = new FolderDataGen().site(site).nextPersisted();
+		final Folder destination = new FolderDataGen().site(site).nextPersisted();
+		final String sourcePath = source.getPath();
+		final User limitedUser = new UserDataGen().nextPersisted();
+		grantPermissions(source, limitedUser, PermissionAPI.PERMISSION_READ);
+		grantPermissions(destination, limitedUser, PermissionAPI.PERMISSION_READ
+				| PermissionAPI.PERMISSION_EDIT | PermissionAPI.PERMISSION_CAN_ADD_CHILDREN);
+
+		try {
+			folderAPI.move(source, destination, limitedUser, false);
+			Assert.fail("Moving a folder without EDIT permission on it should throw DotSecurityException");
+		} catch (DotSecurityException e) {
+			// expected
+		}
+
+		assertTrue(folderExists(sourcePath, site));
+		assertFalse(folderExists(destination.getPath() + source.getName() + "/", site));
+	}
+
+	/**
+	 * Method to test: {@link FolderAPI#move(Folder, Folder, User, boolean)}
+	 * Given Scenario: A user with READ and EDIT on a folder moves it into a folder where they may
+	 * add children
+	 * ExpectedResult: the folder is moved under the destination
+	 */
+	@Test
+	public void move_toFolder_withEditOnSource_movesFolder() throws Exception {
+		final Host site = new SiteDataGen().nextPersisted();
+		final Folder source = new FolderDataGen().site(site).nextPersisted();
+		final Folder destination = new FolderDataGen().site(site).nextPersisted();
+		final String sourcePath = source.getPath();
+		final User limitedUser = new UserDataGen().nextPersisted();
+		grantPermissions(source, limitedUser,
+				PermissionAPI.PERMISSION_READ | PermissionAPI.PERMISSION_EDIT);
+		grantPermissions(destination, limitedUser, PermissionAPI.PERMISSION_READ
+				| PermissionAPI.PERMISSION_EDIT | PermissionAPI.PERMISSION_CAN_ADD_CHILDREN);
+
+		assertTrue(folderAPI.move(source, destination, limitedUser, false));
+
+		assertFalse(folderExists(sourcePath, site));
+		assertTrue(folderExists(destination.getPath() + source.getName() + "/", site));
+	}
+
+	/**
+	 * Method to test: {@link FolderAPI#move(Folder, Host, User, boolean)}
+	 * Given Scenario: A user who can read a sub-folder but not edit it moves it to the root of a
+	 * site where they may add children
+	 * ExpectedResult: DotSecurityException, and the folder stays where it was
+	 */
+	@Test
+	public void move_toSite_withoutEditOnSource_throwsDotSecurityException() throws Exception {
+		final Host site = new SiteDataGen().nextPersisted();
+		final Folder parent = new FolderDataGen().site(site).nextPersisted();
+		final Folder source = new FolderDataGen().parent(parent).nextPersisted();
+		final String sourcePath = source.getPath();
+		final User limitedUser = new UserDataGen().nextPersisted();
+		grantPermissions(source, limitedUser, PermissionAPI.PERMISSION_READ);
+		grantPermissions(site, limitedUser, PermissionAPI.PERMISSION_READ
+				| PermissionAPI.PERMISSION_EDIT | PermissionAPI.PERMISSION_CAN_ADD_CHILDREN);
+
+		try {
+			folderAPI.move(source, site, limitedUser, false);
+			Assert.fail("Moving a folder without EDIT permission on it should throw DotSecurityException");
+		} catch (DotSecurityException e) {
+			// expected
+		}
+
+		assertTrue(folderExists(sourcePath, site));
+		assertFalse(folderExists("/" + source.getName() + "/", site));
+	}
+
+	/**
+	 * Method to test: {@link FolderAPI#move(Folder, Host, User, boolean)}
+	 * Given Scenario: A user with READ and EDIT on a sub-folder moves it to the root of a site
+	 * where they may add children
+	 * ExpectedResult: the folder is moved to the site root
+	 */
+	@Test
+	public void move_toSite_withEditOnSource_movesFolder() throws Exception {
+		final Host site = new SiteDataGen().nextPersisted();
+		final Folder parent = new FolderDataGen().site(site).nextPersisted();
+		final Folder source = new FolderDataGen().parent(parent).nextPersisted();
+		final String sourcePath = source.getPath();
+		final User limitedUser = new UserDataGen().nextPersisted();
+		grantPermissions(source, limitedUser,
+				PermissionAPI.PERMISSION_READ | PermissionAPI.PERMISSION_EDIT);
+		grantPermissions(site, limitedUser, PermissionAPI.PERMISSION_READ
+				| PermissionAPI.PERMISSION_EDIT | PermissionAPI.PERMISSION_CAN_ADD_CHILDREN);
+
+		assertTrue(folderAPI.move(source, site, limitedUser, false));
+
+		assertFalse(folderExists(sourcePath, site));
+		assertTrue(folderExists("/" + source.getName() + "/", site));
+	}
+
+	private static void grantPermissions(final Permissionable permissionable, final User grantee,
+			final int permissions) throws DotDataException, DotSecurityException {
+		final Permission permission = new Permission(PermissionAPI.INDIVIDUAL_PERMISSION_TYPE,
+				permissionable.getPermissionId(),
+				APILocator.getRoleAPI().loadRoleByKey(grantee.getUserId()).getId(),
+				permissions, true);
+		APILocator.getPermissionAPI().save(permission, permissionable, user, false);
+	}
+
+	private static boolean folderExists(final String path, final Host site)
+			throws DotDataException, DotSecurityException {
+		final Folder folder = folderAPI.findFolderByPath(path, site, user, false);
+		return folder != null && InodeUtils.isSet(folder.getInode());
 	}
 
 	/**
@@ -2032,6 +2163,31 @@ public class FolderAPITest extends IntegrationTestBase {//24 contentlets
 		} finally {
 			if (newIdentifier!=null)
 				identifierAPI.delete(newIdentifier);
+		}
+	}
+
+	/**
+	 * Method to test: {@link FolderAPI#createFolders(String, Host, User, boolean, java.util.function.Consumer)}
+	 * Given: a path whose first folder already exists and whose two deeper folders do not.
+	 * Expected: the two missing folders are created and reported, parent first, and the existing
+	 * folder is reused without being reported.
+	 */
+	@Test
+	public void createFolders_reportsOnlyTheFoldersItCreates() throws Exception {
+		final String base = "/createReport" + System.currentTimeMillis();
+		final Folder existing = folderAPI.createFolders(base, host, user, false);
+		try {
+			final List<Folder> created = new ArrayList<>();
+
+			final Folder leaf = folderAPI.createFolders(base + "/a/b", host, user, false, created::add);
+
+			assertEquals(2, created.size());
+			assertEquals(base + "/a/", created.get(0).getPath());
+			assertEquals(base + "/a/b/", created.get(1).getPath());
+			assertEquals(leaf.getInode(), created.get(1).getInode());
+			assertFalse(created.stream().anyMatch(folder -> folder.getInode().equals(existing.getInode())));
+		} finally {
+			folderAPI.delete(existing, user, false);
 		}
 	}
 

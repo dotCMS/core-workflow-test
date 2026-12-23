@@ -1,5 +1,8 @@
 <%@page import="com.dotcms.cluster.ClusterUtils"%>
 <%@page import="com.dotcms.content.index.IndexAPI"%>
+<%@page import="com.dotcms.content.index.IndexTag"%>
+<%@page import="com.dotcms.content.index.IndexTimestamp"%>
+<%@page import="com.dotcms.content.index.IndexConfigHelper"%>
 <%@page import="com.dotcms.content.elasticsearch.business.IndiciesInfo"%>
 <%@page import="com.dotmarketing.business.APILocator"%>
 <%@page import="com.dotmarketing.exception.DotSecurityException"%>
@@ -44,11 +47,24 @@ List<String> indices=ssapi.listIndices();
 List<String> closedIndices=ssapi.listClosedIndices();
 
 Map<String, IndexStats> indexInfo = esapi.getIndicesStats();
-Map<String, String> alias = esapi.getIndexAlias(indexInfo.keySet().toArray(new String[indexInfo.size()]));
-SimpleDateFormat dater = APILocator.getContentletIndexAPI().timestampFormatter;
+// Site-search .os-aware alias resolution (issue #36360): resolve through the site-search API and
+// reverse (alias->index) into index->alias for per-row display. The content-index router (esapi)
+// misses site-search aliases in Phases 2/3 because it queries OpenSearch without the .os tag.
+// AllEngines (issue #36983): the rows below come from listIndices(), a union of both engines in the
+// dual-write phases, so a read-provider-only alias map blanks the Alias column for every index that
+// lives on the other engine (a Phase-0 index seen in Phase 2, a Phase-3 index seen in Phase 1).
+Map<String, String> alias = new java.util.HashMap<>();
+for (Map.Entry<String, String> aliasEntry : ssapi.getAliasToIndexMapAllEngines().entrySet()) {
+	alias.put(aliasEntry.getValue(), aliasEntry.getKey());
+}
 
 
 Map<String,ClusterIndexHealth> map = esapi.getClusterHealth();
+
+// Phase-aware default (issue #36983): the legacy IndiciesInfo pointer freezes at the Elasticsearch-era
+// default from Phase 3 on, where activateIndex fans out to OpenSearch alone. Resolved once for every row.
+String defaultSiteSearchIndex = null;
+try { defaultSiteSearchIndex = ssapi.defaultIndexName().orElse(null); } catch (Exception e) { Logger.warn(this.getClass(), "Could not resolve the default site-search index: " + e.getMessage()); }
 
 
 %>
@@ -107,17 +123,23 @@ Map<String,ClusterIndexHealth> map = esapi.getClusterHealth();
 		</tr>
 	</thead>
 	<%for(String x : indices){%>
-		<%ClusterIndexHealth health = map.get(x); %>
-		<%IndexStats status = indexInfo.get(x); %>
+		<%-- Migration illusion (issue #36360): regular users must never learn a migration is running,
+		     so the index name shown is the habitual (logical) one in Phases 0/1/2 — for everyone, no
+		     role exception. Only in Phase 3 (migration complete, OpenSearch is the sole store) does the
+		     name show the physical .os. x itself stays logical everywhere (row id, onclick, actions,
+		     alias join, default check). Support/QA get migration details from a dedicated internal
+		     endpoint, not from this portlet. --%>
+		<% String displayName = (IndexConfigHelper.isMigrationComplete() && indexInfo.containsKey(IndexTag.OS.tag(x)))
+		        ? IndexTag.OS.tag(x) : x; %>
+		<%-- Stats/health key OS entries by the .os tag; fall back to it so Count/Shards/Replicas/Size/
+		     Health still populate when OpenSearch serves the read (Phases 2/3). --%>
+		<% ClusterIndexHealth health = map.get(x);       if (health == null) { health = map.get(IndexTag.OS.tag(x)); } %>
+		<% IndexStats status         = indexInfo.get(x); if (status == null) { status = indexInfo.get(IndexTag.OS.tag(x)); } %>
 
-		<%boolean active =x.equals(info.getSiteSearch());%>
-		<%	Date d = null;
-			String myDate = null;
+		<%boolean active = x.equals(defaultSiteSearchIndex);%>
+		<%	String myDate = null;
 			try{
-				 myDate = x.split("_")[1];
-				d = dater.parse(myDate);
-
-				myDate = UtilMethods.dateToPrettyHTMLDate(d)  + " "+ UtilMethods.dateToHTMLTime(d);
+				myDate = IndexTimestamp.formatCreatedForDisplay(x, APILocator.systemTimeZone());
 				}
 				catch(Exception e){
 
@@ -130,7 +152,7 @@ Map<String,ClusterIndexHealth> map = esapi.getClusterHealth();
 					<%= LanguageUtil.get(pageContext,"default") %>
 				<%}%>
 			</td>
-			<td  class="showPointer" ><%=x %></td>
+			<td  class="showPointer" ><%= displayName %></td>
 			<td><%= alias.get(x) == null ? "": alias.get(x)%></td>
 			<td><%=UtilMethods.webifyString(myDate) %></td>
 
@@ -145,12 +167,9 @@ Map<String,ClusterIndexHealth> map = esapi.getClusterHealth();
 	<%} %>
 	
 	<% for(String x : closedIndices) { %>
-	    <%   Date d = null;
-            String myDate = null;
-            try {
-                 myDate = x.split("_")[1];
-                 d = dater.parse(myDate);
-                 myDate = UtilMethods.dateToPrettyHTMLDate(d)  + " "+ UtilMethods.dateToHTMLTime(d);
+	    <%   String myDate = null;
+            try{
+                 myDate = IndexTimestamp.formatCreatedForDisplay(x, APILocator.systemTimeZone());
             }
             catch(Exception e){}%>
 	    <tr class="trIdxNothing pointer" id="<%=x%>Row">
@@ -179,7 +198,7 @@ Map<String,ClusterIndexHealth> map = esapi.getClusterHealth();
 <%--   RIGHT CLICK MENUS --%>
 
 		<%for(String x : indices){%>
-			<%boolean active =x.equals(info.getSiteSearch());%>
+			<%boolean active = x.equals(defaultSiteSearchIndex);%>
 
 			<%ClusterIndexHealth health = map.get(x); %>
 			<div dojoType="dijit.Menu" contextMenuForWindow="false" style="display:none;" 
@@ -223,36 +242,3 @@ Map<String,ClusterIndexHealth> map = esapi.getClusterHealth();
             </div>
         <% } %>
 
-		<div data-dojo-type="dijit.Dialog" style="width:400px;" id="restoreIndexDialog">
-		    <img id="uploadProgress" src="/html/images/icons/round-progress-bar.gif"/>
-		    <span id="uploadFileName"></span>
-			<form method="post"
-			      action="/DotAjaxDirector/com.dotmarketing.portlets.cmsmaintenance.ajax.IndexAjaxAction/cmd/restoreIndex"
-			      id="restoreIndexForm"
-			      enctype="multipart/form-data">
-
-			   <input type="hidden" id="indexToRestore" name="indexToRestore" value=""/>
-
-			   <input name="uploadedfile" multiple="false"
-			          type="file" data-dojo-type="dojox.form.Uploader"
-			          label="Select File" id="restoreIndexUploader"
-			          showProgress="true"
-			          onComplete="restoreUploadCompleted()"/>
-			   <br/>
-
-			   <input type="checkbox" name="clearBeforeRestore"/><%= LanguageUtil.get(pageContext,"Clear-Existing-Data") %>
-		   </form>
-		   <br/>
-
-           <button id="uploadSubmit" data-dojo-type="dijit.form.Button" type="button">
-              <span class="uploadIcon"></span>
-              <%= LanguageUtil.get(pageContext,"Upload-File") %>
-              <script type="dojo/method" data-dojo-event="onClick" data-dojo-args="evt">doRestoreIndex();</script>
-           </button>
-
-		   <button data-dojo-type="dijit.form.Button" type="button">
-		      <span class="deleteIcon"></span>
-		      <%= LanguageUtil.get(pageContext,"Close") %>
-              <script type="dojo/method" data-dojo-event="onClick" data-dojo-args="evt">hideRestoreIndex();</script>
-           </button>
-		</div>

@@ -318,11 +318,16 @@ public class HostBundler implements IBundler {
 		if (Host.SYSTEM_HOST.equalsIgnoreCase(hostContentlet.getIdentifier())) {
 			return;
 		}
+		if (!hostContentlet.isHost() && !APILocator.getFileAssetAPI().isFileAsset(hostContentlet)) {
+			Logger.debug(this, () -> "Skipping non-Host, non-FileAsset contentlet '" + hostContentlet.getIdentifier() +
+					"' in HostBundler. Only Host and FileAsset content types are written as .host.xml files.");
+			return;
+		}
 
 		Calendar cal = Calendar.getInstance();
 
 		//Populate wrapper
-		Logger.info(this, "Searching for ContentletVersionInfo. Identifier: " + hostContentlet.getIdentifier() +
+		Logger.debug(this, () -> "Searching for ContentletVersionInfo. Identifier: " + hostContentlet.getIdentifier() +
 				". Language:" + hostContentlet.getLanguageId());
 		Optional<ContentletVersionInfo> info = APILocator.getVersionableAPI().getContentletVersionInfo(hostContentlet.getIdentifier(), hostContentlet.getLanguageId());
 		final Host host = APILocator.getHostAPI().find(hostContentlet.getHost(), APILocator.getUserAPI().getSystemUser(), true);

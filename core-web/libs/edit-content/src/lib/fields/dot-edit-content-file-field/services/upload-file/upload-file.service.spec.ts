@@ -1,7 +1,20 @@
-import { createHttpFactory, mockProvider, SpectatorHttp, SpyObject } from '@openng/spectator/jest';
-import { of } from 'rxjs';
+import {
+    createHttpFactory,
+    mockProvider,
+    SpectatorHttp,
+    SpyObject
+} from '@openng/spectator/vitest';
+import { firstValueFrom, of, throwError } from 'rxjs';
 
-import { DotContentletService, DotUploadFileService, DotUploadService } from '@dotcms/data-access';
+import { HttpErrorResponse, HttpParams } from '@angular/common/http';
+
+import {
+    DotContentletService,
+    DotLanguagesService,
+    DotUploadFileService,
+    DotUploadService
+} from '@dotcms/data-access';
+import { DotLanguage } from '@dotcms/dotcms-models';
 import { createFakeContentlet } from '@dotcms/utils-testing';
 
 import { DotFileFieldUploadService, UploadFileProps } from './upload-file.service';
@@ -19,7 +32,8 @@ describe('DotFileFieldUploadService', () => {
         providers: [
             mockProvider(DotUploadFileService),
             mockProvider(DotContentletService),
-            mockProvider(DotUploadService)
+            mockProvider(DotUploadService),
+            mockProvider(DotLanguagesService)
         ]
     });
 
@@ -187,19 +201,21 @@ describe('DotFileFieldUploadService', () => {
                 });
         });
 
-        it('should throw error when file type is not accepted', () => {
+        it('should throw error when file type is not accepted', async () => {
             const tempFile = { ...TEMP_FILE_MOCK, mimeType: 'application/pdf' };
             tempFileService.uploadFile.mockResolvedValue(tempFile);
 
             const file = new File([''], 'test.pdf', { type: 'application/pdf' });
             const acceptedFiles: string[] = ['image/png', 'image/jpeg'];
 
-            spectator.service.uploadTempFile(file, acceptedFiles).subscribe({
-                next: () => fail('should have thrown an error'),
-                error: (error) => {
-                    expect(error).toEqual(new Error('Invalid file type'));
-                }
-            });
+            // Awaited via firstValueFrom, not a fire-and-forget subscribe. The temp
+            // upload is promise-backed, so the error arrives after the test body has
+            // returned and the subscriber is already closed — rxjs then routes it to
+            // reportUnhandledError instead of the error callback. Jest dropped that;
+            // Vitest counts it as an unhandled error.
+            await expect(
+                firstValueFrom(spectator.service.uploadTempFile(file, acceptedFiles))
+            ).rejects.toThrow('Invalid file type');
         });
 
         it('should accept file when acceptedFiles is empty', () => {
@@ -231,7 +247,7 @@ describe('DotFileFieldUploadService', () => {
             });
         });
 
-        it('should throw error when file type is not accepted', () => {
+        it('should throw error when file type is not accepted', async () => {
             const mockContentlet = createFakeContentlet({
                 mimeType: 'application/pdf',
                 asset: '/dA/test-id/asset/test.pdf'
@@ -241,17 +257,19 @@ describe('DotFileFieldUploadService', () => {
             const file = new File([''], 'test.pdf', { type: 'application/pdf' });
             const acceptedFiles: string[] = ['image/png', 'image/jpeg'];
 
-            spectator.service.uploadDotAssetByFile(file, acceptedFiles).subscribe({
-                next: () => fail('should have thrown an error'),
-                error: (error) => {
-                    expect(error).toEqual(new Error('Invalid file type'));
-                }
-            });
+            // Awaited via firstValueFrom, not a fire-and-forget subscribe. The temp
+            // upload is promise-backed, so the error arrives after the test body has
+            // returned and the subscriber is already closed — rxjs then routes it to
+            // reportUnhandledError instead of the error callback. Jest dropped that;
+            // Vitest counts it as an unhandled error.
+            await expect(
+                firstValueFrom(spectator.service.uploadDotAssetByFile(file, acceptedFiles))
+            ).rejects.toThrow('Invalid file type');
         });
     });
 
     describe('uploadDotAssetByUrl', () => {
-        it('should upload a file by URL as dotAsset', () => {
+        it('should upload a file by URL as dotAsset', async () => {
             const mockContentlet = createFakeContentlet({
                 mimeType: 'image/png',
                 asset: '/dA/test-id/asset/test.png'
@@ -260,21 +278,27 @@ describe('DotFileFieldUploadService', () => {
             tempFileService.uploadFile.mockResolvedValue(TEMP_FILE_MOCK);
 
             const file = 'temp-file-id';
-            const acceptedFiles: string[] = ['image/png'];
+            // TEMP_FILE_MOCK is a PDF, so 'image/png' made the mime check reject it and
+            // this observable errored instead of emitting: every assertion below sat in
+            // a `next` handler that never ran, and the throw surfaced as an unhandled
+            // rxjs error that Jest dropped. Awaited so the test can actually fail.
+            const acceptedFiles: string[] = ['application/pdf'];
 
-            spectator.service.uploadDotAssetByUrl(file, acceptedFiles).subscribe((result) => {
-                expect(result).toBe(mockContentlet);
-                expect(tempFileService.uploadFile).toHaveBeenCalledWith({
-                    file,
-                    signal: undefined
-                });
-                expect(dotUploadFileService.uploadDotAssetWithContent).toHaveBeenCalledWith(
-                    TEMP_FILE_MOCK.id
-                );
+            const result = await firstValueFrom(
+                spectator.service.uploadDotAssetByUrl(file, acceptedFiles)
+            );
+
+            expect(result).toBe(mockContentlet);
+            expect(tempFileService.uploadFile).toHaveBeenCalledWith({
+                file,
+                signal: undefined
             });
+            expect(dotUploadFileService.uploadDotAssetWithContent).toHaveBeenCalledWith(
+                TEMP_FILE_MOCK.id
+            );
         });
 
-        it('should upload a file by URL with abort signal', () => {
+        it('should upload a file by URL with abort signal', async () => {
             const abortSignal = new AbortController().signal;
             const mockContentlet = createFakeContentlet({
                 mimeType: 'image/png',
@@ -284,35 +308,38 @@ describe('DotFileFieldUploadService', () => {
             tempFileService.uploadFile.mockResolvedValue(TEMP_FILE_MOCK);
 
             const file = 'temp-file-id';
-            const acceptedFiles: string[] = ['image/png'];
+            // See the previous test: TEMP_FILE_MOCK is a PDF.
+            const acceptedFiles: string[] = ['application/pdf'];
 
-            spectator.service
-                .uploadDotAssetByUrl(file, acceptedFiles, abortSignal)
-                .subscribe((result) => {
-                    expect(result).toBe(mockContentlet);
-                    expect(tempFileService.uploadFile).toHaveBeenCalledWith({
-                        file,
-                        signal: abortSignal
-                    });
-                    expect(dotUploadFileService.uploadDotAssetWithContent).toHaveBeenCalledWith(
-                        TEMP_FILE_MOCK.id
-                    );
-                });
+            const result = await firstValueFrom(
+                spectator.service.uploadDotAssetByUrl(file, acceptedFiles, abortSignal)
+            );
+
+            expect(result).toBe(mockContentlet);
+            expect(tempFileService.uploadFile).toHaveBeenCalledWith({
+                file,
+                signal: abortSignal
+            });
+            expect(dotUploadFileService.uploadDotAssetWithContent).toHaveBeenCalledWith(
+                TEMP_FILE_MOCK.id
+            );
         });
 
-        it('should throw error when file type is not accepted', () => {
+        it('should throw error when file type is not accepted', async () => {
             const tempFile = { ...TEMP_FILE_MOCK, mimeType: 'application/pdf' };
             tempFileService.uploadFile.mockResolvedValue(tempFile);
 
             const file = 'temp-file-id';
             const acceptedFiles: string[] = ['image/png', 'image/jpeg'];
 
-            spectator.service.uploadDotAssetByUrl(file, acceptedFiles).subscribe({
-                next: () => fail('should have thrown an error'),
-                error: (error) => {
-                    expect(error).toEqual(new Error('Invalid file type'));
-                }
-            });
+            // Awaited via firstValueFrom, not a fire-and-forget subscribe. The temp
+            // upload is promise-backed, so the error arrives after the test body has
+            // returned and the subscriber is already closed — rxjs then routes it to
+            // reportUnhandledError instead of the error callback. Jest dropped that;
+            // Vitest counts it as an unhandled error.
+            await expect(
+                firstValueFrom(spectator.service.uploadDotAssetByUrl(file, acceptedFiles))
+            ).rejects.toThrow('Invalid file type');
         });
     });
 
@@ -384,6 +411,67 @@ describe('DotFileFieldUploadService', () => {
                 expect(dotContentletService.getContentletByInodeWithContent).toHaveBeenCalledWith(
                     'test-identifier'
                 );
+            });
+        });
+
+        describe('in the language of the content', () => {
+            const ASSET = createFakeContentlet({ identifier: 'asset-id' });
+            const notFound = () => throwError(() => new HttpErrorResponse({ status: 404 }));
+            /** The language of each request, in order. */
+            const requestedLanguages = () =>
+                dotContentletService.getContentletByInodeWithContent.mock.calls.map(([, params]) =>
+                    (params as HttpParams)?.get('language')
+                );
+
+            beforeEach(() => {
+                dotContentletService.getContentletByInodeWithContent.mockReset();
+                spectator
+                    .inject(DotLanguagesService)
+                    .getDefault.mockReturnValue(of({ id: 1 } as DotLanguage));
+            });
+
+            it('should ask for the version in that language', async () => {
+                dotContentletService.getContentletByInodeWithContent.mockReturnValue(of(ASSET));
+
+                const result = await firstValueFrom(
+                    spectator.service.getContentById('asset-id', '2')
+                );
+
+                expect(result).toBe(ASSET);
+                expect(requestedLanguages()).toEqual(['2']);
+            });
+
+            it('should fall back to the default language when it has no such version', async () => {
+                dotContentletService.getContentletByInodeWithContent
+                    .mockReturnValueOnce(notFound())
+                    .mockReturnValueOnce(of(ASSET));
+
+                const result = await firstValueFrom(
+                    spectator.service.getContentById('asset-id', '2')
+                );
+
+                expect(result).toBe(ASSET);
+                expect(requestedLanguages()).toEqual(['2', '1']);
+            });
+
+            it('should not ask twice when the content is in the default language', async () => {
+                dotContentletService.getContentletByInodeWithContent.mockReturnValue(notFound());
+
+                await expect(
+                    firstValueFrom(spectator.service.getContentById('asset-id', '1'))
+                ).rejects.toMatchObject({ status: 404 });
+                expect(requestedLanguages()).toEqual(['1']);
+            });
+
+            it('should not fall back on any other error', async () => {
+                dotContentletService.getContentletByInodeWithContent.mockReturnValue(
+                    throwError(() => new HttpErrorResponse({ status: 500 }))
+                );
+
+                await expect(
+                    firstValueFrom(spectator.service.getContentById('asset-id', '2'))
+                ).rejects.toMatchObject({ status: 500 });
+                expect(requestedLanguages()).toEqual(['2']);
             });
         });
     });

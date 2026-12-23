@@ -4,9 +4,10 @@ import {
     mockProvider,
     SpectatorHost,
     SpyObject
-} from '@openng/spectator/jest';
+} from '@openng/spectator/vitest';
 import { MockComponent } from 'ng-mocks';
-import { of } from 'rxjs';
+import { of, Subject } from 'rxjs';
+import { vi } from 'vitest';
 
 import { Component } from '@angular/core';
 import { fakeAsync, tick } from '@angular/core/testing';
@@ -26,6 +27,8 @@ import { CategoriesService } from './../../services/categories.service';
 import { CategoryFieldStore } from './../../store/content-category-field.store';
 import { DotCategoryFieldDialogComponent } from './../dot-category-field-dialog/dot-category-field-dialog.component';
 import { DotCategoryFieldComponent } from './dot-category-field.component';
+
+import { expectFieldLoading } from '../../../shared/testing/field-loading.testing';
 
 @Component({
     standalone: false,
@@ -56,7 +59,7 @@ describe('DotCategoryFieldComponent', () => {
         componentViewProviders: [
             CategoryFieldStore,
             mockProvider(CategoriesService, {
-                getSelectedHierarchy: jest.fn().mockReturnValue(of(CATEGORY_HIERARCHY_MOCK))
+                getSelectedHierarchy: vi.fn().mockReturnValue(of(CATEGORY_HIERARCHY_MOCK))
             })
         ],
         detectChanges: false
@@ -85,6 +88,24 @@ describe('DotCategoryFieldComponent', () => {
                 service = spectator.inject(CategoriesService, true);
             });
 
+            /**
+             * AC-209 — this widget's value is a collection, so there is no single control for
+             * `<label for>` to reach. The widget itself is the named thing, via aria-labelledby
+             * pointing at the field label. No aria-required: ARIA defines it on radiogroup, not on
+             * a plain group.
+             */
+            it('should expose itself as a group named by the field label', () => {
+                // `role` is a static host attribute, applied at creation; aria-labelledby is a
+                // binding and needs a change-detection pass, which this suite's setup does not run.
+                spectator.detectChanges();
+
+                expect(spectator.element.getAttribute('role')).toBe('group');
+                expect(spectator.element.getAttribute('aria-labelledby')).toBe(
+                    'label-' + CATEGORY_FIELD_MOCK.variable
+                );
+                expect(spectator.element.getAttribute('aria-required')).toBeNull();
+            });
+
             it('should render a button for selecting categories', () => {
                 spectator.detectChanges();
                 expect(spectator.query(byTestId('show-dialog-btn'))).not.toBeNull();
@@ -111,7 +132,7 @@ describe('DotCategoryFieldComponent', () => {
             it('should invoke `clearAllSelected` method when the `Clear all` button is clicked', () => {
                 spectator.detectChanges();
                 const clearAllBtn = spectator.query(byTestId('clear-all-btn'));
-                const clearAllSelectedSpy = jest.spyOn(spectator.component, 'clearAllSelected');
+                const clearAllSelectedSpy = vi.spyOn(spectator.component, 'clearAllSelected');
                 expect(clearAllBtn).not.toBeNull();
 
                 spectator.click(clearAllBtn);
@@ -130,7 +151,7 @@ describe('DotCategoryFieldComponent', () => {
                 // directly is more reliable in this test harness than reading the
                 // value back off the shared host FormGroup (see the disabled tests
                 // at the bottom of this file for the same limitation).
-                const onChangeSpy = jest.spyOn(
+                const onChangeSpy = vi.spyOn(
                     spectator.component as unknown as { onChange: (value: unknown) => void },
                     'onChange'
                 );
@@ -260,7 +281,7 @@ describe('DotCategoryFieldComponent', () => {
         it('should invoke `showCategoriesDialog` method when the select button is clicked', () => {
             spectator.detectChanges();
             const selectBtn = spectator.query(byTestId('show-dialog-btn'));
-            const showCategoriesDialogSpy = jest.spyOn(spectator.component, 'openCategoriesDialog');
+            const showCategoriesDialogSpy = vi.spyOn(spectator.component, 'openCategoriesDialog');
             expect(selectBtn).not.toBeNull();
 
             spectator.click(selectBtn);
@@ -292,7 +313,7 @@ describe('DotCategoryFieldComponent', () => {
             expect(spectator.query(DotCategoryFieldDialogComponent)).not.toBeNull();
         });
 
-        xit('should remove DotCategoryFieldDialogComponent when `closedDialog` emit', fakeAsync(async () => {
+        it.skip('should remove DotCategoryFieldDialogComponent when `closedDialog` emit', fakeAsync(async () => {
             spectator.detectChanges();
             spectator.component.ngOnInit();
             spectator.detectChanges();
@@ -381,5 +402,108 @@ describe('DotCategoryFieldComponent', () => {
             expect(categoryValue).toEqual(expectedInodes);
         }));
         */
+    });
+    describe('Loading state', () => {
+        let hierarchy$: Subject<typeof CATEGORY_HIERARCHY_MOCK>;
+
+        const render = (contentlet: DotCMSContentlet = CATEGORY_FIELD_CONTENTLET_MOCK) => {
+            spectator = createHost(
+                `<form [formGroup]="formGroup">
+                    <dot-category-field
+                        [field]="field"
+                        [contentlet]="contentlet"
+                        formControlName="categorias"
+                        [hasError]="hasError" />
+                </form>`,
+                {
+                    hostProps: {
+                        formGroup: new FormGroup({
+                            [CATEGORY_FIELD_VARIABLE_NAME]: new FormControl()
+                        }),
+                        field: CATEGORY_FIELD_MOCK,
+                        contentlet,
+                        hasError: false
+                    },
+                    detectChanges: false
+                }
+            );
+            service = spectator.inject(CategoriesService, true);
+        };
+
+        const selectButton = () => spectator.query<HTMLButtonElement>(byTestId('show-dialog-btn'));
+        const clearAllButton = () => spectator.query<HTMLButtonElement>(byTestId('clear-all-btn'));
+        /** The widget renders without `dot-card-field`, so there is no `aria-busy` to check. */
+        const SKELETON = { busyOn: null, skeleton: 'category-chips-skeleton' } as const;
+
+        describe('while the stored categories load', () => {
+            beforeEach(() => {
+                hierarchy$ = new Subject();
+                render();
+                service.getSelectedHierarchy.mockReturnValue(hierarchy$);
+                spectator.detectChanges();
+            });
+
+            afterEach(() => {
+                service.getSelectedHierarchy.mockReturnValue(of(CATEGORY_HIERARCHY_MOCK));
+            });
+
+            it('should show chip skeletons, look busy and disable "Clear all" and "Select"', () => {
+                expectFieldLoading(spectator, { ...SKELETON, busy: true });
+                expect(spectator.query(byTestId('category-chip-list'))).toBeNull();
+                expect(spectator.element).toHaveClass(
+                    [
+                        'dot-category-field__container--has-categories',
+                        'dot-category-field__container--disabled'
+                    ],
+                    { strict: false }
+                );
+                expect(clearAllButton()?.disabled).toBe(true);
+                expect(selectButton()?.disabled).toBe(true);
+            });
+
+            it('should not open the dialog', () => {
+                spectator.component.openCategoriesDialog();
+
+                expect(spectator.component.store.isDialogOpen()).toBe(false);
+            });
+
+            it('should leave the loading state once the categories arrive', () => {
+                hierarchy$.next(CATEGORY_HIERARCHY_MOCK);
+                spectator.detectChanges();
+
+                expectFieldLoading(spectator, { ...SKELETON, busy: false });
+                expect(spectator.query(byTestId('category-chip-list'))).toBeTruthy();
+                expect(selectButton()?.disabled).toBe(false);
+                expect(clearAllButton()?.disabled).toBe(false);
+            });
+
+            it('should leave the loading state when the request fails', () => {
+                hierarchy$.error(new Error('boom'));
+                spectator.detectChanges();
+
+                expectFieldLoading(spectator, { ...SKELETON, busy: false });
+                expect(selectButton()?.disabled).toBe(false);
+            });
+        });
+
+        it('should not load for content without stored categories', () => {
+            render({} as DotCMSContentlet);
+            spectator.detectChanges();
+
+            expectFieldLoading(spectator, { ...SKELETON, busy: false });
+            expect(selectButton()?.disabled).toBe(false);
+        });
+
+        it('should look like today when ready and the form is disabled', () => {
+            render();
+            spectator.detectChanges();
+            spectator.hostComponent.formGroup.get(CATEGORY_FIELD_VARIABLE_NAME)?.disable();
+            spectator.detectChanges();
+
+            expectFieldLoading(spectator, { ...SKELETON, busy: false });
+            expect(spectator.query(byTestId('category-chip-list'))).toBeTruthy();
+            expect(selectButton()?.disabled).toBe(true);
+            expect(clearAllButton()?.disabled).toBe(true);
+        });
     });
 });

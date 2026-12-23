@@ -5,6 +5,10 @@ import { Injectable, inject } from '@angular/core';
 import { DotUploadFileService } from '@dotcms/data-access';
 import { DotCMSContentlet } from '@dotcms/dotcms-models';
 
+import {
+    type DotAudioData,
+    audioMetaAttrsFromContentlet
+} from '../extensions/nodes/audio.extension';
 import { type DotImageData } from '../extensions/nodes/image.extension';
 import {
     type DotVideoData,
@@ -30,10 +34,17 @@ export interface UploadedVideo extends DotVideoMetaAttrs {
     data: DotVideoData;
 }
 
+export interface UploadedAudio {
+    src: string;
+    data: DotAudioData;
+    mimeType: string | null;
+}
+
 /**
  * Editor-facing adapter around `@dotcms/data-access`'s {@link DotUploadFileService}.
  *
- * Why this wrapper exists: the drop-handler in {@link handleMediaDrop} consumes Promises
+ * Why this wrapper exists: the `assetUploader` extension's drop and paste handlers consume
+ * Promises
  * (`async/await`), while {@link DotUploadFileService.publishContent} returns an Observable
  * stream of `DotCMSContentlet[]`. This service:
  *  1. Bridges Promise/Observable so the drop flow stays linear and readable.
@@ -66,6 +77,16 @@ export class DotUploadService {
             // mimeType / width / height / orientation from the published contentlet's metadata,
             // matching what the dotCMS picker path stores (parity with legacy getVideoAttrs).
             ...videoMetaAttrsFromContentlet(contentlet)
+        };
+    }
+
+    async uploadAudio(file: File): Promise<UploadedAudio> {
+        const contentlet = await this.publishAsset(file);
+        return {
+            src: sameOriginAssetUrl(contentlet.asset),
+            data: toAssetData(contentlet) satisfies DotAudioData,
+            // mimeType from the published contentlet's metadata, matching the dotCMS picker path.
+            mimeType: audioMetaAttrsFromContentlet(contentlet).mimeType
         };
     }
 

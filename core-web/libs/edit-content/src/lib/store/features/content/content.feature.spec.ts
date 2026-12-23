@@ -6,13 +6,13 @@ import {
     mockProvider,
     SpectatorService,
     SpyObject
-} from '@openng/spectator/jest';
+} from '@openng/spectator/vitest';
 import { NEVER, of, throwError } from 'rxjs';
+import { afterEach, vi } from 'vitest';
 
 import { HttpErrorResponse, provideHttpClient } from '@angular/common/http';
 import { provideHttpClientTesting } from '@angular/common/http/testing';
 import { fakeAsync, tick } from '@angular/core/testing';
-import { Title } from '@angular/platform-browser';
 import { Router } from '@angular/router';
 
 import {
@@ -27,32 +27,61 @@ import {
 import {
     ComponentStatus,
     DotCMSContentlet,
+    DotCMSContentletWorkflowActions,
+    DotCMSContentType,
+    DotCMSContentTypeLayoutRow,
     DotCMSWorkflowAction,
+    DotCMSWorkflowStatus,
     FeaturedFlags
 } from '@dotcms/dotcms-models';
-import { GlobalStore } from '@dotcms/store';
-import { MOCK_SINGLE_WORKFLOW_ACTIONS } from '@dotcms/utils-testing';
+import {
+    DOT_SYSTEM_CONFIG_SERVICE_MOCK,
+    MOCK_SINGLE_WORKFLOW_ACTIONS
+} from '@dotcms/utils-testing';
 
 import { withContent } from './content.feature';
 
+import { RememberedTab } from '../../../models/dot-edit-content.model';
+import { EDIT_CONTENT_NAVIGATION_OVERRIDE } from '../../../models/edit-content-navigation-override';
 import { DotEditContentService } from '../../../services/dot-edit-content.service';
-import { MOCK_WORKFLOW_STATUS } from '../../../utils/edit-content.mock';
-import { CONTENT_TYPE_MOCK } from '../../../utils/mocks';
-import { parseCurrentActions, parseWorkflows } from '../../../utils/workflows.utils';
+import { EDIT_CONTENT_HOST } from '../../../services/host/edit-content-host.model';
+import { MOCK_WORKFLOW_DATA, MOCK_WORKFLOW_STATUS } from '../../../utils/edit-content.mock';
+import { CONTENT_TYPE_MOCK, TAB_DIVIDER_MOCK, TAB_SINGLE_ROW_MOCK } from '../../../utils/mocks';
+import {
+    parseCurrentActions,
+    parseWorkflows,
+    rememberWorkflowScheme
+} from '../../../utils/workflows.utils';
 import { initialRootState } from '../../edit-content.store';
+
+/** Two schemes (System Workflow, Blogs), typed as the API returns them. */
+const TWO_SCHEME_ACTIONS: DotCMSContentletWorkflowActions[] = MOCK_WORKFLOW_DATA.map((data) => ({
+    ...data,
+    action: { ...data.action, owner: undefined, metadata: undefined }
+}));
+const [SYSTEM_ACTIONS, BLOGS_ACTIONS] = TWO_SCHEME_ACTIONS;
 
 describe('ContentFeature', () => {
     let spectator: SpectatorService<any>;
 
     let store: any;
-    let globalStore: GlobalStore;
     let contentTypeService: SpyObject<DotContentTypeService>;
     let dotEditContentService: SpyObject<DotEditContentService>;
     let workflowActionService: SpyObject<DotWorkflowsActionsService>;
     let workflowService: SpyObject<DotWorkflowService>;
     let router: SpyObject<Router>;
-    let title: SpyObject<Title>;
     let dotMessageService: SpyObject<DotMessageService>;
+
+    // Chrome/navigation concerns are delegated to the EditContentHost port.
+    // In full-screen the RouterEditContentHost fulfils these; here we assert
+    // the feature states the intent (title/breadcrumb) against the port.
+    const mockHost = {
+        setContentTitle: vi.fn(),
+        addBreadcrumb: vi.fn(),
+        goToSavedContent: vi.fn(),
+        leaveDeletedContent: vi.fn(),
+        goToRestoredVersion: vi.fn()
+    };
 
     const createStore = createServiceFactory({
         service: signalStore(
@@ -65,33 +94,31 @@ describe('ContentFeature', () => {
             DotHttpErrorManagerService,
             DotWorkflowsActionsService,
             DotWorkflowService,
-            Title,
             DotMessageService
         ],
         providers: [
             mockProvider(Router, {
-                navigate: jest.fn().mockReturnValue(Promise.resolve(true)),
+                navigate: vi.fn().mockReturnValue(Promise.resolve(true)),
                 url: '/test-url',
                 events: of()
             }),
             mockProvider(DotSiteService),
-            mockProvider(DotSystemConfigService),
-            mockProvider(GlobalStore, { addNewBreadcrumb: jest.fn() }),
+            mockProvider(DotSystemConfigService, DOT_SYSTEM_CONFIG_SERVICE_MOCK),
+            { provide: EDIT_CONTENT_HOST, useValue: mockHost },
             provideHttpClient(),
             provideHttpClientTesting()
         ]
     });
 
     beforeEach(() => {
+        Object.values(mockHost).forEach((fn) => fn.mockClear());
         spectator = createStore();
         store = spectator.service;
-        globalStore = spectator.inject(GlobalStore);
         contentTypeService = spectator.inject(DotContentTypeService);
         dotEditContentService = spectator.inject(DotEditContentService);
         workflowActionService = spectator.inject(DotWorkflowsActionsService);
         workflowService = spectator.inject(DotWorkflowService);
         router = spectator.inject(Router);
-        title = spectator.inject(Title);
         dotMessageService = spectator.inject(DotMessageService);
 
         dotMessageService.get.mockImplementation((key) => {
@@ -139,6 +166,35 @@ describe('ContentFeature', () => {
             const parsedSchemes = parseWorkflows(MOCK_SINGLE_WORKFLOW_ACTIONS);
             expect(store.schemes()).toEqual(parsedSchemes);
             expect(store.currentSchemeId()).toBe(MOCK_SINGLE_WORKFLOW_ACTIONS[0].scheme.id);
+        }));
+
+        // #36883: this is the seeding point the reported bug takes — a single-scheme content
+        // type auto-selects its scheme here and seeds `currentContentActions` straight from the
+        // default-actions payload. The missing `actionInputs` is fixed in
+        // DotWorkflowsActionsService (which is mocked here), so this asserts the remaining half:
+        // that the store's reshape carries the array through instead of dropping it.
+        it('should carry actionInputs through into currentContentActions for new content', fakeAsync(() => {
+            const commentableActions = [
+                {
+                    ...MOCK_SINGLE_WORKFLOW_ACTIONS[0],
+                    action: {
+                        ...MOCK_SINGLE_WORKFLOW_ACTIONS[0].action,
+                        commentable: true,
+                        actionInputs: [{ id: 'commentable', body: {} }]
+                    }
+                }
+            ];
+            contentTypeService.getContentTypeWithRender.mockReturnValue(of(CONTENT_TYPE_MOCK));
+            workflowActionService.getDefaultActions.mockReturnValue(of(commentableActions));
+
+            store.initializeNewContent('testContentType');
+            tick();
+
+            const schemeId = commentableActions[0].scheme.id;
+            expect(store.currentSchemeId()).toBe(schemeId);
+            expect(store.currentContentActions()[schemeId][0].actionInputs).toEqual([
+                { id: 'commentable', body: {} }
+            ]);
         }));
 
         it('should return correct computed values for existing content', fakeAsync(() => {
@@ -214,29 +270,6 @@ describe('ContentFeature', () => {
             expect(store.hasError()).toBe(true);
         }));
 
-        it('should return correct formData', fakeAsync(() => {
-            const mockContentlet = {
-                inode: '123',
-                contentType: 'testContentType'
-            } as DotCMSContentlet;
-
-            dotEditContentService.getContentById.mockReturnValue(of(mockContentlet));
-            contentTypeService.getContentTypeWithRender.mockReturnValue(of(CONTENT_TYPE_MOCK));
-            workflowActionService.getByInode.mockReturnValue(of([]));
-            workflowActionService.getWorkFlowActions.mockReturnValue(
-                of(MOCK_SINGLE_WORKFLOW_ACTIONS)
-            );
-            workflowService.getWorkflowStatus.mockReturnValue(of(MOCK_WORKFLOW_STATUS));
-
-            store.initializeExistingContent('123');
-            tick();
-
-            expect(store.formData()).toEqual({
-                contentlet: mockContentlet,
-                contentType: CONTENT_TYPE_MOCK
-            });
-        }));
-
         it('should return isEnabledNewContentEditor based on content type metadata', fakeAsync(() => {
             // Test when feature flag is false
             const contentTypeWithoutEditor = {
@@ -278,6 +311,48 @@ describe('ContentFeature', () => {
         }));
     });
 
+    describe('isFullyLoaded', () => {
+        it('should stay false while the lock permission of an existing content is unknown', () => {
+            patchState(store, {
+                state: ComponentStatus.LOADED,
+                contentlet: { inode: 'inode-1', identifier: 'id-1' } as DotCMSContentlet,
+                uiState: { ...store.uiState(), isSidebarOpen: false },
+                canLock: null
+            });
+
+            expect(store.isFullyLoaded()).toBe(false);
+
+            patchState(store, { canLock: true });
+
+            expect(store.isFullyLoaded()).toBe(true);
+        });
+    });
+
+    // A sidebar opened only for this item (content locked by someone else) loads its sections,
+    // so the editor waits for them as it does for a sidebar the user keeps open (#38655).
+    describe('isFullyLoaded with the sidebar open only for this item', () => {
+        it('should wait for reference pages and activities', () => {
+            patchState(store, {
+                state: ComponentStatus.LOADED,
+                contentlet: { inode: 'inode-1', identifier: 'id-1' } as DotCMSContentlet,
+                uiState: { ...store.uiState(), isSidebarOpen: false },
+                sidebarOpenOverride: true,
+                canLock: false,
+                information: { status: ComponentStatus.LOADING, error: null, relatedContent: '0' },
+                activitiesStatus: { status: ComponentStatus.LOADING, error: null }
+            });
+
+            expect(store.isFullyLoaded()).toBe(false);
+
+            patchState(store, {
+                information: { status: ComponentStatus.LOADED, error: null, relatedContent: '0' },
+                activitiesStatus: { status: ComponentStatus.LOADED, error: null }
+            });
+
+            expect(store.isFullyLoaded()).toBe(true);
+        });
+    });
+
     describe('initializeNewContent', () => {
         beforeEach(() => {
             contentTypeService.getContentTypeWithRender.mockReturnValue(of(CONTENT_TYPE_MOCK));
@@ -291,6 +366,16 @@ describe('ContentFeature', () => {
             workflowActionService.getByInode.mockReturnValue(of([]));
         });
 
+        // New content has no lock, so a sidebar opened only for the previous item is forgotten.
+        it('should forget a sidebar opened only for the previous item', fakeAsync(() => {
+            patchState(store, { sidebarOpenOverride: true });
+
+            store.initializeNewContent('testContentType');
+            tick();
+
+            expect(store.sidebarOpenOverride()).toBe(null);
+        }));
+
         it('should initialize new content successfully', fakeAsync(() => {
             store.initializeNewContent('testContentType');
             tick();
@@ -299,6 +384,8 @@ describe('ContentFeature', () => {
                 'testContentType'
             );
             expect(workflowActionService.getDefaultActions).toHaveBeenCalledWith('testContentType');
+            // The assigned schemes come with the content type: no extra request (#38648).
+            expect(workflowService.getSchemaContentType).not.toHaveBeenCalled();
 
             const parsedSchemes = parseWorkflows(MOCK_SINGLE_WORKFLOW_ACTIONS);
 
@@ -308,15 +395,47 @@ describe('ContentFeature', () => {
             expect(store.currentSchemeId()).toBe(MOCK_SINGLE_WORKFLOW_ACTIONS[0].scheme.id);
         }));
 
-        it('should set the correct title for new content', fakeAsync(() => {
+        // Developer review 2026-12-01 (AC-011): a remembered scheme is pre-selected.
+        describe('with two or more schemes', () => {
+            beforeEach(() => {
+                localStorage.clear();
+                workflowActionService.getDefaultActions.mockReturnValue(of(TWO_SCHEME_ACTIONS));
+            });
+
+            afterEach(() => localStorage.clear());
+
+            it('should pre-select the scheme remembered for the content type', fakeAsync(() => {
+                rememberWorkflowScheme(CONTENT_TYPE_MOCK.id, BLOGS_ACTIONS.scheme.id);
+
+                store.initializeNewContent('testContentType');
+                tick();
+
+                expect(store.currentSchemeId()).toBe(BLOGS_ACTIONS.scheme.id);
+                expect(store.currentContentActions()).toEqual(
+                    parseCurrentActions([BLOGS_ACTIONS.action])
+                );
+            }));
+
+            it('should select nothing when no scheme was remembered', fakeAsync(() => {
+                store.initializeNewContent('testContentType');
+                tick();
+
+                expect(store.currentSchemeId()).toBeNull();
+                expect(store.currentContentActions()).toEqual({});
+            }));
+        });
+
+        it('should set the title and breadcrumb via the host for new content', fakeAsync(() => {
             store.initializeNewContent('testContentType');
             tick();
 
             expect(dotMessageService.get).toHaveBeenCalledWith('New');
-            expect(dotMessageService.get).toHaveBeenCalledWith(
-                'dotcms.content.management.platform.title'
-            );
-            expect(title.setTitle).toHaveBeenCalledWith('New Test - DotCMS');
+            // The feature passes the raw label; the host appends any platform suffix.
+            expect(mockHost.setContentTitle).toHaveBeenCalledWith('New Test');
+            expect(mockHost.addBreadcrumb).toHaveBeenCalledWith({
+                label: 'New Test',
+                url: '/dotAdmin/#/content/new/Test'
+            });
         }));
 
         it('should reset hiddenFields immediately when initializing new content', fakeAsync(() => {
@@ -344,18 +463,6 @@ describe('ContentFeature', () => {
             expect(store.error()).toBe(
                 'edit.content.sidebar.information.error.initializing.content'
             );
-        }));
-
-        it('should not update title or breadcrumb when in dialog mode', fakeAsync(() => {
-            patchState(store, { isDialogMode: true });
-            (globalStore.addNewBreadcrumb as jest.Mock).mockClear();
-            (title.setTitle as jest.Mock).mockClear();
-
-            store.initializeNewContent('testContentType');
-            tick();
-
-            expect(title.setTitle).not.toHaveBeenCalled();
-            expect(globalStore.addNewBreadcrumb).not.toHaveBeenCalled();
         }));
     });
 
@@ -387,6 +494,111 @@ describe('ContentFeature', () => {
             expect(store.contentType()).toEqual(CONTENT_TYPE_MOCK);
             expect(store.currentContentActions()).toEqual(parseCurrentActions(mockActions));
             expect(store.state()).toBe(ComponentStatus.LOADED);
+            // The assigned schemes come with the content type: no extra request (#38648).
+            expect(workflowService.getSchemaContentType).not.toHaveBeenCalled();
+        }));
+
+        // The sidebar opened only for content locked by someone else belongs to that item: a
+        // different item goes back to the saved preference, while a save (same identifier, new
+        // inode) keeps it, so a sidebar the author closed stays closed (#38655).
+        describe('the sidebar opened only for one item', () => {
+            it('is forgotten when a different item loads', fakeAsync(() => {
+                patchState(store, {
+                    contentlet: { inode: 'old', identifier: 'other-id' } as DotCMSContentlet,
+                    sidebarOpenOverride: true
+                });
+                dotEditContentService.getContentById.mockReturnValue(
+                    of({ ...mockContentlet, identifier: 'id-1' })
+                );
+
+                store.initializeExistingContent({ inode: '123' });
+                tick();
+
+                expect(store.sidebarOpenOverride()).toBe(null);
+            }));
+
+            it('is kept when the same item reloads on a new inode (a save)', fakeAsync(() => {
+                patchState(store, {
+                    contentlet: { inode: 'old', identifier: 'id-1' } as DotCMSContentlet,
+                    sidebarOpenOverride: false
+                });
+                dotEditContentService.getContentById.mockReturnValue(
+                    of({ ...mockContentlet, identifier: 'id-1' })
+                );
+
+                store.initializeExistingContent({ inode: '123' });
+                tick();
+
+                expect(store.sidebarOpenOverride()).toBe(false);
+            }));
+        });
+
+        it("should head the page and the breadcrumb with the content's title", fakeAsync(() => {
+            store.initializeExistingContent({ inode: '123' });
+            tick();
+
+            expect(mockHost.setContentTitle).toHaveBeenCalledWith('Test Content Title');
+            expect(mockHost.addBreadcrumb).toHaveBeenCalledWith(
+                expect.objectContaining({ label: 'Test Content Title' })
+            );
+        }));
+
+        // dotCMS titles content whose type has no title field with its identifier, which is no
+        // name for an author: the content type's name heads it instead (#38965).
+        it("should head content titled with its identifier with the content type's name", fakeAsync(() => {
+            const identifier = '528f1db0dea5c3c4b7e8a6d1f2e3a4b5';
+            dotEditContentService.getContentById.mockReturnValue(
+                of({ ...mockContentlet, identifier, title: identifier })
+            );
+
+            store.initializeExistingContent({ inode: '123' });
+            tick();
+
+            expect(mockHost.setContentTitle).toHaveBeenCalledWith(CONTENT_TYPE_MOCK.name);
+            expect(mockHost.addBreadcrumb).toHaveBeenCalledWith(
+                expect.objectContaining({ label: CONTENT_TYPE_MOCK.name })
+            );
+        }));
+
+        it('should forget the previous lock permission when the new content lands', fakeAsync(() => {
+            // Otherwise the new item renders with the previous item's permission until its
+            // own _canlock answers (#38724 R4).
+            patchState(store, { canLock: true });
+
+            store.initializeExistingContent({ inode: '123' });
+            tick();
+
+            expect(store.contentlet()).toEqual(mockContentlet);
+            expect(store.canLock()).toBeNull();
+        }));
+
+        it('should keep the previous lock permission while the new content is loading', fakeAsync(() => {
+            // The previous item is still the one on screen until the new one lands.
+            dotEditContentService.getContentById.mockReturnValue(NEVER);
+            patchState(store, { canLock: true });
+
+            store.initializeExistingContent({ inode: '123' });
+
+            expect(store.canLock()).toBe(true);
+            tick();
+        }));
+
+        it('should keep the permission settled when an in-place reload fails (#38724 review)', fakeAsync(() => {
+            // The previous contentlet stays, so its lock is never re-checked: resetting
+            // canLock here left `isPermissionsSettled` false and the loader spinning forever.
+            dotEditContentService.getContentById.mockReturnValue(
+                throwError(() => new HttpErrorResponse({ status: 500 }))
+            );
+            patchState(store, {
+                contentlet: { inode: 'previous', identifier: 'previous-id' } as DotCMSContentlet,
+                canLock: true
+            });
+
+            store.initializeExistingContent({ inode: '123' });
+            tick();
+
+            expect(store.state()).toBe(ComponentStatus.ERROR);
+            expect(store.canLock()).toBe(true);
         }));
 
         it('should reset hiddenFields immediately when initializing existing content', fakeAsync(() => {
@@ -401,14 +613,15 @@ describe('ContentFeature', () => {
             tick();
         }));
 
-        it('should set the correct title for existing content', fakeAsync(() => {
+        it('should set the title and breadcrumb via the host for existing content', fakeAsync(() => {
             store.initializeExistingContent({ inode: '123' });
             tick();
 
-            expect(dotMessageService.get).toHaveBeenCalledWith(
-                'dotcms.content.management.platform.title'
-            );
-            expect(title.setTitle).toHaveBeenCalledWith('Test Content Title - DotCMS');
+            expect(mockHost.setContentTitle).toHaveBeenCalledWith('Test Content Title');
+            expect(mockHost.addBreadcrumb).toHaveBeenCalledWith({
+                label: 'Test Content Title',
+                url: `/dotAdmin/#/content/${testInode}`
+            });
         }));
 
         it('should handle error when initializing existing content', fakeAsync(() => {
@@ -423,18 +636,6 @@ describe('ContentFeature', () => {
             );
 
             expect(router.navigate).toHaveBeenCalledWith(['/c/content']);
-        }));
-
-        it('should not update title or breadcrumb when in dialog mode', fakeAsync(() => {
-            patchState(store, { isDialogMode: true });
-            (globalStore.addNewBreadcrumb as jest.Mock).mockClear();
-            (title.setTitle as jest.Mock).mockClear();
-
-            store.initializeExistingContent({ inode: '123' });
-            tick();
-
-            expect(title.setTitle).not.toHaveBeenCalled();
-            expect(globalStore.addNewBreadcrumb).not.toHaveBeenCalled();
         }));
 
         it('should pass inode to getContentTypeWithRender for Velocity variable resolution', fakeAsync(() => {
@@ -472,6 +673,214 @@ describe('ContentFeature', () => {
             tick();
 
             expect(store.initialContentletState()).toBe('reset');
+        }));
+
+        // Developer review 2026-12-01 (AC-011): only content not in a step uses the remembered scheme.
+        describe('with two or more schemes and a remembered one', () => {
+            beforeEach(() => {
+                localStorage.clear();
+                rememberWorkflowScheme(CONTENT_TYPE_MOCK.id, BLOGS_ACTIONS.scheme.id);
+                workflowActionService.getWorkFlowActions.mockReturnValue(of(TWO_SCHEME_ACTIONS));
+            });
+
+            afterEach(() => localStorage.clear());
+
+            it('should pre-select it, with its first step, for reset content', fakeAsync(() => {
+                // The API answers `null` scheme and step for content outside any workflow; the
+                // model types them as always present.
+                const statusWithoutScheme = {
+                    ...MOCK_WORKFLOW_STATUS,
+                    scheme: null,
+                    step: null
+                } as unknown as DotCMSWorkflowStatus;
+                workflowService.getWorkflowStatus.mockReturnValue(of(statusWithoutScheme));
+
+                store.initializeExistingContent({ inode: '123' });
+                tick();
+
+                expect(store.initialContentletState()).toBe('reset');
+                expect(store.currentSchemeId()).toBe(BLOGS_ACTIONS.scheme.id);
+                expect(store.currentStep()).toEqual(BLOGS_ACTIONS.firstStep);
+            }));
+
+            it('should keep the scheme of content already in a workflow step', fakeAsync(() => {
+                workflowService.getWorkflowStatus.mockReturnValue(
+                    of({ ...MOCK_WORKFLOW_STATUS, scheme: SYSTEM_ACTIONS.scheme })
+                );
+
+                store.initializeExistingContent({ inode: '123' });
+                tick();
+
+                expect(store.initialContentletState()).toBe('existing');
+                expect(store.currentSchemeId()).toBe(SYSTEM_ACTIONS.scheme.id);
+            }));
+        });
+    });
+
+    // #38858 defect 6: the tab is remembered for the contentlet just closed only. Any other
+    // contentlet, new content, or a remembered tab the content type no longer has opens tab 0.
+    describe('the remembered tab', () => {
+        const tabDivider = (name: string): DotCMSContentTypeLayoutRow => ({
+            ...TAB_DIVIDER_MOCK,
+            divider: { ...TAB_DIVIDER_MOCK.divider, id: `tab-${name}`, name }
+        });
+        // Tabs: Content (0), SEO (1), Advanced (2), Extra (3).
+        const FOUR_TABS_TYPE: DotCMSContentType = {
+            ...CONTENT_TYPE_MOCK,
+            layout: [
+                TAB_SINGLE_ROW_MOCK,
+                tabDivider('SEO'),
+                tabDivider('Advanced'),
+                tabDivider('Extra')
+            ]
+        };
+        // The same type after an admin removed the "Extra" tab.
+        const THREE_TABS_TYPE: DotCMSContentType = {
+            ...FOUR_TABS_TYPE,
+            layout: FOUR_TABS_TYPE.layout.slice(0, 3)
+        };
+
+        const loadItem = (identifier: string, contentType = FOUR_TABS_TYPE) => {
+            dotEditContentService.getContentById.mockReturnValue(
+                of({
+                    inode: `inode-${identifier}`,
+                    identifier,
+                    title: identifier
+                } as DotCMSContentlet)
+            );
+            contentTypeService.getContentTypeWithRender.mockReturnValue(of(contentType));
+            store.initializeExistingContent({ inode: `inode-${identifier}` });
+            tick();
+        };
+
+        /** What sessionStorage holds when the editor reopens: a fresh store, `lastTab` saved. */
+        const reopenWith = (lastTab: RememberedTab | null) =>
+            patchState(store, {
+                contentlet: null,
+                activeTab: 0,
+                uiState: { ...store.uiState(), lastTab }
+            });
+
+        beforeEach(() => {
+            workflowActionService.getByInode.mockReturnValue(of([]));
+            workflowActionService.getWorkFlowActions.mockReturnValue(
+                of(MOCK_SINGLE_WORKFLOW_ACTIONS)
+            );
+            workflowActionService.getDefaultActions.mockReturnValue(
+                of(MOCK_SINGLE_WORKFLOW_ACTIONS)
+            );
+            workflowService.getWorkflowStatus.mockReturnValue(of(MOCK_WORKFLOW_STATUS));
+        });
+
+        it('(a) reopens the contentlet just closed on the tab it was closed on', fakeAsync(() => {
+            reopenWith({ identifier: 'first-blog', title: 'Extra', index: 3 });
+
+            loadItem('first-blog');
+
+            expect(store.activeTab()).toBe(3);
+            expect(store.uiState().lastTab).toEqual({
+                identifier: 'first-blog',
+                title: 'Extra',
+                index: 3
+            });
+        }));
+
+        it('(a) follows the remembered tab by title when the tabs were reordered', fakeAsync(() => {
+            reopenWith({ identifier: 'first-blog', title: 'Advanced', index: 1 });
+
+            loadItem('first-blog');
+
+            expect(store.activeTab()).toBe(2);
+            expect(store.uiState().lastTab).toEqual({
+                identifier: 'first-blog',
+                title: 'Advanced',
+                index: 2
+            });
+        }));
+
+        it('(b) opens any other contentlet on the first tab', fakeAsync(() => {
+            reopenWith({ identifier: 'first-blog', title: 'Extra', index: 3 });
+
+            loadItem('second-blog');
+
+            expect(store.activeTab()).toBe(0);
+            expect(store.uiState().lastTab).toEqual({
+                identifier: 'second-blog',
+                title: 'Content',
+                index: 0
+            });
+        }));
+
+        it('(c) A on tab 3, then B opened and closed, then A: opens A on the first tab', fakeAsync(() => {
+            reopenWith({ identifier: 'item-a', title: 'Extra', index: 3 });
+            loadItem('item-a');
+            expect(store.activeTab()).toBe(3);
+
+            reopenWith(store.uiState().lastTab);
+            loadItem('item-b');
+            expect(store.activeTab()).toBe(0);
+
+            reopenWith(store.uiState().lastTab);
+            loadItem('item-a');
+
+            expect(store.activeTab()).toBe(0);
+        }));
+
+        it('(d) opens the first tab and forgets a remembered tab the content type no longer has', fakeAsync(() => {
+            reopenWith({ identifier: 'first-blog', title: 'Extra', index: 3 });
+
+            loadItem('first-blog', THREE_TABS_TYPE);
+
+            expect(store.activeTab()).toBe(0);
+            expect(store.uiState().lastTab).toEqual({
+                identifier: 'first-blog',
+                title: 'Content',
+                index: 0
+            });
+        }));
+
+        it('keeps the tab when the same item reloads in place (a save or a Move)', fakeAsync(() => {
+            loadItem('first-blog');
+            patchState(store, { activeTab: 2 });
+
+            loadItem('first-blog');
+
+            expect(store.activeTab()).toBe(2);
+            expect(store.uiState().lastTab).toEqual({
+                identifier: 'first-blog',
+                title: 'Advanced',
+                index: 2
+            });
+        }));
+
+        it('keeps the tab moved on new content when its first save reloads it', fakeAsync(() => {
+            // The save patches the new identifier into the store before the reload lands.
+            patchState(store, {
+                contentlet: { inode: 'saved', identifier: 'new-item' } as DotCMSContentlet,
+                activeTab: 1,
+                uiState: { ...store.uiState(), lastTab: null }
+            });
+
+            loadItem('new-item');
+
+            expect(store.activeTab()).toBe(1);
+            expect(store.uiState().lastTab).toEqual({
+                identifier: 'new-item',
+                title: 'SEO',
+                index: 1
+            });
+        }));
+
+        it('(e) opens new content on the first tab and forgets the remembered tab', fakeAsync(() => {
+            reopenWith({ identifier: 'first-blog', title: 'Extra', index: 3 });
+            patchState(store, { activeTab: 3 });
+            contentTypeService.getContentTypeWithRender.mockReturnValue(of(FOUR_TABS_TYPE));
+
+            store.initializeNewContent('testContentType');
+            tick();
+
+            expect(store.activeTab()).toBe(0);
+            expect(store.uiState().lastTab).toBe(null);
         }));
     });
 
@@ -536,6 +945,136 @@ describe('ContentFeature', () => {
                 workflow: contentType.workflows.map((w: any) => w.id)
             });
             expect(router.navigate).toHaveBeenCalledWith([`/c/content/`, '123']);
+        }));
+    });
+});
+
+/**
+ * An opener can take over how the editor leaves for the legacy editor or after a load error
+ * (#37759, FR-028, FR-029). Only Content Drive provides the override; without it the editor
+ * navigates exactly as above. The override answers for the editor its opener opened, so it gets
+ * what this editor was opened with, and declines for any other one.
+ */
+describe('ContentFeature - with a navigation override', () => {
+    let spectator: SpectatorService<any>;
+    let store: any;
+    let contentTypeService: SpyObject<DotContentTypeService>;
+    let dotEditContentService: SpyObject<DotEditContentService>;
+    let router: SpyObject<Router>;
+
+    const OPENED = { inode: 'opened-inode', contentTypeId: undefined };
+    const override = { switchToLegacyEditor: vi.fn(), leaveOnLoadError: vi.fn() };
+    const mockHost = {
+        setContentTitle: vi.fn(),
+        addBreadcrumb: vi.fn(),
+        goToSavedContent: vi.fn(),
+        leaveDeletedContent: vi.fn(),
+        goToRestoredVersion: vi.fn(),
+        resolveIdentity: vi.fn().mockReturnValue(OPENED)
+    };
+
+    const createStore = createServiceFactory({
+        service: signalStore(withState({ ...initialRootState }), withContent()),
+        mocks: [
+            DotContentTypeService,
+            DotEditContentService,
+            DotHttpErrorManagerService,
+            DotWorkflowsActionsService,
+            DotWorkflowService,
+            DotMessageService
+        ],
+        providers: [
+            mockProvider(Router, {
+                navigate: vi.fn().mockReturnValue(Promise.resolve(true)),
+                url: '/test-url',
+                events: of()
+            }),
+            mockProvider(DotSiteService),
+            mockProvider(DotSystemConfigService, DOT_SYSTEM_CONFIG_SERVICE_MOCK),
+            { provide: EDIT_CONTENT_HOST, useValue: mockHost },
+            { provide: EDIT_CONTENT_NAVIGATION_OVERRIDE, useValue: override },
+            provideHttpClient(),
+            provideHttpClientTesting()
+        ]
+    });
+
+    beforeEach(() => {
+        override.switchToLegacyEditor.mockReset();
+        override.leaveOnLoadError.mockReset();
+        spectator = createStore();
+        store = spectator.service;
+        contentTypeService = spectator.inject(DotContentTypeService);
+        dotEditContentService = spectator.inject(DotEditContentService);
+        router = spectator.inject(Router);
+        // The Router mock is created once with the factory, so its calls carry over between tests.
+        router.navigate.mockClear();
+    });
+
+    describe('switch to the old editor', () => {
+        const contentlet = { inode: '123', identifier: 'id-1' } as DotCMSContentlet;
+        const contentType = { ...CONTENT_TYPE_MOCK, id: 'st-123', variable: 'Blog', workflows: [] };
+
+        beforeEach(() => {
+            patchState(store, { contentlet, contentType });
+            contentTypeService.updateContentType.mockReturnValue(of(contentType));
+        });
+
+        it('lets the override reopen the content, with what the editor was opened with', fakeAsync(() => {
+            override.switchToLegacyEditor.mockReturnValue(true);
+
+            store.disableNewContentEditor();
+            tick();
+
+            expect(override.switchToLegacyEditor).toHaveBeenCalledWith(OPENED, contentlet, 'Blog');
+            expect(router.navigate).not.toHaveBeenCalled();
+        }));
+
+        it("navigates as main does when the override declines (another opener's editor)", fakeAsync(() => {
+            override.switchToLegacyEditor.mockReturnValue(false);
+
+            store.disableNewContentEditor();
+            tick();
+
+            expect(router.navigate).toHaveBeenCalledWith([`/c/content/`, '123']);
+        }));
+
+        it('lets the override reopen a create that was never saved', fakeAsync(() => {
+            override.switchToLegacyEditor.mockReturnValue(true);
+            patchState(store, { contentlet: null });
+
+            store.disableNewContentEditor();
+            tick();
+
+            expect(override.switchToLegacyEditor).toHaveBeenCalledWith(OPENED, null, 'Blog');
+            expect(router.navigate).not.toHaveBeenCalled();
+        }));
+    });
+
+    describe('load error', () => {
+        const error = new HttpErrorResponse({ status: 404 });
+
+        beforeEach(() => {
+            dotEditContentService.getContentById.mockReturnValue(throwError(() => error));
+        });
+
+        it('shows the standard error and lets the override close its editor', fakeAsync(() => {
+            override.leaveOnLoadError.mockReturnValue(true);
+
+            store.initializeExistingContent({ inode: '123' });
+            tick();
+
+            expect(spectator.inject(DotHttpErrorManagerService).handle).toHaveBeenCalledWith(error);
+            expect(override.leaveOnLoadError).toHaveBeenCalledWith(OPENED);
+            expect(router.navigate).not.toHaveBeenCalled();
+        }));
+
+        it("navigates as main does when the override declines (another opener's editor)", fakeAsync(() => {
+            override.leaveOnLoadError.mockReturnValue(false);
+
+            store.initializeExistingContent({ inode: '123' });
+            tick();
+
+            expect(router.navigate).toHaveBeenCalledWith(['/c/content']);
         }));
     });
 });

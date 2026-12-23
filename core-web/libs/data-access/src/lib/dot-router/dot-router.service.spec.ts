@@ -1,6 +1,6 @@
 /* eslint-disable @typescript-eslint/no-explicit-any */
-import { expect, describe } from '@jest/globals';
 import { Subject } from 'rxjs';
+import { describe, expect, vi } from 'vitest';
 
 import { TestBed, waitForAsync } from '@angular/core/testing';
 import { ActivatedRoute, NavigationEnd, Router } from '@angular/router';
@@ -20,19 +20,19 @@ class RouterMock {
         }
     };
 
-    navigate = jest.fn(() => {
+    navigate = vi.fn(() => {
         return new Promise((resolve) => {
             resolve(true);
         });
     });
 
-    navigateByUrl = jest.fn(() => {
+    navigateByUrl = vi.fn(() => {
         return new Promise((resolve) => {
             resolve(true);
         });
     });
 
-    createUrlTree = jest.fn((link) => {
+    createUrlTree = vi.fn((link) => {
         return link;
     });
 
@@ -100,7 +100,7 @@ describe('DotRouterService', () => {
     });
 
     it('should get queryParams from Router', () => {
-        jest.spyOn(router, 'getCurrentNavigation').mockReturnValue({
+        vi.spyOn(router, 'getCurrentNavigation').mockReturnValue({
             finalUrl: {
                 queryParams: {
                     hola: 'mundo'
@@ -114,7 +114,7 @@ describe('DotRouterService', () => {
     });
 
     it('should get queryParams from ActivatedRoute', () => {
-        jest.spyOn(router, 'getCurrentNavigation').mockReturnValue(null);
+        vi.spyOn(router, 'getCurrentNavigation').mockReturnValue(null);
         expect(service.queryParams).toEqual({
             hello: 'world'
         });
@@ -126,7 +126,7 @@ describe('DotRouterService', () => {
     });
 
     it('should go to edit page', () => {
-        jest.spyOn(service, 'goToEditPage');
+        vi.spyOn(service, 'goToEditPage');
         service.goToMain('/about/us');
         expect(service.goToEditPage).toHaveBeenCalledWith({ url: '/about/us' });
     });
@@ -139,6 +139,18 @@ describe('DotRouterService', () => {
     it('should go to Content page', () => {
         service.goToContent();
         expect(router.navigate).toHaveBeenCalledWith(['/c/content']);
+    });
+
+    it('should go to Site Browser', () => {
+        service.goToSiteBrowser();
+        expect(router.navigate).toHaveBeenCalledWith(['/c/site-browser'], {});
+    });
+
+    it('should go to Site Browser with the folder path', () => {
+        service.goToSiteBrowser('//demo.dotcms.com/application/containers/default/');
+        expect(router.navigate).toHaveBeenCalledWith(['/c/site-browser'], {
+            queryParams: { path: '//demo.dotcms.com/application/containers/default/' }
+        });
     });
 
     it('should go to edit page', () => {
@@ -183,11 +195,10 @@ describe('DotRouterService', () => {
         });
     });
 
-    it('should go to edit contentlet', () => {
-        service.goToEditContentlet('123');
-        expect(router.navigate).toHaveBeenCalledWith(['/c/hello-world/123'], {
-            queryParamsHandling: 'preserve'
-        });
+    // Content opens in the side panel, from a URL that names it with `editContent` (#38303); the
+    // route to the old edit screen had no callers left.
+    it('should have no route to the old edit content screen', () => {
+        expect('goToEditContentlet' in service).toBe(false);
     });
 
     it('should go to edit workflow task', () => {
@@ -336,6 +347,23 @@ describe('DotRouterService', () => {
         );
     });
 
+    it('should resolve the Angular Users, Roles and Tools URLs to their portlet IDs', () => {
+        expect(service.getPortletId('/users')).toBe('users');
+        expect(service.getPortletId('#/users?test=value')).toBe('users');
+        expect(service.getPortletId('/roles')).toBe('roles');
+        expect(service.getPortletId('#/roles?test=value')).toBe('roles');
+        expect(service.getPortletId('/tools')).toBe('tools');
+        expect(service.getPortletId('#/tools?test=value')).toBe('tools');
+    });
+
+    it('should resolve the legacy Users and Roles URLs to the -legacy portlet IDs', () => {
+        expect(service.getPortletId('/c/users-legacy')).toBe('users-legacy');
+        expect(service.getPortletId('#/c/users-legacy?test=value')).toBe('users-legacy');
+        expect(service.getPortletId('/c/users-legacy/123')).toBe('users-legacy');
+        expect(service.getPortletId('/c/roles-legacy')).toBe('roles-legacy');
+        expect(service.getPortletId('#/c/roles-legacy?test=value')).toBe('roles-legacy');
+    });
+
     it('should navigate replacing URL params', () => {
         const params = { id: 'content' };
         service.replaceQueryParams(params);
@@ -345,36 +373,39 @@ describe('DotRouterService', () => {
         });
     });
 
-    it('Should set canDeactivateRoute$ to true', (done) => {
-        service.allowRouteDeactivation();
-        service.canDeactivateRoute$.subscribe((resp) => {
-            expect(resp).toBe(true);
-            done();
-        });
-    });
+    it('Should set canDeactivateRoute$ to true', () =>
+        new Promise<void>((done) => {
+            service.allowRouteDeactivation();
+            service.canDeactivateRoute$.subscribe((resp) => {
+                expect(resp).toBe(true);
+                done();
+            });
+        }));
 
-    it('Should set canDeactivateRoute$ to false', (done) => {
-        service.forbidRouteDeactivation();
-        service.canDeactivateRoute$.subscribe((resp) => {
-            expect(resp).toBe(false);
-            done();
-        });
-    });
+    it('Should set canDeactivateRoute$ to false', () =>
+        new Promise<void>((done) => {
+            service.forbidRouteDeactivation();
+            service.canDeactivateRoute$.subscribe((resp) => {
+                expect(resp).toBe(false);
+                done();
+            });
+        }));
 
-    it('trigger pageLeaveRequest observable stream when a page leave is requested', (done) => {
-        const leavePage = jest.fn();
-        service.pageLeaveRequest$.subscribe(() => {
-            leavePage();
-            expect(leavePage).toHaveBeenCalled();
-            done();
-        });
-        service.requestPageLeave();
-    });
+    it('trigger pageLeaveRequest observable stream when a page leave is requested', () =>
+        new Promise<void>((done) => {
+            const leavePage = vi.fn();
+            service.pageLeaveRequest$.subscribe(() => {
+                leavePage();
+                expect(leavePage).toHaveBeenCalled();
+                done();
+            });
+            service.requestPageLeave();
+        }));
 
     describe('go to login', () => {
         beforeEach(() => {
             const mockDate = new Date(1466424490000);
-            jest.useFakeTimers().setSystemTime(mockDate);
+            vi.useFakeTimers().setSystemTime(mockDate);
         });
 
         it('should add the cache busting', () => {
@@ -382,7 +413,7 @@ describe('DotRouterService', () => {
             expect(router.navigate).toHaveBeenCalledWith(['/public/login'], {
                 queryParams: { r: 1466424490000 }
             });
-            jest.useRealTimers(); // We need to deactivate the fake timer
+            vi.useRealTimers(); // We need to deactivate the fake timer
         });
 
         it('should go to login with cache busting', () => {
@@ -392,14 +423,14 @@ describe('DotRouterService', () => {
             expect(router.navigate).toHaveBeenCalledWith(['/public/login'], {
                 queryParams: { test: 'test', r: 1466424490000 }
             });
-            jest.useRealTimers();
+            vi.useRealTimers();
         });
     });
 
     describe('go to logout', () => {
         beforeEach(() => {
             const mockDate = new Date(1466424490000);
-            jest.useFakeTimers().setSystemTime(mockDate);
+            vi.useFakeTimers().setSystemTime(mockDate);
         });
 
         it('should add the cache busting', () => {
@@ -407,7 +438,7 @@ describe('DotRouterService', () => {
             expect(router.navigate).toHaveBeenCalledWith(['/dotAdmin/logout'], {
                 queryParams: { r: 1466424490000 }
             });
-            jest.useRealTimers();
+            vi.useRealTimers();
         });
     });
 });

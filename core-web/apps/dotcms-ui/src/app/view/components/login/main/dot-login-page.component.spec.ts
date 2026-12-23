@@ -1,4 +1,5 @@
 import { of } from 'rxjs';
+import { vi } from 'vitest';
 
 import { Injectable } from '@angular/core';
 import { ComponentFixture, TestBed } from '@angular/core/testing';
@@ -18,7 +19,7 @@ import { DotLoginPageStateService } from '../shared/services/dot-login-page-stat
 
 @Injectable()
 class MockLoginPageStateService {
-    get = jest.fn().mockReturnValue(of(mockLoginFormResponse));
+    get = vi.fn().mockReturnValue(of(mockLoginFormResponse));
 }
 
 describe('DotLoginPageComponent', () => {
@@ -47,10 +48,14 @@ describe('DotLoginPageComponent', () => {
         fixture.detectChanges();
     });
 
-    it('should set the background image, color, and layout styles on body', () => {
-        expect(['#3a3847', 'rgb(58, 56, 71)']).toContain(document.body.style.backgroundColor);
-        expect(document.body.style.backgroundImage).toContain('/html/images/backgrounds/bg-11.jpg');
-        expect(document.body.style.backgroundRepeat).toEqual('no-repeat');
-        expect(document.body.style.backgroundSize).toEqual('cover');
+    it('should set the background image, color, and layout styles on the root element', () => {
+        expect(['#3a3847', 'rgb(58, 56, 71)']).toContain(
+            document.documentElement.style.backgroundColor
+        );
+        expect(document.documentElement.style.backgroundImage).toContain(
+            '/html/images/backgrounds/bg-11.jpg'
+        );
+        expect(document.documentElement.style.backgroundRepeat).toEqual('no-repeat');
+        expect(document.documentElement.style.backgroundSize).toEqual('cover');
     });
 });

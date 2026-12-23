@@ -25,6 +25,7 @@ The dotCMS MCP (Model Context Protocol) Server enables AI assistants to interact
     -   [Get a dotCMS Environment](#get-a-dotcms-environment)
     -   [Create a dotCMS API Token](#create-a-dotcms-api-token)
 -   [Quickstart](#quickstart)
+-   [Agent Skills](#agent-skills)
 -   [Available Tools](#available-tools)
     -   [Search](#search)
     -   [Execute](#execute)
@@ -89,7 +90,7 @@ Before setting up the MCP server, you need these environment variables to connec
 | ------------------ | -------- | ---------------------------------- | ------- |
 | `DOTCMS_URL`  | ✅       | Your dotCMS instance URL           | `https://demo.dotcms.com` |
 | `AUTH_TOKEN` | ✅       | API authentication token (created in [setup step](#create-a-dotcms-api-token)) | `your-api-token-here` |
-| `SANDBOX_TIMEOUT`  | ❌       | Sandbox execution timeout in ms (default: 15000) | `15000` |
+| `SANDBOX_TIMEOUT`  | ❌       | Sandbox execution timeout in ms (default: 45000) | `45000` |
 | `DEBUG`            | ❌       | When set to any truthy value, emits diagnostic logs to stderr (e.g. context cache load events) | `1` |
 
 
@@ -97,10 +98,17 @@ Before setting up the MCP server, you need these environment variables to connec
 
 Get up and running with the dotCMS MCP Server in minutes.
 
-The server runs on both **Node.js** (≥20) and **Bun** — the correct sandbox implementation is selected automatically at runtime.
+The server runs on both **Node.js** (≥22.12, the version xmcp 1.10.2 and later require) and **Bun** — the correct sandbox implementation is selected automatically at runtime.
 
-> [!NOTE]
-> This version is currently in **beta**. Once stable, replace `@dotcms/mcp-server@beta` with `@dotcms/mcp-server` in the examples below.
+### The short way
+
+```bash
+npx dotcms agent setup
+```
+
+One command mints and verifies a token, writes this server into your editor's own configuration, installs [the dotCMS skills](#agent-skills), and confirms the server starts. It covers Claude Code, Cursor, VS Code (Copilot), Codex, Antigravity, Devin and OpenCode — merging into whatever configuration you already have rather than replacing it.
+
+The manual steps below remain accurate, and are what to reach for when you want to see exactly what is written, or you are configuring an editor the command does not cover.
 
 ### Claude Desktop Setup
 
@@ -116,7 +124,7 @@ Add the MCP server to your Claude Desktop configuration file. The configuration 
     "mcpServers": {
         "dotcms": {
             "command": "npx",
-            "args": ["-y", "@dotcms/mcp-server@beta"],
+            "args": ["-y", "@dotcms/mcp-server"],
             "env": {
                 "DOTCMS_URL": "https://your-dotcms-instance.com",
                 "AUTH_TOKEN": "your-api-token"
@@ -133,7 +141,7 @@ Add the MCP server to your Claude Desktop configuration file. The configuration 
     "mcpServers": {
         "dotcms": {
             "command": "bunx",
-            "args": ["@dotcms/mcp-server@beta"],
+            "args": ["@dotcms/mcp-server"],
             "env": {
                 "DOTCMS_URL": "https://your-dotcms-instance.com",
                 "AUTH_TOKEN": "your-api-token"
@@ -154,7 +162,7 @@ Add the MCP server to your Cursor configuration. Open Cursor Settings and naviga
     "mcpServers": {
         "dotcms": {
             "command": "npx",
-            "args": ["-y", "@dotcms/mcp-server@beta"],
+            "args": ["-y", "@dotcms/mcp-server"],
             "env": {
                 "DOTCMS_URL": "https://your-dotcms-instance.com",
                 "AUTH_TOKEN": "your-api-token"
@@ -171,7 +179,7 @@ Add the MCP server to your Cursor configuration. Open Cursor Settings and naviga
     "mcpServers": {
         "dotcms": {
             "command": "bunx",
-            "args": ["@dotcms/mcp-server@beta"],
+            "args": ["@dotcms/mcp-server"],
             "env": {
                 "DOTCMS_URL": "https://your-dotcms-instance.com",
                 "AUTH_TOKEN": "your-api-token"
@@ -198,6 +206,41 @@ You: "Generate a React component for my Product content type"
 AI: [Analyzes your Product fields and generates a complete component]
 ```
 
+## Agent Skills
+
+This server gives an agent access to dotCMS. The agent skills in the [dotCMS Agent Toolkit](https://github.com/dotCMS/agent-toolkit) teach it how to use dotCMS well. In dotCMS a missing piece renders blank with **HTTP 200**, never an error, so a successful response is no proof that anything rendered. The skills teach the agent dotCMS's building blocks, and every build path in them ends in a verify step.
+
+| Skill | What it does |
+| --- | --- |
+| **`dotcms-best-practices`** | Reference for doing any single task correctly: create a content type, page, template or container; place content; write VTL; connect a headless Next.js frontend; or debug a page that renders blank. Indexed by intent, so the agent loads only the file for the task at hand. |
+| **`dotcms-create-sites`** | Plans and builds a complete site in two phases: an interview that writes `PLAN.md` and `DESIGN.md`, then a build that hands off to `dotcms-best-practices` and repeats a verify-and-fix loop until every page type renders. |
+
+Both skills support VTL-rendered and headless (Next.js) delivery.
+
+### Installing the Skills
+
+-   **With this server:** [`npx dotcms agent setup`](#the-short-way) installs them for you.
+-   **Any agent:**
+
+    ```bash
+    npx skills add dotCMS/agent-toolkit
+    ```
+
+    Installs all skills. Add `-g` for all projects, `--list` to preview without installing, or `--skill dotcms-best-practices` for just one.
+
+-   **Claude Code plugin**, which bundles the skills and this server:
+
+    ```
+    /plugin marketplace add dotCMS/agent-toolkit
+    /plugin install dotcms@dotcms
+    ```
+
+    Then run `/reload-plugins` to activate it without restarting. The plugin reads `DOTCMS_URL` and `AUTH_TOKEN` from the environment Claude Code was launched in, so export both first.
+
+-   **Cursor and Codex:** the repo ships `.cursor-plugin/` and `.codex-plugin/` manifests. Point your client at the repository.
+
+See the [Agent Toolkit README](https://github.com/dotCMS/agent-toolkit#readme) for details.
+
 ## Available Tools
 
 The dotCMS MCP Server provides tools that enable comprehensive content management through AI:
@@ -208,7 +251,7 @@ The dotCMS MCP Server provides tools that enable comprehensive content managemen
 
 **Purpose**: Explore the dotCMS REST API specification using JavaScript code that runs in an isolated sandbox.
 
-The `spec` global contains the full dereferenced OpenAPI spec with `paths` object.
+The `spec` global contains the filtered OpenAPI spec — `$ref`-based, with a `paths` object and a `components.schemas` map. Request/response `.schema` values are usually `$ref`s (e.g. `{ $ref: '#/components/schemas/PageView' }`); call `resolveRef(schemaOrName, depth)` to expand them at a bounded depth. Output is hard-capped (~25k chars), so return only what you need.
 
 ```javascript
 // List all available endpoint paths
@@ -218,6 +261,9 @@ return Object.keys(spec.paths)
 return Object.entries(spec.paths)
   .filter(([path]) => path.includes('contenttype'))
   .map(([path, methods]) => ({ path, methods: Object.keys(methods) }))
+
+// Resolve a request-body schema one level deep
+return resolveRef(spec.paths['/api/v1/contenttype'].post.requestBody.content['application/json'].schema, 1)
 ```
 
 ### Execute
@@ -258,7 +304,7 @@ return pick(result.contentlets, ['identifier', 'title', 'modDate'])
 }
 ```
 
-The tool enumerates file assets with `/api/content/_search`, downloads bytes with `/api/v2/assets/{identifier}` through the server-side runtime, writes files under `dest`, and preserves relative folder structure. File bytes are not returned to the model.
+A folder is searched on the one site its path names (`//host/...`), or the default site for a plain path, so same-named folders on other sites never mix in. `kind` (`auto`, `asset`, `folder`) says whether `path` is one asset or a folder. The default `auto` guesses from the extension, and tries the other reading when the first finds nothing: a folder named `v1.2` or an asset named `robots` still works. The tool enumerates file assets with `/api/content/_search`, downloads bytes with `/api/v2/assets/{identifier}` through the server-side runtime, writes files under `dest`, and preserves relative folder structure. File bytes are not returned to the model. Each file streams to disk, so memory stays flat whatever its size, and lands under a temporary name renamed into place once complete, so a broken transfer leaves no partial file.
 
 ### Upload Assets
 
@@ -277,6 +323,8 @@ The tool enumerates file assets with `/api/content/_search`, downloads bytes wit
 ```
 
 The upload destination must be host-qualified. When `publish` and `verify` are true, the tool checks live status with `/api/v1/content/{identifier}` and retries publish for files that did not become live.
+
+**Limits:** a file over 100 MB is reported as a failure without being read, and the rest still upload. More than 1,000 files (after `include`) is refused before anything is sent, and so is a `src` whose walk passes 20,000 entries, matched or not. Each file is held in memory once while it is sent, because `fetch` buffers request bodies, so the 100 MB limit also bounds the server's memory per upload.
 
 ### Pre-loaded Instance Context
 
@@ -301,16 +349,16 @@ const defaultSite = sites.find(s => s.isDefault)
 
 **How it works**
 
-- Context is fetched the first time a tool is invoked in an MCP session and cached in memory for **5 minutes**.
-- The cache is keyed by MCP session ID. Concurrent calls in the same session deduplicate to a single load.
-- Each endpoint loads independently — a failure in one (e.g. `contentTypes`) yields an empty array for that global, but the others still populate.
+- Context is loaded fresh at the start of every tool call, and nothing carries over between calls. A content type, site or language added elsewhere, or by an earlier `execute` call, is in the globals of the very next call.
+- Within one call it loads once, and every read in that call shares the same snapshot.
+- Each endpoint loads independently — a failure in one (e.g. `contentTypes`) yields an empty array for that global, but the others still populate. The server logs each failed load to stderr (`onContextError` in `src/lib/tools.ts`), so an empty global is never silent to whoever runs it.
 - Auth is handled by the main thread; the loader uses the same authenticated `api` adapter as `execute`.
 
 **Known limitations**
 
-- No invalidation outside the TTL — schema or site changes made elsewhere are visible after at most 5 minutes.
-- Mutations performed via `execute` do not refresh the cache. Re-read from the API directly when you need post-mutation state.
-- Content type list is capped at 200 entries per session load.
+- Every call pays for the four context reads before its code runs.
+- The globals are a snapshot from the start of the call: a change the same `execute` call makes is not reflected in them. Re-read from the API within the call when you need post-mutation state.
+- The content type list is capped at 200 entries per load.
 
 
 ## Development
@@ -354,17 +402,12 @@ There is nothing to commit — the spec is regenerated at build time. CI builds 
 
 #### Building against a local dotCMS instance
 
-The `search` tool exposes whatever endpoints are in the bundled `spec.json`, so to describe your
-**local** instance you must regenerate the spec as part of the build.
+The `search` tool exposes whatever endpoints are in the bundled `spec.json`, so to describe your **local** instance you must regenerate the spec as part of the build.
 
 > [!IMPORTANT]
-> Don't run `generate-spec` and then `build` as two separate steps. The `build` target re-runs
-> `generate-spec` itself (via `dependsOn`), and with no source set it falls back to the demo
-> instance — overwriting the spec you just generated. Pass the source so the build's own
-> `generate-spec` uses it.
+> Don't run `generate-spec` and then `build` as two separate steps. The `build` target re-runs `generate-spec` itself (via `dependsOn`), and with no source set it falls back to the demo instance — overwriting the spec you just generated. Pass the source so the build's own `generate-spec` uses it.
 
-Set `DOTCMS_SPEC_URL` — it's an environment variable, so it flows into the `generate-spec` task
-that `build` runs automatically (a CLI `--` arg would not). One command:
+Set `DOTCMS_SPEC_URL` — it's an environment variable, so it flows into the `generate-spec` task that `build` runs automatically (a CLI `--` arg would not). One command:
 
 ```bash
 # Regenerate the spec from your local instance AND build, in one step
@@ -430,37 +473,42 @@ The built server works with both `node` and `bun` — the correct sandbox is sel
 ### Project Structure
 
 ```
-apps/mcp-server/                         # MCP server (thin xmcp wrappers)
+apps/mcp-server/                  # MCP server (thin xmcp host)
 ├── src/
-│   ├── tools/
-│   │   ├── search.ts       # API spec exploration tool
-│   │   ├── execute.ts      # API execution tool
-│   │   ├── download_assets.ts
-│   │   └── upload_assets.ts
+│   ├── skills/                   # Agent skills served over the MCP Skills extension
+│   │   └── dot-ui-vtl-migration/ # The VTL custom-field migration skill, served as-is
+│   ├── tools/                    # One 3-line file per tool — xmcp loads every module here
+│   │   ├── search.ts
+│   │   ├── execute.ts
+│   │   ├── page_create.ts
+│   │   ├── page_place_content.ts
+│   │   ├── page_verify.ts
+│   │   ├── upload_assets.ts
+│   │   └── download_assets.ts
 │   ├── lib/
-│   │   └── assets-transfer.ts
-│   └── prompts/            # Prompt templates (xmcp convention)
-├── xmcp.config.ts          # xmcp bundler configuration
-├── jest.config.ts          # Test configuration
-└── project.json            # Nx project configuration
+│   │   └── tools.ts              # Reads the env, adapts @dotcms/ai/tools to xmcp
+│   └── smoke/
+│       └── server-boot.spec.ts   # Boots the built bundle over stdio
+├── xmcp.config.ts                # xmcp bundler configuration
+├── vite.config.mts               # Test configuration (Vitest)
+└── project.json                  # Nx project configuration
 
-libs/sdk/ai/                      # Portable runtime primitives
+libs/sdk/ai/                      # @dotcms/ai — where the tools actually live
 ├── scripts/
-│   └── generate-spec.ts    # OpenAPI spec processor (run manually to refresh)
+│   └── generate-spec.ts          # OpenAPI spec processor (run by build/serve/test)
 ├── src/
-│   ├── lib/
-│   │   ├── executor.ts     # Sandbox executor orchestration
-│   │   ├── http-client.ts  # Authenticated HTTP adapter
-│   │   ├── spec.ts         # OpenAPI spec loader
-│   │   ├── types.ts        # TypeScript type definitions
-│   │   └── sandbox/        # Sandbox isolation (dual-runtime)
-│   │       ├── index.ts        # Runtime detection factory
-│   │       ├── interface.ts    # Sandbox interface
-│   │       ├── bun-worker.ts   # Bun Web Worker sandbox
-│   │       └── node-worker.ts  # Node.js worker_threads sandbox
+│   ├── tools/                    # @dotcms/ai/tools — the tool set this server registers
+│   │   ├── README.md             # What goes where — start here
+│   │   ├── definitions/          # The tools: name, description, input schema, handler
+│   │   ├── operations/           # The dotCMS work behind them, and each one's endpoint list
+│   │   └── toolkit/              # How any tool is built and run
+│   ├── runtime.ts                # @dotcms/ai/runtime — createRuntime()
+│   ├── adapter/                  # @dotcms/ai/adapter — authenticated HTTP, instance context
+│   ├── sandbox/                  # @dotcms/ai/sandbox — dual-runtime worker sandbox
+│   ├── spec/                     # @dotcms/ai/spec — the OpenAPI spec loader
 │   └── generated/
-│       └── spec.json       # Committed processed OpenAPI spec
-└── project.json            # Nx project configuration
+│       └── spec.json             # Build-generated, git-ignored
+└── project.json                  # Nx project configuration
 ```
 
 ### Key Architecture Patterns
@@ -479,7 +527,7 @@ libs/sdk/ai/                      # Portable runtime primitives
 -   Adapter pattern bridges sandbox ↔ main thread for API calls
 
 **Build-time Spec Processing**: The OpenAPI spec is pre-processed at build time:
--   `generate-spec` target dereferences `$ref` pointers and filters to relevant endpoints
+-   `generate-spec` target filters to relevant endpoints, keeps request/response `$ref`s, and prunes `components.schemas` to just the referenced schemas
 -   Output is a compact JSON embedded in the bundle
 -   Reduces runtime overhead and MCP response size
 
@@ -501,19 +549,19 @@ pnpm nx test mcp-server
 # Run tests in watch mode
 pnpm nx test mcp-server --watch
 
-# Refresh the OpenAPI spec (run when dotCMS API changes, then commit spec.json)
+# Refresh the OpenAPI spec (git-ignored; regenerated by build/serve/test via dependsOn)
 # Defaults to https://demo.dotcms.com/api/openapi.json
 pnpm nx run sdk-ai:generate-spec
 ```
 
 ### Contributing Guidelines
 
-When adding new MCP tools:
+The tools themselves live in [`@dotcms/ai/tools`](../../libs/sdk/ai/README.md#ready-made-tools--dotcmsaitools), so every host gets them, not just this server. When adding a new MCP tool:
 
-1. Create a new `.ts` file in `src/tools/`
-2. Export `schema` (Zod), `metadata` (ToolMetadata), and a default handler
-3. xmcp auto-discovers the tool — no registration needed
-4. Add tests and documentation
+1. Define it and its factory in `libs/sdk/ai/src/tools/definitions/` with `defineTool` and `createTool`, export the factory from `libs/sdk/ai/src/tools/index.ts`, and test it there
+2. Add `src/tools/<tool_name>.ts` here — `xmcpTool(yourTool)`, like the existing ones
+3. Add the name to the expected tool list in `src/smoke/server-boot.spec.ts`
+4. Never put a spec file under `src/tools/` — xmcp loads every module there as a tool
 
 ## Security Best Practices
 

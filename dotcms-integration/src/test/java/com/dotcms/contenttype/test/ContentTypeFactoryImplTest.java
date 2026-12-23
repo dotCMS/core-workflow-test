@@ -5,6 +5,7 @@ import static org.junit.Assert.assertEquals;
 import static org.junit.Assert.assertTrue;
 
 import com.dotcms.contenttype.business.ContentTypeAPIImpl;
+import com.dotcms.contenttype.business.ContentTypeFactoryImpl;
 import com.dotcms.contenttype.exception.NotFoundInDbException;
 import com.dotcms.contenttype.model.field.DataTypes;
 import com.dotcms.contenttype.model.field.Field;
@@ -28,18 +29,25 @@ import com.dotcms.contenttype.model.type.UrlMapable;
 import com.dotcms.datagen.*;
 import com.dotmarketing.beans.Host;
 import com.dotmarketing.business.APILocator;
+import com.dotmarketing.business.CacheLocator;
 import com.dotmarketing.business.FactoryLocator;
+import com.dotmarketing.common.db.DotConnect;
+import com.dotmarketing.db.DbConnectionFactory;
+import com.dotmarketing.db.LocalTransaction;
 import com.dotmarketing.exception.DotDataException;
 import com.dotmarketing.exception.DotSecurityException;
 import com.dotmarketing.portlets.folders.business.FolderAPI;
 import com.dotmarketing.portlets.folders.model.Folder;
 import com.dotmarketing.portlets.htmlpageasset.model.HTMLPageAsset;
 import com.dotmarketing.portlets.templates.model.Template;
+import com.dotmarketing.util.Config;
 import java.io.File;
 import java.io.ObjectInputStream;
 import java.io.ObjectOutputStream;
 import java.nio.file.Files;
 import java.util.*;
+import java.util.concurrent.ExecutorService;
+import java.util.concurrent.Executors;
 
 import com.dotmarketing.portlets.workflows.model.WorkflowScheme;
 import com.github.rjeschke.txtmark.Run;
@@ -47,6 +55,84 @@ import org.junit.Assert;
 import org.junit.Test;
 
 public class ContentTypeFactoryImplTest extends ContentTypeBaseTest {
+
+	/**
+	 * A write inside a transaction evicts the type from the cache before the commit. When another
+	 * thread reads the type in that window, it caches the version committed before the write.
+	 * Reads later in the same transaction (the type a save returns, or the one a REST endpoint
+	 * answers with) must still see the transaction's own write, and once the transaction has
+	 * committed the old version must no longer be cached.
+	 */
+	@Test
+	public void test_find_inWritingTransaction_ignoresOldVersionCachedByAnotherThread() throws Exception {
+		final ContentType type = new ContentTypeDataGen().nextPersisted();
+		final ExecutorService otherThread = Executors.newSingleThreadExecutor();
+		try {
+			final String committedDescription = contentTypeFactory.find(type.id()).description();
+			final String newDescription = "saved in transaction " + System.currentTimeMillis();
+
+			final ContentType readInTransaction = LocalTransaction.wrapReturn(() -> {
+				final ContentType saved = contentTypeFactory.save(ContentTypeBuilder
+						.builder(contentTypeFactory.find(type.id())).description(newDescription).build());
+				// A later write in the same transaction, as each field save makes, evicts the type again
+				contentTypeFactory.updateModDate(saved);
+
+				final ContentType readByOtherThread = otherThread.submit(() -> {
+					try {
+						return contentTypeFactory.find(type.id());
+					} finally {
+						DbConnectionFactory.closeSilently();
+					}
+				}).get();
+				assertEquals("the other thread reads the committed version",
+						committedDescription, readByOtherThread.description());
+
+				return contentTypeFactory.find(type.id());
+			});
+
+			assertEquals("a read inside the writing transaction sees its own write",
+					newDescription, readInTransaction.description());
+			assertEquals("after the commit the old version is no longer cached",
+					newDescription, contentTypeFactory.find(type.id()).description());
+		} finally {
+			otherThread.shutdownNow();
+			ContentTypeDataGen.remove(type);
+		}
+	}
+
+	/**
+	 * A transaction started and ended through {@link DbConnectionFactory} leaves its commit
+	 * listeners registered on the thread. A later transaction on the same thread must not read a
+	 * type through the earlier transaction's record of written types, which still holds the copy
+	 * read back inside the earlier transaction.
+	 */
+	@Test
+	public void test_find_inLaterTransaction_ignoresRecordLeftByEarlierTransaction() throws Exception {
+		final ContentType type = new ContentTypeDataGen().nextPersisted();
+		try {
+			DbConnectionFactory.closeSilently();
+
+			DbConnectionFactory.startTransactionIfNeeded();
+			contentTypeFactory.save(ContentTypeBuilder.builder(contentTypeFactory.find(type.id()))
+					.description("first " + System.currentTimeMillis()).build());
+			DbConnectionFactory.closeAndCommit();
+
+			final String laterDescription = "later " + System.currentTimeMillis();
+			new DotConnect().setSQL("update structure set description = ? where inode = ?")
+					.addParam(laterDescription).addParam(type.id()).loadResult();
+			CacheLocator.getContentTypeCache2().remove(type);
+
+			DbConnectionFactory.startTransactionIfNeeded();
+			final ContentType readInLaterTransaction = contentTypeFactory.find(type.id());
+			DbConnectionFactory.closeAndCommit();
+
+			assertEquals("a later transaction reads the current row",
+					laterDescription, readInLaterTransaction.description());
+		} finally {
+			DbConnectionFactory.closeSilently();
+			ContentTypeDataGen.remove(type);
+		}
+	}
 
 	@Test
 	public void testDifferentContentTypes() throws Exception {
@@ -981,6 +1067,300 @@ public class ContentTypeFactoryImplTest extends ContentTypeBaseTest {
 			Assert.fail("Unexpected exception type: " + e.getClass().getName() + " - " + e.getMessage());
 		}
 		assertTrue("An exception should have been thrown", exceptionThrown);
+	}
+
+	/**
+	 * Method to test: {@link ContentTypeFactoryImpl#searchMultipleTypes(String, java.util.Collection, String, int, int, String, java.util.List)}
+	 *
+	 * Given Scenario: Six Content Types across two base types (CONTENT and WIDGET) whose names
+	 * interleave across base types (a=CONTENT, b=WIDGET, c=CONTENT, ...), ordered by name and paged
+	 * with a page size of 2. The multi-type UNION groups rows per base type, so paginating the
+	 * unordered UNION and sorting only each page (the pre-fix cache-mode behavior) yields a
+	 * grouped, non-global order.
+	 *
+	 * Expected Result: Paging through the full set returns a globally sorted sequence
+	 * (a, b, c, d, e, f) with disjoint pages that cover the set exactly (no reappearance), in BOTH
+	 * cache mode ({@code LOAD_CONTENTTYPE_DETAILS_FROM_CACHE=true}, the default) and non-cache mode.
+	 */
+	@Test
+	public void test_searchMultipleTypes_globalSortAndStablePaginationAcrossPages() throws Exception {
+		final boolean originalLoadFromCache =
+				Config.getBooleanProperty("LOAD_CONTENTTYPE_DETAILS_FROM_CACHE", true);
+		final long ts = System.currentTimeMillis();
+		final String token = "gsort" + ts;
+		final List<ContentType> created = new ArrayList<>();
+
+		try {
+			// Names interleave across base types so per-type grouping differs from global name order.
+			created.add(newTypeForSort(BaseContentType.CONTENT, token + "a"));
+			created.add(newTypeForSort(BaseContentType.WIDGET, token + "b"));
+			created.add(newTypeForSort(BaseContentType.CONTENT, token + "c"));
+			created.add(newTypeForSort(BaseContentType.WIDGET, token + "d"));
+			created.add(newTypeForSort(BaseContentType.CONTENT, token + "e"));
+			created.add(newTypeForSort(BaseContentType.WIDGET, token + "f"));
+
+			final List<String> expected = List.of(token + "a", token + "b", token + "c",
+					token + "d", token + "e", token + "f");
+
+			for (final boolean loadFromCache : new boolean[]{true, false}) {
+				Config.setProperty("LOAD_CONTENTTYPE_DETAILS_FROM_CACHE", loadFromCache);
+				// Fresh instance so its LOAD_FROM_CACHE Lazy re-reads the toggled Config value.
+				final ContentTypeFactoryImpl factory = new ContentTypeFactoryImpl();
+
+				final List<String> pagedNames = new ArrayList<>();
+				final Set<String> seenInodes = new HashSet<>();
+				final int pageSize = 2;
+
+				for (int offset = 0; offset < expected.size(); offset += pageSize) {
+					final List<ContentType> page = factory.searchMultipleTypes(token,
+							List.of(BaseContentType.CONTENT, BaseContentType.WIDGET), "name",
+							pageSize, offset, null, null);
+					for (final ContentType ct : page) {
+						assertTrue("A Content Type reappeared on a later page (cache=" + loadFromCache
+								+ "): " + ct.name(), seenInodes.add(ct.inode()));
+						pagedNames.add(ct.name());
+					}
+				}
+
+				assertEquals("Multi-type results must be globally sorted and stably paginated "
+						+ "(cache=" + loadFromCache + ")", expected, pagedNames);
+			}
+		} finally {
+			Config.setProperty("LOAD_CONTENTTYPE_DETAILS_FROM_CACHE", originalLoadFromCache);
+			for (final ContentType contentType : created) {
+				ContentTypeDataGen.remove(contentType);
+			}
+		}
+	}
+
+	/**
+	 * Method to test: {@link ContentTypeFactoryImpl#searchMultipleTypes(String, java.util.Collection, String, int, int, String, java.util.List)}
+	 *
+	 * Given Scenario: Six Content Types across two base types whose names are MIXED-CASE
+	 * ("Apple", "banana", "Cherry", "date", "Elderberry", "fig"), ordered by name and paged with a
+	 * page size of 2. Under a case-sensitive DB collation the raw (non-lowered) SQL order differs
+	 * from the case-insensitive comparator used to render each page, so the paginated sequence would
+	 * be mis-ordered (the collation-mismatch bug).
+	 *
+	 * Expected Result: Paging through the full set returns a case-insensitively sorted sequence
+	 * (Apple, banana, Cherry, date, Elderberry, fig) with disjoint pages (no reappearance), in BOTH
+	 * cache mode (the default) and non-cache mode.
+	 */
+	@Test
+	public void test_searchMultipleTypes_globalSortIsCaseInsensitiveAcrossPages() throws Exception {
+		final boolean originalLoadFromCache =
+				Config.getBooleanProperty("LOAD_CONTENTTYPE_DETAILS_FROM_CACHE", true);
+		final long ts = System.currentTimeMillis();
+		final String token = "csort" + ts;
+		final List<ContentType> created = new ArrayList<>();
+
+		try {
+			// Mixed-case names interleaved across base types: exercises both the per-type grouping
+			// and the case-sensitivity mismatch.
+			created.add(newTypeForSort(BaseContentType.CONTENT, token + "Apple", token + "v1"));
+			created.add(newTypeForSort(BaseContentType.WIDGET, token + "banana", token + "v2"));
+			created.add(newTypeForSort(BaseContentType.CONTENT, token + "Cherry", token + "v3"));
+			created.add(newTypeForSort(BaseContentType.WIDGET, token + "date", token + "v4"));
+			created.add(newTypeForSort(BaseContentType.CONTENT, token + "Elderberry", token + "v5"));
+			created.add(newTypeForSort(BaseContentType.WIDGET, token + "fig", token + "v6"));
+
+			// Expected order is case-insensitive.
+			final List<String> expected = List.of(token + "Apple", token + "banana", token + "Cherry",
+					token + "date", token + "Elderberry", token + "fig");
+
+			for (final boolean loadFromCache : new boolean[]{true, false}) {
+				Config.setProperty("LOAD_CONTENTTYPE_DETAILS_FROM_CACHE", loadFromCache);
+				// Fresh instance so its LOAD_FROM_CACHE Lazy re-reads the toggled Config value.
+				final ContentTypeFactoryImpl factory = new ContentTypeFactoryImpl();
+
+				final List<String> pagedNames = new ArrayList<>();
+				final Set<String> seenInodes = new HashSet<>();
+				final int pageSize = 2;
+
+				for (int offset = 0; offset < expected.size(); offset += pageSize) {
+					final List<ContentType> page = factory.searchMultipleTypes(token,
+							List.of(BaseContentType.CONTENT, BaseContentType.WIDGET), "name",
+							pageSize, offset, null, null);
+					for (final ContentType ct : page) {
+						assertTrue("A Content Type reappeared on a later page (cache=" + loadFromCache
+								+ "): " + ct.name(), seenInodes.add(ct.inode()));
+						pagedNames.add(ct.name());
+					}
+				}
+
+				assertEquals("Multi-type results must be case-insensitively sorted and stably "
+						+ "paginated (cache=" + loadFromCache + ")", expected, pagedNames);
+			}
+		} finally {
+			Config.setProperty("LOAD_CONTENTTYPE_DETAILS_FROM_CACHE", originalLoadFromCache);
+			for (final ContentType contentType : created) {
+				ContentTypeDataGen.remove(contentType);
+			}
+		}
+	}
+
+	private ContentType newTypeForSort(final BaseContentType baseType, final String name) {
+		return newTypeForSort(baseType, name, name);
+	}
+
+	private ContentType newTypeForSort(final BaseContentType baseType, final String name,
+			final String varName) {
+		return new ContentTypeDataGen()
+				.baseContentType(baseType)
+				.name(name)
+				.velocityVarName(varName)
+				.nextPersisted();
+	}
+
+	private ContentType newTypeWithSortOrder(final BaseContentType baseType, final String name,
+			final String varName, final int sortOrder) throws Exception {
+		final ContentType created = newTypeForSort(baseType, name, varName);
+		final ContentType withSortOrder = ContentTypeBuilder.builder(created).sortOrder(sortOrder).build();
+		return APILocator.getContentTypeAPI(APILocator.systemUser()).save(withSortOrder);
+	}
+
+	private List<String> pageAllNames(final ContentTypeFactoryImpl factory, final String filter,
+			final String orderBy, final int totalExpected, final int pageSize) throws Exception {
+		final List<String> pagedNames = new ArrayList<>();
+		final Set<String> seenInodes = new HashSet<>();
+		for (int offset = 0; offset < totalExpected; offset += pageSize) {
+			final List<ContentType> page = factory.searchMultipleTypes(filter,
+					List.of(BaseContentType.CONTENT, BaseContentType.WIDGET), orderBy,
+					pageSize, offset, null, null);
+			for (final ContentType ct : page) {
+				assertTrue("A Content Type reappeared on a later page: " + ct.name(),
+						seenInodes.add(ct.inode()));
+				pagedNames.add(ct.name());
+			}
+		}
+		return pagedNames;
+	}
+
+	/**
+	 * Method to test: {@link ContentTypeFactoryImpl#searchMultipleTypes(String, java.util.Collection, String, int, int, String, java.util.List)}
+	 *
+	 * Given Scenario: Content Types whose {@code sort_order} deliberately disagrees with their name
+	 * order, paged with {@code orderby=sort_order}. {@code sort_order} is a supported endpoint sort
+	 * column that the Java page-merge comparator does not model.
+	 *
+	 * Expected Result: The paginated sequence follows {@code sort_order} (the DB ordering is
+	 * authoritative), not the name order -- i.e. the Java STEP-4 re-sort does not silently fall back
+	 * to name. Verified in both cache and non-cache modes.
+	 */
+	@Test
+	public void test_searchMultipleTypes_orderBySortOrder_isNotReorderedByName() throws Exception {
+		final boolean originalLoadFromCache =
+				Config.getBooleanProperty("LOAD_CONTENTTYPE_DETAILS_FROM_CACHE", true);
+		final long ts = System.currentTimeMillis();
+		final String token = "sortord" + ts;
+		final List<ContentType> created = new ArrayList<>();
+
+		try {
+			// Name order is Alpha < Bravo < Charlie < Delta; sort_order is the reverse.
+			created.add(newTypeWithSortOrder(BaseContentType.CONTENT, token + "Alpha", token + "so1", 40));
+			created.add(newTypeWithSortOrder(BaseContentType.WIDGET, token + "Bravo", token + "so2", 30));
+			created.add(newTypeWithSortOrder(BaseContentType.CONTENT, token + "Charlie", token + "so3", 20));
+			created.add(newTypeWithSortOrder(BaseContentType.WIDGET, token + "Delta", token + "so4", 10));
+
+			// Ascending sort_order -> Delta(10), Charlie(20), Bravo(30), Alpha(40).
+			final List<String> expected = List.of(token + "Delta", token + "Charlie",
+					token + "Bravo", token + "Alpha");
+
+			for (final boolean loadFromCache : new boolean[]{true, false}) {
+				Config.setProperty("LOAD_CONTENTTYPE_DETAILS_FROM_CACHE", loadFromCache);
+				final ContentTypeFactoryImpl factory = new ContentTypeFactoryImpl();
+				final List<String> pagedNames = pageAllNames(factory, token, "sort_order", expected.size(), 2);
+				assertEquals("orderby=sort_order must follow sort_order, not name (cache="
+						+ loadFromCache + ")", expected, pagedNames);
+			}
+		} finally {
+			Config.setProperty("LOAD_CONTENTTYPE_DETAILS_FROM_CACHE", originalLoadFromCache);
+			for (final ContentType contentType : created) {
+				ContentTypeDataGen.remove(contentType);
+			}
+		}
+	}
+
+	/**
+	 * Method to test: {@link ContentTypeFactoryImpl#searchMultipleTypes(String, java.util.Collection, String, int, int, String, java.util.List)}
+	 *
+	 * Given Scenario: The descending shorthand {@code orderby=-name}, which
+	 * {@link com.dotmarketing.common.util.SQLUtil#sanitizeSortBy} emits verbatim as {@code -name}.
+	 *
+	 * Expected Result: No error is thrown and results are ordered descending by name (the leading
+	 * {@code -} is mapped to {@code desc}). Verified in both cache and non-cache modes.
+	 */
+	@Test
+	public void test_searchMultipleTypes_orderByDescendingShorthand() throws Exception {
+		final boolean originalLoadFromCache =
+				Config.getBooleanProperty("LOAD_CONTENTTYPE_DETAILS_FROM_CACHE", true);
+		final long ts = System.currentTimeMillis();
+		final String token = "descsort" + ts;
+		final List<ContentType> created = new ArrayList<>();
+
+		try {
+			created.add(newTypeForSort(BaseContentType.CONTENT, token + "a"));
+			created.add(newTypeForSort(BaseContentType.WIDGET, token + "b"));
+			created.add(newTypeForSort(BaseContentType.CONTENT, token + "c"));
+
+			// Descending name order.
+			final List<String> expected = List.of(token + "c", token + "b", token + "a");
+
+			for (final boolean loadFromCache : new boolean[]{true, false}) {
+				Config.setProperty("LOAD_CONTENTTYPE_DETAILS_FROM_CACHE", loadFromCache);
+				final ContentTypeFactoryImpl factory = new ContentTypeFactoryImpl();
+				final List<String> pagedNames = pageAllNames(factory, token, "-name", expected.size(), 2);
+				assertEquals("orderby=-name must sort descending without error (cache="
+						+ loadFromCache + ")", expected, pagedNames);
+			}
+		} finally {
+			Config.setProperty("LOAD_CONTENTTYPE_DETAILS_FROM_CACHE", originalLoadFromCache);
+			for (final ContentType contentType : created) {
+				ContentTypeDataGen.remove(contentType);
+			}
+		}
+	}
+
+	/**
+	 * Method to test: {@link ContentTypeFactoryImpl#searchMultipleTypes(String, java.util.Collection, String, int, int, String, java.util.List)}
+	 *
+	 * Given Scenario: A whitelisted {@code orderby} value that is NOT a column projected by the
+	 * UNION subselect (e.g. {@code title}). Pre-fix this produced invalid SQL and a
+	 * {@link DotDataException} in cache mode (the default).
+	 *
+	 * Expected Result: No error is thrown; the query falls back to the default name ordering and
+	 * still returns the matching Content Types. Verified in both cache and non-cache modes.
+	 */
+	@Test
+	public void test_searchMultipleTypes_orderByUnprojectedColumn_fallsBackWithoutError() throws Exception {
+		final boolean originalLoadFromCache =
+				Config.getBooleanProperty("LOAD_CONTENTTYPE_DETAILS_FROM_CACHE", true);
+		final long ts = System.currentTimeMillis();
+		final String token = "titleord" + ts;
+		final List<ContentType> created = new ArrayList<>();
+
+		try {
+			created.add(newTypeForSort(BaseContentType.CONTENT, token + "a"));
+			created.add(newTypeForSort(BaseContentType.WIDGET, token + "b"));
+			created.add(newTypeForSort(BaseContentType.CONTENT, token + "c"));
+
+			// 'title' is whitelisted by sanitizeSortBy but not a structure column -> must fall back.
+			final List<String> expected = List.of(token + "a", token + "b", token + "c");
+
+			for (final boolean loadFromCache : new boolean[]{true, false}) {
+				Config.setProperty("LOAD_CONTENTTYPE_DETAILS_FROM_CACHE", loadFromCache);
+				final ContentTypeFactoryImpl factory = new ContentTypeFactoryImpl();
+				final List<String> pagedNames = pageAllNames(factory, token, "title", expected.size(), 2);
+				// Fallback is the default name ordering; the key assertion is that it does not throw.
+				assertEquals("Unprojected orderby must fall back to name without error (cache="
+						+ loadFromCache + ")", expected, pagedNames);
+			}
+		} finally {
+			Config.setProperty("LOAD_CONTENTTYPE_DETAILS_FROM_CACHE", originalLoadFromCache);
+			for (final ContentType contentType : created) {
+				ContentTypeDataGen.remove(contentType);
+			}
+		}
 	}
 
 }

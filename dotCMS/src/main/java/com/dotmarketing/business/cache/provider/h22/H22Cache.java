@@ -11,6 +11,7 @@ import com.dotmarketing.util.Logger;
 import com.dotmarketing.util.UtilMethods;
 import com.github.benmanes.caffeine.cache.Cache;
 import com.github.benmanes.caffeine.cache.Caffeine;
+import com.google.common.util.concurrent.ThreadFactoryBuilder;
 import com.zaxxer.hikari.pool.HikariPool.PoolInitializationException;
 import io.vavr.control.Try;
 import java.io.BufferedInputStream;
@@ -29,17 +30,18 @@ import java.sql.ResultSet;
 import java.sql.SQLException;
 import java.sql.Statement;
 import java.util.Arrays;
+import java.util.HashMap;
 import java.util.HashSet;
+import java.util.Map;
 import java.util.Optional;
 import java.util.Set;
 import java.util.concurrent.ExecutorService;
-import java.util.concurrent.Executors;
-import java.util.concurrent.RejectedExecutionException;
+import java.util.concurrent.LinkedBlockingQueue;
 import java.util.concurrent.Semaphore;
 import java.util.concurrent.ThreadFactory;
+import java.util.concurrent.ThreadPoolExecutor;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicBoolean;
-import java.util.concurrent.atomic.AtomicInteger;
 import org.apache.commons.io.comparator.LastModifiedFileComparator;
 import org.apache.commons.io.filefilter.DirectoryFileFilter;
 
@@ -53,13 +55,8 @@ public class H22Cache extends CacheProvider {
     final boolean shouldAsync=Config.getBooleanProperty("cache_h22_async", true);
 
 
-    // Async cache commits run on virtual threads: they block cheaply on JDBC/disk I/O instead of
-    // pinning a small pool of platform threads. numberOfAsyncThreads now sizes a Semaphore that caps
-    // how many commits hit the H2/Hikari pool concurrently (embedded H2 writes don't scale linearly),
-    // while inFlightTasks tracks the total async backlog that isAllocationWithinTolerance() reads.
-    final ThreadFactory namedThreadFactory = Thread.ofVirtual().name("H22-ASYNC-COMMIT-", 0).factory();
-    private final Semaphore dbWorkPermits = new Semaphore(Math.max(1, numberOfAsyncThreads));
-    private final AtomicInteger inFlightTasks = new AtomicInteger(0);
+    final ThreadFactory namedThreadFactory =  new ThreadFactoryBuilder().setDaemon(true).setNameFormat("H22-ASYNC-COMMIT-%d").build();
+    final private LinkedBlockingQueue<Runnable> asyncTaskQueue = new LinkedBlockingQueue<>();
     private ExecutorService executorService;
 
 
@@ -120,10 +117,16 @@ public class H22Cache extends CacheProvider {
 
 
     private ExecutorService spawnNewThreadPool() {
-        // One virtual thread per submitted commit. Backpressure is handled up-front by shouldAsync()
-        // (which falls back to running the commit synchronously on the caller), and dbWorkPermits caps
-        // how many of these virtual threads touch the H2/Hikari pool at the same time.
-        return Executors.newThreadPerTaskExecutor(namedThreadFactory);
+
+        if (Config.getBooleanProperty("cache.h22.async.caller.runs.policy", true)) {
+            return new ThreadPoolExecutor(numberOfAsyncThreads, numberOfAsyncThreads, 10,
+                    TimeUnit.SECONDS, asyncTaskQueue, namedThreadFactory, new ThreadPoolExecutor.CallerRunsPolicy()
+            );
+        }
+
+        return new ThreadPoolExecutor(numberOfAsyncThreads, numberOfAsyncThreads, 10,
+                TimeUnit.SECONDS, asyncTaskQueue, namedThreadFactory
+        );
     }
 
 
@@ -182,43 +185,15 @@ public class H22Cache extends CacheProvider {
 
 
     void putAsync(final Fqn fqn, final Object content) {
-        submitAsync(() -> {
+
+        executorService.submit(()-> {
             try {
                 // Add the given content to the group and for a given key
                 doUpsert(fqn, (Serializable) content);
             } catch (Exception e) {
                 handleError(e, fqn);
             }
-        });
-    }
-
-    /**
-     * Submits a cache commit to run on a virtual thread. The {@link #inFlightTasks} counter is bumped
-     * before submission and cleared in a {@code finally} so {@link #isAllocationWithinTolerance()} sees
-     * the real backlog, and the task acquires a {@link #dbWorkPermits} permit so only a bounded number
-     * of commits hit the H2/Hikari pool at once.
-     */
-    private void submitAsync(final Runnable dbTask) {
-        inFlightTasks.incrementAndGet();
-        try {
-            executorService.submit(() -> {
-                try {
-                    dbWorkPermits.acquire();
-                    try {
-                        dbTask.run();
-                    } finally {
-                        dbWorkPermits.release();
-                    }
-                } catch (InterruptedException e) {
-                    Thread.currentThread().interrupt();
-                } finally {
-                    inFlightTasks.decrementAndGet();
-                }
-            });
-        } catch (RejectedExecutionException e) {
-            // Executor is shutting down; keep the counter balanced.
-            inFlightTasks.decrementAndGet();
-        }
+         });
     }
 	
 	
@@ -318,7 +293,7 @@ public class H22Cache extends CacheProvider {
 	 * @return
 	 */
 	boolean isAllocationWithinTolerance() {
-		final int size = inFlightTasks.get();
+		final int size = asyncTaskQueue.size();
 		final float allocation = (float) size / (float) asyncTaskQueueSize;
 		Logger.debug(H22Cache.class,
 				() -> " size is " + size + ", allocation is " + allocation + ", tolerance is :"
@@ -336,7 +311,8 @@ public class H22Cache extends CacheProvider {
 	}
 
     void removeAsync(final Fqn fqn) {
-        submitAsync(() -> {
+
+        executorService.submit(()-> {
             try {
                 // Invalidates from Cache a key from a given group
                 doDelete(fqn);
@@ -376,7 +352,7 @@ public class H22Cache extends CacheProvider {
 	@Override
 	public void removeAll() {
 
-		Logger.info(this, "Start Full Cache Flush in h22");
+		Logger.debug(this, "Start Full Cache Flush in h22");
 		long start = System.nanoTime();
 		int failedThreshold = Config.getIntProperty("cache.h22.rebuild.on.removeAll.failure.threshhold", 1);
 		failedThreshold = (failedThreshold<1) ? 1: failedThreshold;
@@ -436,27 +412,40 @@ public class H22Cache extends CacheProvider {
 		return groups;
 	}
 
+    /**
+     * Reports current row counts and write-weighted serialized sizes since initialization or the
+     * last full cache flush, not heap usage. One grouped query per table discovers and counts
+     * regions together. Samples are approximate while writes are in progress.
+     */
     @Override
     public CacheProviderStats getStats() {
         CacheStats providerStats = new CacheStats();
         CacheProviderStats ret = new CacheProviderStats(providerStats,getName());
-        Set<String> currentGroups = new HashSet<>();
-        currentGroups.addAll(getGroups());
+        final Map<String, Long> counts;
+        try {
+            counts = getGroupCounts();
+        } catch (SQLException exception) {
+            Logger.warn(this, "Unable to collect H22 region counts", exception);
+            ret.markUnavailable();
+            return ret;
+        }
 
-        
-        for (String group : currentGroups) {
+        for (final String group : counts.keySet()) {
             H22GroupStats groupStats = stats.group(group);
-            long perObject = (groupStats.writes==0) ? 0 : groupStats.totalSize/groupStats.writes;
+            final long bytesWritten = groupStats.totalSize.sum();
+            final long writes = groupStats.writes.sum();
+            final long perObject = writes == 0 ? 0 : bytesWritten / writes;
             CacheStats stats = new CacheStats();
             stats.addStat(CacheStats.REGION, group);
-            stats.addStat(CacheStats.REGION_MEM_TOTAL_PRETTY, UtilMethods.prettyByteify(groupStats.totalSize ));
-            stats.addStat(CacheStats.REGION_MEM_PER_OBJECT, UtilMethods.prettyByteify(perObject ));
+            stats.addStat(CacheStats.REGION_BYTES_WRITTEN, UtilMethods.prettyByteify(bytesWritten));
+            stats.addStat(CacheStats.REGION_AVG_SERIALIZED_SIZE, UtilMethods.prettyByteify(perObject));
+            // Legacy REST aliases: these are serialized write statistics, not resident memory.
+            stats.addStat(CacheStats.REGION_MEM_TOTAL_PRETTY,
+                    stats.getStatValue(CacheStats.REGION_BYTES_WRITTEN));
+            stats.addStat(CacheStats.REGION_MEM_PER_OBJECT,
+                    stats.getStatValue(CacheStats.REGION_AVG_SERIALIZED_SIZE));
             
-            try {
-              stats.addStat(CacheStats.REGION_SIZE,  _getGroupCount(group));
-            } catch (SQLException e) {
-                Logger.warn(this, "can't get h22 group data for: " + group, e);
-            }
+            stats.addStat(CacheStats.REGION_SIZE, counts.get(group));
             ret.addStatRecord(stats);
         }
         return ret;
@@ -618,6 +607,7 @@ public class H22Cache extends CacheProvider {
 		return Optional.empty();
 	}
 
+	/** Writes a serialized value and accounts its byte length after successful SQL execution. */
 	private boolean doUpsert(final Fqn fqn, final Serializable obj) throws Exception {
 		long start = System.nanoTime();
 		long bytes = 0;
@@ -649,8 +639,7 @@ public class H22Cache extends CacheProvider {
     
     			worked = upsertStmt.execute();
 		    }
-			stats.group(fqn.group).writes++;
-			stats.group(fqn.group).writeSize(bytes * 8);
+			stats.group(fqn.group).writeSize(bytes);
 			stats.group(fqn.group).writeTime(System.nanoTime() - start);
 			DONT_CACHE_ME.invalidate(fqn.id);
 		}
@@ -775,12 +764,12 @@ public class H22Cache extends CacheProvider {
 
 	private void handleError(final Exception ex, final Fqn fqn) {
         if (ex.getCause() != null && ex.getCause() instanceof java.lang.InterruptedException) {
-            Logger.debug(this.getClass(), ex.getMessage() + ": cache shutting down, ignoring", ex);
+            Logger.debug(this.getClass(), ex, () -> ex.getMessage() + ": cache shutting down, ignoring");
             return;
         }
 	    DONT_CACHE_ME.put(fqn.id, fqn.toString());
 		// debug all errors
-		Logger.debug(this.getClass(), ex.getMessage() + " on " + fqn, ex);
+		Logger.debug(this.getClass(), ex, () -> ex.getMessage() + " on " + fqn);
 		int db = db(fqn);
 		if (lastLog + limitErrorLogMillis < System.currentTimeMillis()) {
 			lastLog = System.currentTimeMillis();
@@ -797,31 +786,31 @@ public class H22Cache extends CacheProvider {
 
 	}
 
-	private String _getGroupCount(String groupName) throws SQLException {
-		Fqn fqn = new Fqn(groupName);
-		long ret = 0;
-		for (int db = 0; db < numberOfDbs; db++) {
-			Optional<Connection> opt = createConnection(true, db);
-			if (opt.isEmpty()) {
-				continue;
-			}
-			Connection c = opt.get();
-			for (int table = 0; table < numberOfTablesPerDb; table++) {
-				PreparedStatement stmt = c.prepareStatement("select count(*) from " + TABLE_PREFIX + table + " where cache_group = ?");
-				stmt.setString(1, fqn.group);
-				ResultSet rs = stmt.executeQuery();
-				if (rs != null) {
-					while (rs.next()) {
-						ret = ret + rs.getInt(1);
-					}
-					rs.close();
-					stmt.close();
-				}
-			}
-			c.close();
-		}
-		return Long.valueOf(ret).toString();
-	}
+    /** Discovers and sums all region row counts across shards without a query per region. */
+    private Map<String, Long> getGroupCounts() throws SQLException {
+        final Map<String, Long> counts = new HashMap<>();
+        for (int db = 0; db < numberOfDbs; db++) {
+            final Optional<Connection> connection = createConnection(true, db);
+            if (connection.isEmpty()) {
+                throw new SQLException("H22 shard connection unavailable");
+            }
+            try (Connection current = connection.get()) {
+                for (int table = 0; table < numberOfTablesPerDb; table++) {
+                    try (PreparedStatement statement = current.prepareStatement(
+                            "select cache_group, count(*) from " + TABLE_PREFIX + table + " group by cache_group"); // nosemgrep: gitlab.find_sec_bugs.CUSTOM_INJECTION-2 -- hardcoded prefix and bounded integer table index, no user input
+                            ResultSet rows = statement.executeQuery()) {
+                        while (rows.next()) {
+                            final String group = rows.getString(1);
+                            if (UtilMethods.isSet(group)) {
+                                counts.merge(group, rows.getLong(2), Long::sum);
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        return counts;
+    }
 
 	private int db(Fqn fqn) {
 		int hash = Math.abs(fqn.id.hashCode());

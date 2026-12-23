@@ -4,20 +4,23 @@ import com.dotcms.analytics.track.collectors.Collector;
 import com.dotcms.analytics.track.collectors.EventSource;
 import com.dotcms.analytics.track.collectors.EventType;
 import com.dotcms.exception.ExceptionUtil;
+import com.dotcms.experiments.business.ExperimentsAPI;
 import com.dotcms.jitsu.EventLogSubmitter;
 import com.dotcms.jitsu.ValidAnalyticsEventPayload;
 import com.dotcms.jitsu.ValidAnalyticsEventPayloadAttributes;
 import com.dotcms.jitsu.validators.AnalyticsValidator;
 import com.dotcms.jitsu.validators.AnalyticsValidatorUtil;
-import com.dotcms.jitsu.validators.SiteAuthValidator;
+import com.dotcms.rest.api.v1.analytics.event.EventAnalyticsProxyHelper;
 import com.dotcms.security.apps.AppSecrets;
 import com.dotcms.security.apps.Secret;
+import com.dotcms.security.apps.SecretsStoreUnreadableException;
 import com.dotmarketing.beans.Host;
 import com.dotmarketing.business.APILocator;
 import com.dotmarketing.business.web.WebAPILocator;
 import com.dotmarketing.exception.DotDataException;
+import com.dotmarketing.exception.DotRuntimeException;
 import com.dotmarketing.exception.DotSecurityException;
-import com.dotmarketing.portlets.contentlet.business.HostAPI;
+import com.dotmarketing.portlets.contentlet.business.HostAPI.SiteFallback;
 import com.dotmarketing.util.*;
 import com.dotmarketing.util.json.JSONArray;
 import com.dotmarketing.util.json.JSONObject;
@@ -28,12 +31,13 @@ import io.vavr.Lazy;
 
 import javax.servlet.http.HttpServletRequest;
 import java.io.Serializable;
+import java.net.URI;
+import java.net.URISyntaxException;
 import java.util.*;
 import java.util.stream.Collectors;
 
 import static com.dotcms.jitsu.ValidAnalyticsEventPayloadAttributes.*;
 import static com.dotcms.jitsu.validators.ValidationErrorCode.INVALID_SITE_AUTH;
-import static com.dotmarketing.util.Constants.DONT_RESPECT_FRONT_END_ROLES;
 
 /**
  * This utility class provides different methods for interacting with Content Analytics features.
@@ -43,7 +47,12 @@ import static com.dotmarketing.util.Constants.DONT_RESPECT_FRONT_END_ROLES;
  */
 public class ContentAnalyticsUtil {
 
-    private static final Lazy<String> SITE_KEY_FORMAT = Lazy.of(() -> Config.getStringProperty("CONTENT_ANALYTICS_SITE_KEY_FORMAT", "DOT.%s.%s"));
+    private static final int MAX_PORT = 65535;
+    private static final String FALLBACK_TO_DEFAULT_SITE = "CONTENT_ANALYTICS_FALLBACK_TO_DEFAULT_SITE";
+
+    // The second format argument is random; do not encode the site ID by default.
+    private static final Lazy<String> SITE_KEY_FORMAT = Lazy.of(() ->
+            Config.getStringProperty("CONTENT_ANALYTICS_SITE_KEY_FORMAT", "%2$s"));
 
     private static final AnalyticsValidatorUtil analyticsValidatorUtil =  AnalyticsValidatorUtil.INSTANCE;
 
@@ -51,8 +60,24 @@ public class ContentAnalyticsUtil {
 
     public static final String CONTENT_ANALYTICS_APP_KEY = "dotContentAnalytics-config";
 
+    /** App-secret key under which the site authentication token is stored. */
+    public static final String SITE_AUTH_KEY = "siteAuth";
+
     /** App-secret key under which the HMAC bearer token minted by the save flow is stored. */
     public static final String BEARER_TOKEN_KEY = "bearerToken";
+
+    /**
+     * App-secret key under which the comma-separated list of extra query parameter names to keep
+     * in page URLs is stored. See {@link com.dotcms.rest.api.v1.analytics.event.UrlParamFilter}.
+     */
+    public static final String ALLOWED_URL_PARAMS_KEY = "allowedUrlParams";
+
+    /**
+     * App-secret key under which the site's choice to filter query parameters out of page URLs is
+     * stored. Filtering applies unless this is explicitly {@code false}. See
+     * {@link com.dotcms.rest.api.v1.analytics.event.UrlParamFilter}.
+     */
+    public static final String FILTER_URL_PARAMS_KEY = "filterUrlParams";
 
     /**
      * Persists a user-defined event to the Content Analytics system. Several validation criteria
@@ -201,13 +226,9 @@ public class ContentAnalyticsUtil {
     }
 
     /**
-     * Generates the encrypted site key that will be used by JavaScript code in HTML Pages to send
-     * Analytics Events to our infrastructure. This allows us to provide customers with a secure
-     * token that must be passed down to our REST Endpoint in order to varify that the request is
-     * coming from a valid source.
-     * <p>The {@code DOT_CONTENT_ANALYTICS_SITE_KEY_FORMAT} environment variable allows you to
-     * customize the format of the generated site key, if required.By default, it requires both the
-     * Site ID, and the generated random Site Key.</p>
+     * Generates a Site Auth key for analytics event ingestion. The default contains only the
+     * random key. An explicit {@code DOT_CONTENT_ANALYTICS_SITE_KEY_FORMAT} can use the site ID
+     * as its first format argument and the random key as its second.
      *
      * @param siteId The Identifier of the Site that the Content Analytics configuration belongs
      *               to.
@@ -219,36 +240,94 @@ public class ContentAnalyticsUtil {
     }
 
     /**
-     * Determines the Site that the Event is being sent to. This method looks for the current Site
-     * in the HTTP Request object.
+     * Resolves the event owner by name or alias before validating its Tag ID.
+     * The default site is eligible only for a valid, unmatched hostname and explicit opt-in.
      *
-     * @param request The current instance of the {@link HttpServletRequest}.
-     *
-     * @return The Site that the Event is being sent to.
+     * @param request the incoming analytics request
+     * @return the site to use for both validation and attribution
+     * @throws AnalyticsValidator.AnalyticsValidationException if the source cannot be resolved
      */
-    public static Host getSiteFromRequest(final HttpServletRequest request) throws AnalyticsValidator.AnalyticsValidationException {
-        final Optional<String> siteFromRequestOpt = getSiteNameOrAlias(request);
-        if (siteFromRequestOpt.isEmpty()) {
-            throw new AnalyticsValidator.AnalyticsValidationException("Site could not be retrieved from Origin or Referer HTTP Headers",
-                    INVALID_SITE_AUTH);
-        }
-        final HostAPI hostAPI = APILocator.getHostAPI();
+    public static Host getSiteFromRequest(final HttpServletRequest request)
+            throws AnalyticsValidator.AnalyticsValidationException {
+        final String hostname = getSiteNameOrAlias(request).orElseThrow(() ->
+                new AnalyticsValidator.AnalyticsValidationException(
+                        "Site could not be retrieved from Origin or Referer HTTP Headers", INVALID_SITE_AUTH));
+        final SiteFallback fallback = Config.getBooleanProperty(FALLBACK_TO_DEFAULT_SITE, false)
+                ? SiteFallback.DEFAULT_SITE : SiteFallback.NONE;
         try {
-            Host currentSite = hostAPI.findByName(siteFromRequestOpt.get(), APILocator.systemUser(), DONT_RESPECT_FRONT_END_ROLES);
-            if (null == currentSite) {
-                currentSite = hostAPI.findByAlias(siteFromRequestOpt.get(), APILocator.systemUser(), DONT_RESPECT_FRONT_END_ROLES);
-                if (null == currentSite) {
-                    throw new AnalyticsValidator.AnalyticsValidationException(String.format("Site with name/alias '%s' was not found",
-                            siteFromRequestOpt.get()), INVALID_SITE_AUTH);
-                }
-            }
-            return currentSite;
+            return APILocator.getHostAPI().resolveExistingSite(hostname, APILocator.systemUser(), fallback)
+                    .orElseThrow(() -> new AnalyticsValidator.AnalyticsValidationException(
+                            String.format("Site with name/alias '%s' was not found", hostname), INVALID_SITE_AUTH));
         } catch (final DotDataException | DotSecurityException e) {
-            final String errorMsg = String.format("Failed to retrieve Site with name/alias '%s': %s",
-                    siteFromRequestOpt.get(), ExceptionUtil.getErrorMessage(e));
-            Logger.error(SiteAuthValidator.class, errorMsg, e);
-            throw new AnalyticsValidator.AnalyticsValidationException(errorMsg, INVALID_SITE_AUTH);
+            Logger.error(ContentAnalyticsUtil.class, "Failed to resolve the analytics site", e);
+            throw new AnalyticsValidator.AnalyticsValidationException(
+                    "Failed to resolve the analytics site", INVALID_SITE_AUTH);
         }
+    }
+
+    /**
+     * Returns {@code true} when the Content Analytics app is configured for the given site —
+     * meaning the secrets map is non-empty <em>and</em> both {@code siteAuth} and
+     * {@code bearerToken} secrets are present and non-blank.
+     *
+     * <p>A non-empty map with blank secret values is not a usable configuration; this check is
+     * therefore stricter than a simple {@code !secrets.isEmpty()}, matching what the health check
+     * already verifies. All gate call sites must use this method rather than repeating the raw
+     * secrets check inline.
+     *
+     * @param host the site to evaluate
+     * @return {@code true} if the app is configured with usable credentials; {@code false} otherwise
+     */
+    public static boolean isAppConfigured(final Host host) {
+        return hasUsableCredentials(getAppSecrets(host));
+    }
+
+    /**
+     * Returns {@code true} when both {@code siteAuth} and {@code bearerToken} are present and
+     * non-blank in the given secrets map. Single source of truth used by
+     * {@link #isAppConfigured(Host)} and {@link #resolveAnalyticsHealth(Host)}.
+     */
+    private static boolean hasUsableCredentials(final Map<String, Secret> secrets) {
+        if (secrets.isEmpty()) {
+            return false;
+        }
+        final Secret siteAuth = secrets.get(SITE_AUTH_KEY);
+        final Secret bearerToken = secrets.get(BEARER_TOKEN_KEY);
+        return siteAuth != null && UtilMethods.isSet(siteAuth.getString())
+                && bearerToken != null && UtilMethods.isSet(bearerToken.getString());
+    }
+
+    /**
+     * Evaluates the health of the Content Analytics backend for the given site.
+     *
+     * <p>The three-state result mirrors what {@code ExperimentsResource.healthcheck()} returns on
+     * the CAEM path. Extracting it here gives a single, reusable implementation used by both the
+     * experiments health endpoint and the new analytics health endpoint.
+     *
+     * <ul>
+     *   <li>{@link com.dotcms.experiments.business.ExperimentsAPI.Health#NOT_CONFIGURED} — the
+     *       secrets map is empty (App not installed for this site).
+     *   <li>{@link com.dotcms.experiments.business.ExperimentsAPI.Health#CONFIGURATION_ERROR} —
+     *       secrets present but credentials are blank, or the upstream health check fails.
+     *   <li>{@link com.dotcms.experiments.business.ExperimentsAPI.Health#OK} — credentials are
+     *       non-blank and the upstream health check passes.
+     * </ul>
+     *
+     * @param host the site to evaluate
+     * @return the resolved {@link com.dotcms.experiments.business.ExperimentsAPI.Health} state
+     */
+    public static ExperimentsAPI.Health resolveAnalyticsHealth(
+            final Host host) {
+        final Map<String, Secret> secrets = getAppSecrets(host);
+        if (secrets.isEmpty()) {
+            return ExperimentsAPI.Health.NOT_CONFIGURED;
+        }
+        if (!hasUsableCredentials(secrets)) {
+            return ExperimentsAPI.Health.CONFIGURATION_ERROR;
+        }
+        return EventAnalyticsProxyHelper.healthCheck()
+                ? ExperimentsAPI.Health.OK
+                : ExperimentsAPI.Health.CONFIGURATION_ERROR;
     }
 
     /**
@@ -266,6 +345,21 @@ public class ContentAnalyticsUtil {
         } catch (final DotDataException | DotSecurityException e) {
             Logger.error(ContentAnalyticsUtil.class,
                     "Error retrieving app secrets for site: " + currentSite.getIdentifier(), e);
+            return Collections.emptyMap();
+        } catch (final DotRuntimeException e) {
+            // An unreadable App secrets store raises since issue #36724, where it previously wiped
+            // itself and returned nothing. This method must keep degrading: it feeds
+            // EventAnalyticsProxyHelper.buildAuthHeader(), which is called outside proxy()'s try
+            // block, so propagating here turns every analytics proxy/ingest request into a 500.
+            // The exception arrives wrapped as a plain DotRuntimeException -- SecretCachedKeyStoreImpl
+            // and friends re-wrap it -- so recognise it through the cause chain, and let every other
+            // runtime failure (DB, cache) keep propagating rather than masquerading as "no secrets".
+            if (!ExceptionUtil.causedBy(e, SecretsStoreUnreadableException.class)) {
+                throw e;
+            }
+            Logger.debug(ContentAnalyticsUtil.class, () -> String.format(
+                    "App secrets store is unreadable; treating Content Analytics as unconfigured for site '%s'",
+                    currentSite.getIdentifier()));
             return Collections.emptyMap();
         }
     }
@@ -307,6 +401,16 @@ public class ContentAnalyticsUtil {
             Logger.error(ContentAnalyticsUtil.class,
                     "Error retrieving site key from app secrets for site: " + currentSite.getIdentifier(), e);
             return Optional.empty();
+        } catch (final DotRuntimeException e) {
+            // Same reasoning as getAppSecrets() above: degrade on an unreadable store (see #36724),
+            // propagate anything else.
+            if (!ExceptionUtil.causedBy(e, SecretsStoreUnreadableException.class)) {
+                throw e;
+            }
+            Logger.debug(ContentAnalyticsUtil.class, () -> String.format(
+                    "App secrets store is unreadable; no Content Analytics site key available for site '%s'",
+                    currentSite.getIdentifier()));
+            return Optional.empty();
         }
     }
 
@@ -347,31 +451,29 @@ public class ContentAnalyticsUtil {
     }
 
     /**
-     * Extracts the site alias (domain) from the HTTP request.
-     * First tries to get it from the Origin header, then falls back to the Referer header.
-     * If a URL is found, it extracts just the host/domain part.
-     *
-     * @param request The HTTP request to extract the site alias from
-     * @return The extracted site alias (domain) or null if not found
+     * Extracts an HTTP(S) hostname. Only an absent Origin permits a Referer with a page path.
+     * A malformed source must never qualify for the default site.
      */
     private static Optional<String> getSiteNameOrAlias(final HttpServletRequest request) {
-        String siteUrl = request.getHeader(HttpHeaders.ORIGIN);
-        if (UtilMethods.isNotSet(siteUrl)) {
-            siteUrl = request.getHeader(HttpHeaders.REFERER);
+        final String origin = request.getHeader(HttpHeaders.ORIGIN);
+        final String source = origin != null ? origin : request.getHeader(HttpHeaders.REFERER);
+        if (source == null) {
+            return Optional.empty();
         }
-        // If we have a URL, extract just the host/domain part
-        if (UtilMethods.isSet(siteUrl)) {
-            try {
-                final URLUtils.ParsedURL parsedUrl = URLUtils.parseURL(siteUrl);
-                if (parsedUrl != null && UtilMethods.isSet(parsedUrl.getHost())) {
-                    return Optional.of(parsedUrl.getHost());
-                }
-                Logger.debug(SiteAuthValidator.class, String.format("Site Name or Alias could not be retrieved from '%s'", siteUrl));
-            } catch (final IllegalArgumentException e) {
-                Logger.warn(SiteAuthValidator.class, String.format("Site Alias could not be retrieved from HTTP Request: " +
-                        "%s", ExceptionUtil.getErrorMessage(e)));
+
+        try {
+            final URI uri = new URI(source);
+            if (uri.getHost() == null || uri.getRawUserInfo() != null || uri.getRawFragment() != null
+                    || !("https".equalsIgnoreCase(uri.getScheme()) || "http".equalsIgnoreCase(uri.getScheme()))
+                    || uri.getRawAuthority().endsWith(":") || uri.getPort() > MAX_PORT) {
+                return Optional.empty();
             }
+            if (origin != null && (!uri.getRawPath().isEmpty() || uri.getRawQuery() != null)) {
+                return Optional.empty();
+            }
+            return Optional.of(uri.getHost());
+        } catch (final URISyntaxException e) {
+            return Optional.empty();
         }
-        return Optional.empty();
     }
 }

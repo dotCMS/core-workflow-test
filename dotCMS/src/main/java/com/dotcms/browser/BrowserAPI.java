@@ -250,37 +250,71 @@ public interface BrowserAPI {
 
 
     /**
-     * Retrieves a paginated collection of contentlets that reside under the specified parent
+     * Retrieves a paginated collection of the assets that reside under the specified parent
      * ({@code browserQuery.directParent}).
      * <p>
-     * Key differences compared to other retrieval methods:
+     * Three sources may contribute to a page — folders, menu links and contentlets — each gated
+     * by its own flag ({@code showFolders}, {@code showLinks}, {@code showContent}) and each
+     * paged by its own independent cursor:
      * <ul>
-     *   <li>This method applies pagination at the database level using
-     *       {@code browserQuery.offset} and {@code browserQuery.maxResults}
-     *       to fetch only the requested slice of contentlets.</li>
-     *   <li>Folders are <b>not</b> paginated by this method. They are returned in full
-     *       when {@code browserQuery.showFolders} is enabled.</li>
-     *   <li>Other retrieval methods may combine multiple asset types (contentlets, folders, links)
-     *       into a single list and then apply pagination at the aggregate level.
-     *       In contrast, this method paginates only contentlets from the database.</li>
+     *   <li>Folders and links are read in full from the database and sliced in memory by
+     *       {@code folderCursor} / {@code linkCursor}. Both are strictly the direct children of
+     *       the parent.</li>
+     *   <li>Contentlets are paged at the database level from {@code contentCursor}, and may be
+     *       gathered recursively when {@code skipFolder} is enabled.</li>
+     *   <li>The three sources consume {@code maxResults} in that order, so a page is filled with
+     *       folders first, then links, then contentlets.</li>
      * </ul>
      * <p>
-     * When implementing pagination:
-     * <ul>
-     *   <li>Enable {@code browserQuery.showFolders} to render folders before paginated contentlets.</li>
-     *   <li>Pagination will then continue over contentlets only.</li>
-     * </ul>
+     * When implementing pagination, feed each {@code next*Cursor} from the response back as the
+     * matching {@code *Cursor} on the following request and keep {@code offset} at 0. Once a
+     * source reports {@code hasMore* == false} its flag can be switched off to skip that query
+     * entirely. See {@link com.dotcms.browser.BrowserAPIImpl.PaginatedContents} for the full
+     * contract.
      *
      * @param browserQuery the query parameters defining parent, pagination, and flags for which
      *                     elements (content, folders, links) to include
-     * @return a {@code Map<String, Object>} containing the retrieved contentlets and, if requested,
-     * quested, folders and/or links
+     * @return a {@link com.dotcms.browser.BrowserAPIImpl.PaginatedContents} holding this page's
+     * merged, sorted list plus the per-source counts and cursors
      * @throws DotSecurityException if the user does not have permission to access the parent or
      *                              contents
      * @throws DotDataException     if a data retrieval error occurs at the database level
      */
     PaginatedContents getPaginatedContents(final BrowserQuery browserQuery)
             throws DotSecurityException, DotDataException;
+
+    /**
+     * Returns every contentlet row a Content Drive export of this query writes: the working
+     * version of each contentlet in each language the listing would show, readable by the query's
+     * user, at most one row per identifier and language, ordered by identifier and then language.
+     * <p>
+     * It runs the same structural query as {@link #getPaginatedContents(BrowserQuery)}, including
+     * the index narrowing of text and field filters, but ignores cursors, paging, sorting and the
+     * listing's time and row budgets. Folders and links are never returned, and neither are Form
+     * or Host content.
+     *
+     * @param browserQuery the listing query
+     * @param maxRows      the most rows an export may hold; reading stops at the first row past it
+     * @return the rows, with {@link ExportCandidates#overLimit()} set when more than
+     *         {@code maxRows} readable rows exist
+     * @throws DotSecurityException if the user cannot read the parent
+     * @throws DotDataException     if the rows cannot be read
+     */
+    ExportCandidates getContentForExport(BrowserQuery browserQuery, int maxRows)
+            throws DotSecurityException, DotDataException;
+
+    /**
+     * Tells whether the index query this request would send leaves room, within the index's
+     * maximum query-string length, for a useful batch of candidate inodes. A search term or filter
+     * values long enough to leave no room cannot be served, and callers should reject the request
+     * as bad input before running it. Requests that do not go through the index always fit.
+     *
+     * @param browserQuery The request to check.
+     * @return {@code true} when the request can be served.
+     */
+    default boolean esQueryLeavesRoomForInodes(final BrowserQuery browserQuery) {
+        return true;
+    }
 
 	/**
 	 * Returns a collection of contentlets that live inside the parent(browserQuery.directParent)
@@ -309,5 +343,25 @@ public interface BrowserAPI {
 	 */
 	List<Treeable> getFolderContentList(BrowserQuery browserQuery, boolean respectFrontEndRoles) throws DotSecurityException, DotDataException;
 
+
+
+    /**
+     * The Drive listing's permission step: loads the given contentlet versions in parallel and
+     * keeps the ones {@code user} can read, with {@code PermissionAPI.filterCollection}. The Content
+     * Drive export uses it too, so an export keeps exactly what the listing shows.
+     *
+     * @param inodes               the contentlet versions to check, in the order to keep
+     * @param user                 the {@link User} reading them
+     * @param respectFrontEndRoles whether front-end roles apply
+     * @param failOnError          {@code true} to throw when a batch fails to load or times out;
+     *                             {@code false} to skip it, as the listing does
+     * @return the readable contentlets, in input order; missing inodes are skipped
+     * @throws DotDataException     if a batch fails with {@code failOnError}, or a permission
+     *                              lookup fails at the data layer
+     * @throws DotSecurityException if a security boundary is violated during filtering
+     */
+    List<Contentlet> loadReadableContentlets(List<String> inodes, User user,
+            boolean respectFrontEndRoles, boolean failOnError)
+            throws DotDataException, DotSecurityException;
 
 }

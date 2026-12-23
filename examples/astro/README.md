@@ -1,5 +1,12 @@
 # Fully Editable Page Using dotCMS + Astro
 
+> [!NOTE]
+> This example's `@dotcms/*` dependencies are pinned to `latest`, matching a dotCMS Evergreen
+> instance (always the current release). If your dotCMS instance is **not** on Evergreen — an
+> older self-hosted release, or an LTS server — installing as-is may fail with GraphQL
+> `FieldUndefined` errors. Check your server's version and replace `latest` with that exact
+> version for every `@dotcms/*` entry in `package.json` before installing.
+
 ## Introduction & Overview
 
 This project demonstrates how to build dynamic, fully editable pages using [dotCMS](https://dotcms.com/) as a headless CMS with a [Astro](https://astro.build/) front end. By combining these technologies, you can:
@@ -61,7 +68,7 @@ Before you begin, make sure you have:
 
 ### System Requirements
 
-- **Node.js**: v18.20.8 (LTS) or later (v22+ recommended)
+- **Node.js**: v22.23.4 or later (required by Astro 7.4)
 - **NPM**, **Yarn**, or **pnpm** package manager
 - **Git** for version control
 - A code editor (VS Code, WebStorm, etc.)
@@ -175,13 +182,15 @@ cp .env.local.example .env.local
 
 Then set each variable in the `.env.local` file:
 
-- `NEXT_PUBLIC_DOTCMS_HOST`: The URL of your dotCMS site.
-- `NEXT_PUBLIC_DOTCMS_AUTH_TOKEN`: The API Key you created in Step 2B.
-- `NEXT_PUBLIC_DOTCMS_SITE_ID`: The site key of the site you want to use.
+- `PUBLIC_DOTCMS_HOST`: The URL of your dotCMS site.
+- `PUBLIC_DOTCMS_AUTH_TOKEN`: The API Key you created in Step 2B.
+- `PUBLIC_DOTCMS_SITE_ID`: The site key of the site you want to use.
 
 The site ID variable refers to the site that will be used to pull content into your Astro app. dotCMS is a multi-site CMS, meaning a single instance can manage multiple websites; the site ID specifies which site's content should be pulled into your Astro app. If left empty or given an incorrect value, content will be pulled from the default site configured in dotCMS.
 
 You can find the values for this variable — site keys or identifiers both work, though keys are simpler and more recommended — under System > Sites. Learn more about [dotCMS Multi-Site management here](https://dev.dotcms.com/docs/multi-site-management#multi-site-management).
+
+> **Deploying?** Set these variables in your hosting provider before building. The example reads them at build time, so rebuild after changing them.
 
 ### Step 4: Run the Application
 
@@ -330,9 +339,9 @@ Here's how the client is configured:
 import { createDotCMSClient } from "@dotcms/client";
 
 export const dotCMSClient = createDotCMSClient({
-  dotcmsUrl: process.env.NEXT_PUBLIC_DOTCMS_HOST,
-  authToken: process.env.NEXT_PUBLIC_DOTCMS_AUTH_TOKEN,
-  siteId: process.env.NEXT_PUBLIC_DOTCMS_SITE_ID,
+  dotcmsUrl: import.meta.env.PUBLIC_DOTCMS_HOST,
+  authToken: import.meta.env.PUBLIC_DOTCMS_AUTH_TOKEN,
+  siteId: import.meta.env.PUBLIC_DOTCMS_SITE_ID,
   requestOptions: {
     cache: "no-cache",
   },
@@ -359,7 +368,7 @@ Learn more about the `@dotcms/client` package [here](https://www.npmjs.com/packa
 The rendering process for dotCMS content in Astro involves several key components working together:
 
 1. **Page Templates**: Define the overall layout and structure
-2. **DotCMSBodyLayout**: A component that renders the page content structure
+2. **DotCMSLayoutBody**: A component that renders the page content structure
 3. **Content Type Components**: Custom React components that render specific Content Types from dotCMS
 4. **useEditableDotCMSPage**: A hook that makes the page editable in the UVE
 
@@ -367,7 +376,7 @@ When a page is rendered:
 
 - The page data is fetched from dotCMS
 - The `useEditableDotCMSPage` hook prepares it for potential editing
-- The `DotCMSBodyLayout` component renders the page structure
+- The `DotCMSLayoutBody` component renders the page structure
 - Each content item is rendered by its corresponding React component
 
 Here's how this looks in code:
@@ -375,13 +384,17 @@ Here's how this looks in code:
 ```js
 "use client";
 
-import { DotCMSBodyLayout, useEditableDotCMSPage } from "@dotcms/react";
+import { lazy } from "react";
+import { DotCMSLayoutBody, useEditableDotCMSPage } from "@dotcms/react";
 
-// Define custom components for specific Content Types
-// The key is the Content Type variable name in dotCMS
+// Define custom components for specific Content Types.
+// The key is the Content Type variable name in dotCMS.
+//
+// Load them with React.lazy so each becomes its own chunk, fetched only when a page
+// actually contains that Content Type.
 const dotComponents = {
-  dotCMSProductContent: MyCustomDotCMSProductComponent,
-  dotCMSBlogPost: BlogPostComponent,
+  dotCMSProductContent: lazy(() => import("./MyCustomDotCMSProductComponent")),
+  dotCMSBlogPost: lazy(() => import("./BlogPostComponent")),
 };
 
 export function MyPage({ page }) {
@@ -389,7 +402,7 @@ export function MyPage({ page }) {
 
   return (
     <div>
-      <DotCMSBodyLayout page={pageAsset} components={dotComponents} />
+      <DotCMSLayoutBody page={pageAsset} components={dotComponents} />
     </div>
   );
 }
@@ -398,7 +411,7 @@ export function MyPage({ page }) {
 > [!IMPORTANT]
 >
 > - The `useEditableDotCMSPage` hook will not modify the `page` object outside the editor
-> - The `DotCMSBodyLayout` component renders both the page structure and content
+> - The `DotCMSLayoutBody` component renders both the page structure and content
 > - Custom components defined in `dotComponents` will be used to render Content Types
 
 Learn more about the `@dotcms/react` package [here](https://www.npmjs.com/package/@dotcms/react).
@@ -424,16 +437,30 @@ One of the key concepts in this integration is mapping dotCMS Content Types to R
 1. Each key in the mapping object must match exactly with a Content Type variable name in dotCMS
 2. Each value is a React component that will be used to render that specific Content Type
 3. When content is rendered, the contentlet data from dotCMS is passed as props to your component
+4. Load each component with `React.lazy`, so it is fetched only when a page contains that Content Type
 
 ```js
+import { lazy } from "react";
+
 // Example of mapping dotCMS Content Types to React components
 const dotComponents = {
   // The key "DotCMSProduct" must match a Content Type variable name in dotCMS
-  DotCMSProduct: ProductComponent,
+  DotCMSProduct: lazy(() => import("./ProductComponent")),
   // The key "DotCMSBlogPost" must match a Content Type variable name in dotCMS
-  DotCMSBlogPost: BlogPostComponent,
+  DotCMSBlogPost: lazy(() => import("./BlogPostComponent")),
 };
 ```
+
+**Why lazy imports.** The whole page is one `client:only="react"` island, so a static map means
+every mapped component ships in that island's bundle on every route, whether or not the page
+renders it. `React.lazy` gives each component its own chunk. You do not need to add a Suspense
+boundary: `DotCMSLayoutBody` wraps every contentlet in one. See
+`src/components/content-types/dotComponents.ts` for the real map.
+
+Two things to keep in mind:
+
+- Keep the `CustomNoComponent` fallback eagerly imported. It renders when no mapping matches, so it should not wait on a network round-trip.
+- Do not re-export your content-type components from a barrel (`export * from "./Banner"`). Anything importing that barrel makes every component statically reachable again, undoing the split.
 
 **What happens at runtime:**
 
@@ -463,7 +490,7 @@ function ProductComponent(props) {
 
 This pattern allows you to create custom rendering for each type of content in your dotCMS instance, while maintaining a clean separation between content and presentation.
 
-This mapping should be passed to the `DotCMSBodyLayout` component as shown in the previous section.
+This mapping should be passed to the `DotCMSLayoutBody` component as shown in the previous section.
 
 **Learn more about dotCMS Content and Components:**
 

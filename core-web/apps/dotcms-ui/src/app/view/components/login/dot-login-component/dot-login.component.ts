@@ -1,7 +1,14 @@
 import { Observable, Subject } from 'rxjs';
 
 import { HttpErrorResponse } from '@angular/common/http';
-import { Component, OnDestroy, OnInit, inject, signal } from '@angular/core';
+import {
+    Component,
+    OnDestroy,
+    OnInit,
+    inject,
+    signal,
+    ChangeDetectionStrategy
+} from '@angular/core';
 import {
     FormControl,
     UntypedFormBuilder,
@@ -20,7 +27,7 @@ import { SelectModule } from 'primeng/select';
 
 import { take, takeUntil, tap } from 'rxjs/operators';
 
-import { DotMessageService, DotRouterService, DotFormatDateService } from '@dotcms/data-access';
+import { DotRouterService, DotFormatDateService } from '@dotcms/data-access';
 import { DotLoginParams, HttpCode, LoggerService, LoginService, User } from '@dotcms/dotcms-js';
 import { DotLoginInformation, DotLoginLanguage } from '@dotcms/dotcms-models';
 import {
@@ -38,6 +45,7 @@ import { DotLoginPageStateService } from '../shared/services/dot-login-page-stat
     selector: 'dot-login-component',
     templateUrl: './dot-login.component.html',
     styleUrls: ['./dot-login.component.scss'],
+    changeDetection: ChangeDetectionStrategy.Eager,
     imports: [
         FormsModule,
         ReactiveFormsModule,
@@ -66,7 +74,7 @@ export class DotLoginComponent implements OnInit, OnDestroy {
     private loggerService = inject(LoggerService);
     private route = inject(ActivatedRoute);
     loginPageStateService = inject(DotLoginPageStateService);
-    private dotMessageService = inject(DotMessageService);
+
     private dotFormatDateService = inject(DotFormatDateService);
 
     message = '';
@@ -135,7 +143,6 @@ export class DotLoginComponent implements OnInit, OnDestroy {
      */
     onLanguageChange(lang: string): void {
         this.loginPageStateService.update(lang);
-        this.dotMessageService.init({ language: lang });
     }
 
     private setInitialFormValues(loginInfo: DotLoginInformation): void {

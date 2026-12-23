@@ -6,7 +6,8 @@ import { getSites } from './sites';
 
 export interface Page {
     identifier: string;
-    contentType: 'htmlpageasset';
+    /** `htmlpageasset`, or the variable of another page content type. */
+    contentType: string;
     title: string;
     url: string;
     hostFolder: string;
@@ -16,8 +17,14 @@ export interface Page {
     inode: string;
 }
 
-type CreatePage = Omit<Page, 'identifier' | 'inode' | 'hostFolder'>;
+type CreatePage = Omit<Page, 'identifier' | 'inode' | 'hostFolder'> & {
+    /** The folder (inode or identifier) to create the page in; the default site's root when unset. */
+    hostFolder?: string;
+};
 
+/**
+ * Creates and publishes a page, at the default site's root unless `data.hostFolder` names a folder.
+ */
 export async function createPage(request: APIRequestContext, data: CreatePage): Promise<Page> {
     const sites = await getSites(request);
     const defaultSite = sites.find((site) => site.default && !site.systemHost);
@@ -30,7 +37,7 @@ export async function createPage(request: APIRequestContext, data: CreatePage): 
         data: {
             contentlet: {
                 ...data,
-                hostFolder: defaultSite.identifier
+                hostFolder: data.hostFolder ?? defaultSite.identifier
             }
         },
         headers: {
@@ -53,6 +60,70 @@ export async function createPage(request: APIRequestContext, data: CreatePage): 
     expect(page.identifier).toBeTruthy();
 
     return page;
+}
+
+/**
+ * Reads the page's CURRENT template identifier via the same render endpoint the UVE
+ * editor itself uses. A layout save on a non-anonymous template mints a brand-new
+ * Template with a brand-new identifier and repoints the page at it
+ * (PageResourceHelper.checkoutTemplate, dotCMS backend) — so the identifier a template was
+ * *created* with is not reliable to assert against after a save; this always resolves to
+ * whatever the page is pointing at right now.
+ */
+export async function getPageTemplateIdentifier(
+    request: APIRequestContext,
+    url: string
+): Promise<string> {
+    // Page.url already comes back with a leading slash (dotCMS stores it as a full path
+    // from site root) — used as a query VALUE elsewhere that's harmless, but here it's a
+    // PATH SEGMENT, so keeping it produces a double slash
+    // (/api/v1/page/render//foo) that dotCMS's NormalizationFilter rejects outright.
+    const normalizedUrl = url.replace(/^\/+/, '');
+    const endpoint = `/api/v1/page/render/${normalizedUrl}?language_id=1&com.dotmarketing.persona.id=modes.persona.no.persona&mode=EDIT_MODE&depth=0`;
+    const response = await request.get(endpoint, {
+        headers: {
+            Authorization: generateBase64Credentials(admin1.username, admin1.password)
+        }
+    });
+    expect(response.status()).toBe(200);
+
+    const responseData = await response.json();
+    return responseData.entity.template.identifier as string;
+}
+
+/** One container on a page and the contentlets it holds, as `POST /api/v1/page/{id}/content` takes it. */
+export interface PageContainerContent {
+    /** The container's identifier, or `SYSTEM_CONTAINER`. */
+    identifier: string;
+    /** The container instance on the template's layout. */
+    uuid: string;
+    contentletsId: string[];
+}
+
+/**
+ * Places contentlets in a page's containers, replacing what those containers held, the same call
+ * the editor makes when content is added to a page.
+ *
+ * @param request - Playwright APIRequestContext
+ * @param pageIdentifier - The page's identifier
+ * @param containers - Each container instance and the identifiers of the contentlets it holds
+ */
+export async function addContentToPage(
+    request: APIRequestContext,
+    pageIdentifier: string,
+    containers: PageContainerContent[]
+): Promise<void> {
+    const response = await request.post(`/api/v1/page/${pageIdentifier}/content`, {
+        data: containers,
+        headers: {
+            Authorization: generateBase64Credentials(admin1.username, admin1.password)
+        }
+    });
+
+    expect(
+        response.status(),
+        `failed to place content on page ${pageIdentifier}: ${await response.text()}`
+    ).toBe(200);
 }
 
 export async function executeAction(request: APIRequestContext, actionId: string, inode: string) {

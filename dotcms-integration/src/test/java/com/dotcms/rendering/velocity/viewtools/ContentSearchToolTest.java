@@ -9,6 +9,7 @@ import static org.mockito.Mockito.when;
 
 import com.dotcms.IntegrationTestBase;
 import com.dotcms.api.web.HttpServletRequestThreadLocal;
+import com.dotcms.content.index.IndexConfigHelper;
 import com.dotcms.content.index.domain.Aggregation;
 import com.dotcms.content.index.domain.AggregationBucket;
 import com.dotcms.content.index.domain.ContentSearchResponse;
@@ -472,8 +473,13 @@ public class ContentSearchToolTest extends IntegrationTestBase {
                 output.contains("key:"));
         assertTrue("FIX (#36026): bucket doc counts must render with real numbers",
                 Pattern.compile("docCount:\\s*\\d+").matcher(output).find());
-        assertTrue("FIX (#36026): nested top_hits must be reachable, emitting 'hit id:' lines",
-                output.contains("hit id:"));
+        // Match the id itself, not just the literal prefix: `hit id:` is template text that renders
+        // whenever the #foreach iterates, and `$!{...}` is quiet notation, so an unresolvable
+        // `$hit.id` renders empty and a prefix-only assertion would stay green. Requiring a value
+        // is what actually locks Velocity's introspection of the neutral hit inside a top_hits.
+        assertTrue("FIX (#36026): nested top_hits must be reachable, emitting 'hit id:' lines with a "
+                        + "resolved id ($hit.id -> getId())",
+                Pattern.compile("hit id:\\s*\\S+").matcher(output).find());
     }
 
     /**
@@ -526,8 +532,9 @@ public class ContentSearchToolTest extends IntegrationTestBase {
                 output.contains("tree key:"));
         assertTrue("raw() tree bucket doc counts must render with real numbers",
                 Pattern.compile("tree docCount:\\s*\\d+").matcher(output).find());
-        assertTrue("raw() nested top_hits must be reachable, emitting 'tree hit id:' lines",
-                output.contains("tree hit id:"));
+        assertTrue("raw() nested top_hits must be reachable, emitting 'tree hit id:' lines with a "
+                        + "resolved id ($hit.id -> getId())",
+                Pattern.compile("tree hit id:\\s*\\S+").matcher(output).find());
         assertTrue("raw() flat aggregations map must iterate, emitting 'flat key:' lines",
                 output.contains("flat key:"));
         assertTrue("raw() flat bucket doc counts must render with real numbers",
@@ -721,5 +728,53 @@ public class ContentSearchToolTest extends IntegrationTestBase {
                 output.contains("legacy key:"));
         assertTrue("legacy bucket doc counts must render with real numbers",
                 Pattern.compile("legacy docCount:\\s*\\d+").matcher(output).find());
+    }
+
+    /**
+     * A template that reads, through {@code $estool.raw(...)}, the values the neutral response now
+     * captures (#38766): the run status, {@code maxScore}, per-hit metadata and metric aggregation
+     * values. The query asks for version, sequence numbers and explanations, so each value exists.
+     */
+    private static final String CAPTURED_VALUES_VTL = """
+            #set($q = '{"size":3,"version":true,"seq_no_primary_term":true,"explain":true,"query":{"bool":{"filter":[{"term":{"live":true}}]}},"aggs":{"lang_avg":{"avg":{"field":"languageid"}},"types":{"cardinality":{"field":"contenttype"}}}}')
+            #set($r = $estool.raw($q))
+            maxScore: $!{r.hits.maxScore}
+            timedOut: $!{r.runStatus.timedOut}
+            totalShards: $!{r.runStatus.totalShards}
+            #foreach($hit in $r.hits.hits)
+            version: $!{hit.metadata.version}
+            seqNo: $!{hit.metadata.seqNo}
+            explanation: $!{hit.metadata.explanation.description}
+            #end
+            avg: $!{r.aggregations.lang_avg.value}
+            cardinality: $!{r.aggregations.types.value}
+            """;
+
+    /**
+     * Method to test: Velocity rendering of the values captured into the neutral search response.
+     * Given scenario: a template walks {@code $estool.raw(...)} and prints the run status,
+     *          {@code maxScore}, each hit's version, sequence number and explanation, and the value of
+     *          an avg and a cardinality aggregation.
+     * Expected result: every expression renders a real value. Before the capture these members did
+     *          not exist, so each one rendered empty; this proves the new members are reachable from a
+     *          template by their plain name (spec FR-013), which the wrapper depends on.
+     */
+    @Test
+    public void rawVtl_rendersCapturedValues() throws Exception {
+        final String output = VelocityUtil.eval(CAPTURED_VALUES_VTL, velocityContext());
+        Logger.info(this, "\n===== captured values VTL output =====\n" + output + "\n======================================");
+
+        assertTrue("maxScore must render a number", Pattern.compile("maxScore: \\d").matcher(output).find());
+        assertTrue("timedOut must render", output.contains("timedOut: false"));
+        assertTrue("totalShards must render a positive count",
+                Pattern.compile("totalShards: [1-9]").matcher(output).find());
+        assertTrue("each hit's version must render", Pattern.compile("version: [1-9]").matcher(output).find());
+        assertTrue("each hit's sequence number must render",
+                Pattern.compile("seqNo: \\d").matcher(output).find());
+        assertTrue("each hit's explanation must render",
+                Pattern.compile("explanation: \\S").matcher(output).find());
+        assertTrue("the avg aggregation value must render", Pattern.compile("avg: \\d").matcher(output).find());
+        assertTrue("the cardinality aggregation value must render a positive count",
+                Pattern.compile("cardinality: [1-9]").matcher(output).find());
     }
 }

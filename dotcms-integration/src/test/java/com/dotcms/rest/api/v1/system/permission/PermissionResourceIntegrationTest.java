@@ -1,5 +1,8 @@
 package com.dotcms.rest.api.v1.system.permission;
 
+import com.dotcms.test.util.ApiTokenTestUtils;
+import org.junit.ClassRule;
+
 import com.dotcms.api.web.HttpServletRequestThreadLocal;
 import com.dotcms.datagen.FolderDataGen;
 import com.dotcms.datagen.RoleDataGen;
@@ -26,7 +29,6 @@ import com.liferay.portal.model.User;
 import com.liferay.portal.util.WebKeys;
 import javax.servlet.http.HttpServletRequest;
 import javax.servlet.http.HttpServletResponse;
-import com.liferay.util.Base64;
 import static org.junit.Assert.*;
 import java.util.ArrayList;
 import java.util.Arrays;
@@ -52,6 +54,9 @@ import org.junit.Test;
  * - PUT /api/v1/permissions/{assetId} (update asset permissions)
  */
 public class PermissionResourceIntegrationTest {
+
+    @ClassRule
+    public static final ApiTokenTestUtils TOKEN_UTILS = new ApiTokenTestUtils();
 
     static HttpServletResponse response;
     static PermissionResource resource;
@@ -159,6 +164,11 @@ public class PermissionResourceIntegrationTest {
         HttpServletRequestThreadLocal.INSTANCE.setRequest(null);
     }
 
+    /**
+     * Builds a request that authenticates as the admin fixture with a Bearer API token.
+     *
+     * @return the authenticated request
+     */
     private static HttpServletRequest mockRequest() {
         final MockHeaderRequest request = new MockHeaderRequest(
                 new MockSessionRequest(
@@ -167,7 +177,7 @@ public class PermissionResourceIntegrationTest {
                         .request());
 
         request.setHeader("Authorization",
-                "Basic " + new String(Base64.encode("admin@dotcms.com:admin".getBytes())));
+                TOKEN_UTILS.adminBearerHeader());
 
         request.getSession().setAttribute(com.dotmarketing.util.WebKeys.CURRENT_HOST, testHost);
         request.getSession().setAttribute(com.dotmarketing.util.WebKeys.CMS_SELECTED_HOST_ID, testHost.getIdentifier());
@@ -176,11 +186,12 @@ public class PermissionResourceIntegrationTest {
     }
 
     /**
-     * Creates a mock HTTP request with custom credentials.
+     * Creates a mock HTTP request that authenticates as the given user with a Bearer API token.
+     * The password argument is retained for call-site compatibility; it is not sent on the wire.
      *
-     * @param email User email for authentication
-     * @param password User password for authentication
-     * @return Mock HTTP request with specified credentials
+     * @param email User email to authenticate as
+     * @param password retained for call-site compatibility; not used
+     * @return Mock HTTP request authenticated as the given user
      */
     private static HttpServletRequest getHttpRequest(final String email, final String password) {
         final MockHeaderRequest request = new MockHeaderRequest(
@@ -190,7 +201,7 @@ public class PermissionResourceIntegrationTest {
                         .request());
 
         request.setHeader("Authorization",
-                "Basic " + new String(Base64.encode((email + ":" + password).getBytes())));
+                TOKEN_UTILS.bearerHeaderForEmail(email));
 
         request.getSession().setAttribute(com.dotmarketing.util.WebKeys.CURRENT_HOST, testHost);
         request.getSession().setAttribute(com.dotmarketing.util.WebKeys.CMS_SELECTED_HOST_ID, testHost.getIdentifier());
@@ -1411,5 +1422,154 @@ public class PermissionResourceIntegrationTest {
             }
         }
         assertTrue("Should find the test folder in assets", foundFolder);
+    }
+
+    // ==================== GET Asset Permissions: canAddChildren ====================
+
+    /*
+     * These four deliberately do NOT remove the users, roles or hosts they persist, which is worth
+     * stating because the omission looks like an oversight and was once "fixed".
+     *
+     * Wrapping them in try/finally with `UserDataGen.remove` / `RoleDataGen.remove` was tried on
+     * this PR and broke the suite: MainSuite2b went from green on this class to 1 failure and 13
+     * errors, every one of them a later test in this same file failing with
+     *
+     *     SecurityException: User Admin User:admin@dotcms.com
+     *         lacks one of the required role [DOTCMS_BACK_END_USER]
+     *
+     * Deleting a user assigned `TestUserUtils.getBackendRole()`, or a role the suite shares,
+     * disturbs role state the rest of the suite depends on. The class already leaves its
+     * `@BeforeClass` users and hosts behind for the same reason, and `SiteDataGen` exposes no
+     * `remove()` at all. `UserDataGen` timestamp-suffixes emails, so the leftovers do not collide.
+     */
+
+    /**
+     * Grants {@code permission} on {@code host} to {@code role}, as the individual (non-inheritable)
+     * permission on the asset itself.
+     */
+    private static void grantOnHost(final Host host, final Role role, final int permission)
+            throws DotDataException, DotSecurityException {
+        APILocator.getPermissionAPI().save(
+                new Permission(host.getPermissionId(), role.getId(), permission, true),
+                host, adminUser, false);
+    }
+
+    /**
+     * <ul>
+     *     <li><b>Method to test:</b> {@link PermissionResource#getAssetPermissions}</li>
+     *     <li><b>Given Scenario:</b> An admin requests the permissions of a host.</li>
+     *     <li><b>Expected Result:</b> {@code canAddChildren} is true — an admin passes every
+     *     permission check by role, without needing an explicit grant.</li>
+     * </ul>
+     */
+    @Test
+    public void test_getAssetPermissions_admin_canAddChildrenIsTrue() throws Exception {
+
+        final Host host = new SiteDataGen().nextPersisted();
+
+        final AssetPermissionsView view = (AssetPermissionsView) resource.getAssetPermissions(
+                mockRequest(), response, host.getIdentifier(), 1, 40).getEntity();
+
+        assertNotNull("Response entity should not be null", view);
+        assertTrue("An admin can always add children", view.canAddChildren());
+    }
+
+    /**
+     * <ul>
+     *     <li><b>Method to test:</b> {@link PermissionResource#getAssetPermissions}</li>
+     *     <li><b>Given Scenario:</b> A back-end user holding only READ on a host requests that
+     *     host's permissions.</li>
+     *     <li><b>Expected Result:</b> {@code canAddChildren} is false. This is the case the
+     *     Content Drive root gate exists for: the user can browse the site but must not be
+     *     offered New, Upload or the drop zone on it.</li>
+     * </ul>
+     */
+    @Test
+    public void test_getAssetPermissions_readOnlyUser_canAddChildrenIsFalse() throws Exception {
+
+        final Host host = new SiteDataGen().nextPersisted();
+        final String password = "canAddChildrenReadOnly";
+        final User user = new UserDataGen()
+                .password(password)
+                .roles(TestUserUtils.getBackendRole())
+                .nextPersisted();
+
+        grantOnHost(host, APILocator.getRoleAPI().getUserRole(user), PermissionAPI.PERMISSION_READ);
+
+        final AssetPermissionsView view = (AssetPermissionsView) resource.getAssetPermissions(
+                getHttpRequest(user.getEmailAddress(), password),
+                response, host.getIdentifier(), 1, 40).getEntity();
+
+        assertNotNull("Response entity should not be null", view);
+        assertFalse("READ alone must not allow adding children", view.canAddChildren());
+    }
+
+    /**
+     * <ul>
+     *     <li><b>Method to test:</b> {@link PermissionResource#getAssetPermissions}</li>
+     *     <li><b>Given Scenario:</b> The same user is granted CAN_ADD_CHILDREN on the host.</li>
+     *     <li><b>Expected Result:</b> {@code canAddChildren} is true. Paired with the READ-only
+     *     case above, this pins the field to the CAN_ADD_CHILDREN bit specifically rather than to
+     *     "has any permission at all".</li>
+     * </ul>
+     */
+    @Test
+    public void test_getAssetPermissions_userGrantedCanAddChildren_isTrue() throws Exception {
+
+        final Host host = new SiteDataGen().nextPersisted();
+        final String password = "canAddChildrenGranted";
+        final User user = new UserDataGen()
+                .password(password)
+                .roles(TestUserUtils.getBackendRole())
+                .nextPersisted();
+
+        grantOnHost(host, APILocator.getRoleAPI().getUserRole(user),
+                PermissionAPI.PERMISSION_READ | PermissionAPI.PERMISSION_CAN_ADD_CHILDREN);
+
+        final AssetPermissionsView view = (AssetPermissionsView) resource.getAssetPermissions(
+                getHttpRequest(user.getEmailAddress(), password),
+                response, host.getIdentifier(), 1, 40).getEntity();
+
+        assertNotNull("Response entity should not be null", view);
+        assertTrue("An explicit CAN_ADD_CHILDREN grant must be honoured", view.canAddChildren());
+    }
+
+    /**
+     * <ul>
+     *     <li><b>Method to test:</b> {@link PermissionResource#getAssetPermissions}</li>
+     *     <li><b>Given Scenario:</b> A user holds CAN_ADD_CHILDREN only through a shared role they
+     *     are a member of — nothing is granted to their individual role.</li>
+     *     <li><b>Expected Result:</b> {@code canAddChildren} is true.</li>
+     * </ul>
+     *
+     * <p>This is the regression that matters. {@code GET /v1/permissions/user/&#123;userId&#125;}
+     * reports only the user's individual role, so it answers "false" for exactly this user, and a
+     * UI gate built on it would hide creation actions from someone entitled to them. This endpoint
+     * resolves through {@code permissionAPI.doesUserHavePermission}, which considers every role the
+     * user holds. If this test ever fails, the field has been rewired to a role-scoped lookup and
+     * the gate has become wrong in the silent direction.
+     */
+    @Test
+    public void test_getAssetPermissions_canAddChildrenGrantedViaGroupRole_isTrue() throws Exception {
+
+        final Host host = new SiteDataGen().nextPersisted();
+        final Role groupRole = new RoleDataGen().nextPersisted();
+        final String password = "canAddChildrenGroupRole";
+        final User user = new UserDataGen()
+                .password(password)
+                .roles(TestUserUtils.getBackendRole(), groupRole)
+                .nextPersisted();
+
+        // Granted to the shared role, never to the user's own role.
+        grantOnHost(host, groupRole,
+                PermissionAPI.PERMISSION_READ | PermissionAPI.PERMISSION_CAN_ADD_CHILDREN);
+
+        final AssetPermissionsView view = (AssetPermissionsView) resource.getAssetPermissions(
+                getHttpRequest(user.getEmailAddress(), password),
+                response, host.getIdentifier(), 1, 40).getEntity();
+
+        assertNotNull("Response entity should not be null", view);
+        assertTrue("A grant held through a group role must count",
+                view.canAddChildren());
     }
 }

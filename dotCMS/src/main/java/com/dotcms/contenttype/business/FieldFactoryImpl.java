@@ -91,7 +91,10 @@ public class FieldFactoryImpl implements FieldFactory {
           Contentlet.OWNER_USER_NAME_KEY.toLowerCase(),
           Contentlet.CREATION_DATE_KEY.toLowerCase(),
           Contentlet.PUBLISH_USER_KEY.toLowerCase(),
-          Contentlet.PUBLISH_USER_NAME_KEY.toLowerCase()
+          Contentlet.PUBLISH_USER_NAME_KEY.toLowerCase(),
+          // A field named "Sort Order" would otherwise get this variable and collide with the
+          // contentlet's own sort order: the content saves once, then fails to save again.
+          Contentlet.SORT_ORDER_KEY.toLowerCase()
   );
 
   final FieldSql sql;
@@ -167,9 +170,17 @@ public class FieldFactoryImpl implements FieldFactory {
                 .asList() : Collections.emptyList();
   }
 
+  /**
+   * Deletes a field and its variables, and drops the field's Velocity resource, as saving the field does.
+   *
+   * @param field the field to delete
+   * @throws DotDataException if the field cannot be deleted
+   */
   @Override
   public void delete(Field field) throws DotDataException {
       deleteFieldInDb(field);
+      // As when the field is saved, drop the Velocity resource of the field so what it ran stops running.
+      new FieldLoader().invalidate(field);
   }
 
   @Override
@@ -259,7 +270,7 @@ public class FieldFactoryImpl implements FieldFactory {
       validateDbColumn(returnField);
     }
     catch(Throwable e){
-      Logger.debug(this.getClass(), "Field db column being updated: " + e.getMessage());
+      Logger.debug(this.getClass(), () -> "Field db column being updated: " + e.getMessage());
       builder.dbColumn(nextAvailableColumn(returnField));
       returnField = builder.build();
     }
@@ -337,8 +348,11 @@ public class FieldFactoryImpl implements FieldFactory {
 
             // assign an inode and db column if needed
             if (throwAwayField.id() == null) {
+                // normalize before seeding so the id reflects the actual persisted dataType
+                // (e.g. SYSTEM for TagField, BinaryField, ConstantField, RowField, etc.)
+                final Field normalizedForSeed = normalizeData(builder.build());
                 builder.id(APILocator.getDeterministicIdentifierAPI()
-                        .generateDeterministicIdBestEffort(throwAwayField, () -> tryVar));
+                        .generateDeterministicIdBestEffort(normalizedForSeed, () -> tryVar));
             }
         }
 
@@ -374,7 +388,7 @@ public class FieldFactoryImpl implements FieldFactory {
 
                 if (org.apache.commons.lang.StringUtils.isNotEmpty(field.variable())) {
 
-                    Logger.debug(this.getClass(), String.format(
+                    Logger.debug(this.getClass(), () -> String.format(
                             "Failed to find field by ID [%s]. Falling back to lookup by variable [%s].",
                             field.id(), field.variable()
                     ));
@@ -387,7 +401,7 @@ public class FieldFactoryImpl implements FieldFactory {
                         );
                     } catch (NotFoundInDbException byVarException) {
                         Logger.debug(this.getClass(),
-                                String.format(
+                                () -> String.format(
                                         "Failed to find field by content type [%s] and variable [%s]",
                                         field.contentTypeId(), field.variable()));
                     }
@@ -404,7 +418,7 @@ public class FieldFactoryImpl implements FieldFactory {
                 );
             } catch (NotFoundInDbException e) {
                 Logger.debug(this.getClass(),
-                        String.format("Failed to find field by content type [%s] and variable [%s]",
+                        () -> String.format("Failed to find field by content type [%s] and variable [%s]",
                                 field.contentTypeId(), field.variable()));
             }
         }
@@ -417,25 +431,27 @@ public class FieldFactoryImpl implements FieldFactory {
    *
    * If the field variable comes null, a new one will be generated based on the name
    *
-   * If the field variable comes already set, via {@link Field#variable()}, it needs to be GraphQL-compatible
-   * otherwise a {@link DotDataException} is thrown.
+   * If the field variable comes already set, via {@link Field#variable()}, it is kept as given: it
+   * is not checked against the reserved names nor for GraphQL compatibility. The one exception is
+   * the name of a property every asset field offers directly, on an asset content type, with a
+   * type other than that property's: that is refused, see
+   * {@link ContentAPIGraphQLTypesProvider#checkAssetPropertyNameIsCompatible}.
    *
    * @param throwAwayField the field whose variable will be returned
    * @param takenFieldVars a list of taken field vars
    * @return the field variable for the field to be saved
    * @throws DotDataException in case that the field variable is not valid
    */
-  private String getFieldVariable(Field throwAwayField, List<String> takenFieldVars)
+  private String getFieldVariable(final Field throwAwayField, final List<String> takenFieldVars)
           throws DotDataException {
 
-    String variable;
-
-    if(throwAwayField.variable() == null) {
-      variable = suggestVelocityVar(throwAwayField.name(), throwAwayField, takenFieldVars);
-    } else {
-       variable = throwAwayField.variable();
+    if (throwAwayField.variable() == null) {
+      return suggestVelocityVar(throwAwayField.name(), throwAwayField, takenFieldVars);
     }
-    return variable;
+
+    ContentAPIGraphQLTypesProvider.INSTANCE
+            .checkAssetPropertyNameIsCompatible(throwAwayField.variable(), throwAwayField);
+    return throwAwayField.variable();
   }
 
   private void validateDbColumn(Field field) throws DotDataException {

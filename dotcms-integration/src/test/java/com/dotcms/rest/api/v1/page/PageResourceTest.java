@@ -15,6 +15,7 @@ import static org.junit.Assert.fail;
 import static org.mockito.ArgumentMatchers.any;
 import static org.mockito.ArgumentMatchers.anyBoolean;
 import static org.mockito.ArgumentMatchers.anyString;
+import static org.mockito.ArgumentMatchers.eq;
 import static org.mockito.ArgumentMatchers.nullable;
 import static org.mockito.Mockito.doAnswer;
 import static org.mockito.Mockito.mock;
@@ -49,6 +50,8 @@ import com.dotcms.datagen.UserDataGen;
 import com.dotcms.rendering.velocity.viewtools.content.util.ContentUtils;
 import com.dotcms.repackage.org.apache.struts.config.ModuleConfig;
 import com.dotcms.rest.EmptyHttpResponse;
+import com.dotcms.util.ContentSearchLimit;
+import com.dotcms.util.PaginationUtil;
 import com.dotcms.rest.InitDataObject;
 import com.dotcms.rest.ResponseEntityView;
 import com.dotcms.rest.RestUtilTest;
@@ -98,6 +101,7 @@ import com.dotmarketing.portlets.templates.design.bean.TemplateLayout;
 import com.dotmarketing.portlets.templates.model.Template;
 import com.dotmarketing.util.Config;
 import com.dotmarketing.util.Logger;
+import com.dotmarketing.util.LuceneQueryUtils;
 import com.dotmarketing.util.PageMode;
 import com.dotmarketing.util.PaginatedArrayList;
 import com.dotmarketing.util.PaginatedContentList;
@@ -106,6 +110,7 @@ import com.dotmarketing.util.UUIDUtil;
 import com.dotmarketing.util.UtilMethods;
 import com.dotmarketing.util.WebKeys;
 import com.dotmarketing.util.json.JSONException;
+import com.dotmarketing.util.json.JSONObject;
 import com.fasterxml.jackson.core.JsonProcessingException;
 import com.fasterxml.jackson.databind.JsonNode;
 import com.fasterxml.jackson.databind.ObjectMapper;
@@ -115,6 +120,7 @@ import com.liferay.portal.model.User;
 import com.liferay.util.StringPool;
 import io.vavr.Tuple;
 import java.io.IOException;
+import java.time.Duration;
 import java.time.Instant;
 import java.time.LocalDateTime;
 import java.util.ArrayList;
@@ -143,6 +149,7 @@ import org.junit.Before;
 import org.junit.BeforeClass;
 import org.junit.Test;
 import org.junit.runner.RunWith;
+import org.mockito.ArgumentCaptor;
 import org.mockito.Mockito;
 import org.mockito.invocation.InvocationOnMock;
 
@@ -152,6 +159,12 @@ import org.mockito.invocation.InvocationOnMock;
 @ApplicationScoped
 @RunWith(JUnit4WeldRunner.class)
 public class PageResourceTest {
+
+    /** A method, not a field: this class is a CDI bean, and Weld rejects public fields on normal-scoped beans. */
+    @org.junit.Rule
+    public com.dotcms.junit.SystemUserScopeRule systemUserScope() {
+        return new com.dotcms.junit.SystemUserScopeRule();
+    }
     private ContentletAPI esapi;
     private PageResource pageResource;
     private PageResource pageResourceWithHelper;
@@ -393,7 +406,8 @@ public class PageResourceTest {
             // create ContentWithStylesForm with styleProperties
             final ContentWithStylesForm contentWithStylesForm = new ContentWithStylesForm(
                     container.getIdentifier(),
-                    containerUUID
+                    containerUUID,
+                    null
             );
             contentWithStylesForm.addContentletStyle(contentlet.getIdentifier(), styleProperties);
 
@@ -436,6 +450,227 @@ public class PageResourceTest {
             Logger.info(this, "StyleProperties saved successfully: " + savedStyleProperties);
         } finally {
             // Restore the original feature flag value
+            Config.setProperty("FEATURE_FLAG_UVE_STYLE_EDITOR", originalFeatureFlagValue);
+        }
+    }
+
+    /**
+     * methodToTest {@link PageResource#updateStyles(HttpServletRequest, HttpServletResponse, String, List)}
+     * Given Scenario: A contentlet is personalized under a non-default Persona (not {@code dot:default})
+     * and the Style Editor sends a style update carrying that Persona's {@code personaTag}.
+     * ExpectedResult: The save succeeds (no CONTENT_NOT_FOUND/400) and the styles are persisted on the
+     * MultiTree row personalized for that Persona -- not on the default-personalization row. This is the
+     * regression scenario for issue #36597, where {@code reduceStyleForms()} used to hardcode a {@code null}
+     * persona tag, always resolving to {@code dot:default} and causing the lookup to fail for any other
+     * Persona.
+     */
+    @Test
+    public void test_updateStyles_with_nonDefaultPersona() throws Exception {
+        // Save the original feature flag value
+        final boolean originalFeatureFlagValue = Config.getBooleanProperty("FEATURE_FLAG_UVE_STYLE_EDITOR", true);
+
+        try {
+            // Enable the Style Editor feature flag
+            Config.setProperty("FEATURE_FLAG_UVE_STYLE_EDITOR", true);
+            final PageRenderTestUtil.PageRenderTest pageRenderTest = PageRenderTestUtil.createPage(1, host);
+            final HTMLPageAsset testPage = pageRenderTest.getPage();
+            final Container container = pageRenderTest.getFirstContainer();
+
+            // Create a non-default Persona
+            final Persona persona = new PersonaDataGen()
+                    .keyTag("persona" + System.currentTimeMillis())
+                    .hostFolder(host.getIdentifier())
+                    .nextPersisted();
+            persona.setIndexPolicy(IndexPolicy.WAIT_FOR);
+            APILocator.getContentletAPI().publish(persona, user, false);
+            final String personaTag = persona.getKeyTag();
+            final String personalization = Persona.DOT_PERSONA_PREFIX_SCHEME + StringPool.COLON + personaTag;
+
+            // Create contentlet
+            final ContentTypeAPI contentTypeAPI = APILocator.getContentTypeAPI(APILocator.systemUser());
+            final ContentType contentGenericType = contentTypeAPI.find("webPageContent");
+            final Contentlet contentlet = new ContentletDataGen(contentGenericType.id())
+                    .languageId(1)
+                    .folder(APILocator.getFolderAPI().findSystemFolder())
+                    .host(host)
+                    .setProperty("title", "Test Content Personalized for Non-Default Persona")
+                    .setProperty("body", TestDataUtils.BLOCK_EDITOR_DUMMY_CONTENT)
+                    .nextPersisted();
+
+            contentlet.setIndexPolicy(IndexPolicy.WAIT_FOR);
+            contentlet.setIndexPolicyDependencies(IndexPolicy.WAIT_FOR);
+            contentlet.setBoolProperty(Contentlet.IS_TEST_MODE, true);
+            APILocator.getContentletAPI().publish(contentlet, user, false);
+
+            // Add the contentlet to the container under the non-default Persona
+            final List<ContainerEntry> entries = new ArrayList<>();
+            final String containerUUID = UUIDGenerator.generateUuid();
+
+            final ContainerEntry containerEntry = new ContainerEntry(
+                    personaTag,
+                    container.getIdentifier(),
+                    containerUUID,
+                    list(contentlet.getIdentifier())
+            );
+
+            entries.add(containerEntry);
+            final PageContainerForm pageContainerForm = new PageContainerForm(entries, null);
+
+            final Response addContentResponse = this.pageResourceWithHelper.addContent(
+                    request,
+                    response,
+                    testPage.getIdentifier(),
+                    VariantAPI.DEFAULT_VARIANT.name(),
+                    pageContainerForm
+            );
+
+            assertNotNull(addContentResponse);
+            assertEquals(200, addContentResponse.getStatus());
+
+            // Prepare styleProperties, including the same personaTag used above
+            final Map<String, Object> styleProperties = new HashMap<>();
+            styleProperties.put("backgroundColor", "blue");
+            styleProperties.put("fontSize", "20px");
+
+            final ContentWithStylesForm contentWithStylesForm = new ContentWithStylesForm(
+                    container.getIdentifier(),
+                    containerUUID,
+                    personaTag
+            );
+            contentWithStylesForm.addContentletStyle(contentlet.getIdentifier(), styleProperties);
+
+            // Save styleProperties for the non-default-Persona content -- this used to fail with
+            // a 400 CONTENT_NOT_FOUND because the personaTag was silently dropped.
+            final Response updateStylesResponse = this.pageResourceWithHelper.updateStyles(
+                    request,
+                    response,
+                    testPage.getIdentifier(),
+                    List.of(contentWithStylesForm)
+            );
+
+            assertNotNull(updateStylesResponse);
+            assertEquals(200, updateStylesResponse.getStatus());
+
+            // Verify the styles were saved on the row personalized for our Persona, not on default
+            final MultiTreeAPI multiTreeAPI = APILocator.getMultiTreeAPI();
+            final List<MultiTree> multiTrees = multiTreeAPI.getMultiTrees(testPage.getIdentifier());
+
+            assertNotNull("MultiTrees should not be null", multiTrees);
+
+            final Optional<MultiTree> personalizedMultiTreeOpt = multiTrees.stream()
+                    .filter(mt -> mt.getContentlet().equals(contentlet.getIdentifier()))
+                    .filter(mt -> personalization.equals(mt.getPersonalization()))
+                    .findFirst();
+
+            assertTrue("MultiTree personalized for the non-default Persona should exist",
+                    personalizedMultiTreeOpt.isPresent());
+
+            final Map<String, Object> savedStyleProperties = personalizedMultiTreeOpt.get().getStyleProperties();
+            assertNotNull("StyleProperties should not be null", savedStyleProperties);
+            assertEquals("backgroundColor should match", "blue", savedStyleProperties.get("backgroundColor"));
+            assertEquals("fontSize should match", "20px", savedStyleProperties.get("fontSize"));
+
+            Logger.info(this, "Non-default Persona styleProperties saved successfully: " + savedStyleProperties);
+        } finally {
+            // Restore the original feature flag value
+            Config.setProperty("FEATURE_FLAG_UVE_STYLE_EDITOR", originalFeatureFlagValue);
+        }
+    }
+
+    /**
+     * methodToTest {@link PageResource#updateStyles(HttpServletRequest, HttpServletResponse, String, List)}
+     * Given Scenario: The Style Editor saves a style update for the Default Visitor -- i.e. with no
+     * {@code personaTag} (null), and separately with the bare {@code "dot:persona"} prefix scheme sent
+     * as the tag (an edge case a client should never send, but the backend must not misinterpret).
+     * ExpectedResult: Both cases resolve to the default personalization ({@code dot:default}), not to
+     * {@code dot:persona:dot:persona}. Locks down the contract behind.
+     */
+    @Test
+    public void test_updateStyles_with_defaultVisitor() throws Exception {
+        final boolean originalFeatureFlagValue = Config.getBooleanProperty("FEATURE_FLAG_UVE_STYLE_EDITOR", true);
+
+        try {
+            Config.setProperty("FEATURE_FLAG_UVE_STYLE_EDITOR", true);
+            final PageRenderTestUtil.PageRenderTest pageRenderTest = PageRenderTestUtil.createPage(1, host);
+            final HTMLPageAsset testPage = pageRenderTest.getPage();
+            final Container container = pageRenderTest.getFirstContainer();
+
+            final ContentTypeAPI contentTypeAPI = APILocator.getContentTypeAPI(APILocator.systemUser());
+            final ContentType contentGenericType = contentTypeAPI.find("webPageContent");
+            final Contentlet contentlet = new ContentletDataGen(contentGenericType.id())
+                    .languageId(1)
+                    .folder(APILocator.getFolderAPI().findSystemFolder())
+                    .host(host)
+                    .setProperty("title", "Test Content for Default Visitor")
+                    .setProperty("body", TestDataUtils.BLOCK_EDITOR_DUMMY_CONTENT)
+                    .nextPersisted();
+
+            contentlet.setIndexPolicy(IndexPolicy.WAIT_FOR);
+            contentlet.setIndexPolicyDependencies(IndexPolicy.WAIT_FOR);
+            contentlet.setBoolProperty(Contentlet.IS_TEST_MODE, true);
+            APILocator.getContentletAPI().publish(contentlet, user, false);
+
+            final List<ContainerEntry> entries = new ArrayList<>();
+            final String containerUUID = UUIDGenerator.generateUuid();
+
+            final ContainerEntry containerEntry = new ContainerEntry(
+                    null,
+                    container.getIdentifier(),
+                    containerUUID,
+                    list(contentlet.getIdentifier())
+            );
+
+            entries.add(containerEntry);
+            final PageContainerForm pageContainerForm = new PageContainerForm(entries, null);
+
+            final Response addContentResponse = this.pageResourceWithHelper.addContent(
+                    request,
+                    response,
+                    testPage.getIdentifier(),
+                    VariantAPI.DEFAULT_VARIANT.name(),
+                    pageContainerForm
+            );
+
+            assertNotNull(addContentResponse);
+            assertEquals(200, addContentResponse.getStatus());
+
+            final Map<String, Object> styleProperties = new HashMap<>();
+            styleProperties.put("backgroundColor", "green");
+
+            // Simulate the edge case: a client sending the bare "dot:persona" prefix instead of
+            // omitting personaTag. Must still resolve to the default personalization.
+            final ContentWithStylesForm contentWithStylesForm = new ContentWithStylesForm(
+                    container.getIdentifier(),
+                    containerUUID,
+                    Persona.DOT_PERSONA_PREFIX_SCHEME
+            );
+            contentWithStylesForm.addContentletStyle(contentlet.getIdentifier(), styleProperties);
+
+            final Response updateStylesResponse = this.pageResourceWithHelper.updateStyles(
+                    request,
+                    response,
+                    testPage.getIdentifier(),
+                    List.of(contentWithStylesForm)
+            );
+
+            assertNotNull(updateStylesResponse);
+            assertEquals(200, updateStylesResponse.getStatus());
+
+            final MultiTreeAPI multiTreeAPI = APILocator.getMultiTreeAPI();
+            final List<MultiTree> multiTrees = multiTreeAPI.getMultiTrees(testPage.getIdentifier());
+
+            final Optional<MultiTree> defaultMultiTreeOpt = multiTrees.stream()
+                    .filter(mt -> mt.getContentlet().equals(contentlet.getIdentifier()))
+                    .filter(mt -> MultiTree.DOT_PERSONALIZATION_DEFAULT.equals(mt.getPersonalization()))
+                    .findFirst();
+
+            assertTrue("MultiTree should be personalized as dot:default, not dot:persona:dot:persona",
+                    defaultMultiTreeOpt.isPresent());
+
+            final Map<String, Object> savedStyleProperties = defaultMultiTreeOpt.get().getStyleProperties();
+            assertNotNull("StyleProperties should not be null", savedStyleProperties);
+            assertEquals("backgroundColor should match", "green", savedStyleProperties.get("backgroundColor"));
+        } finally {
             Config.setProperty("FEATURE_FLAG_UVE_STYLE_EDITOR", originalFeatureFlagValue);
         }
     }
@@ -507,7 +742,57 @@ public class PageResourceTest {
 
     /**
      * methodToTest {@link PageResource#getPersonalizedPersonasOnPage(HttpServletRequest, HttpServletResponse, String, int, int, String, String, String, String, Boolean)}
-     * Given Scenario: Resuqest persona list with a limited user
+     * Given Scenario: four personas on the site and a configured maximum of 2 search results; the second page is
+     * requested with a page size of 5
+     * ExpectedResult: the page size reported is 2, and the page holds the third and fourth personas, so no persona
+     * is skipped between pages
+     */
+    @Test
+    public void getPersonas_perPageAboveTheConfiguredMaximum_pagesWithTheMaximum() throws Exception {
+        final HTMLPageAsset page = PageRenderTestUtil.createPage(1, host).getPage();
+        for (int i = 0; i < 4; i++) {
+            final Persona persona = new PersonaDataGen().keyTag("persona" + i + System.currentTimeMillis())
+                    .hostFolder(host.getIdentifier()).nextPersisted();
+            persona.setIndexPolicy(IndexPolicy.WAIT_FOR);
+            APILocator.getContentletAPI().publish(persona, user, false);
+        }
+        when(request.getRequestURI()).thenReturn(page.getURI());
+
+        final List<Object> allKeyTags = personaKeyTags(pageResource.getPersonalizedPersonasOnPage(request,
+                new EmptyHttpResponse(), null, 1, 4, "title", "ASC", host.getIdentifier(), page.getIdentifier(),
+                null));
+        assertEquals("fixture problem: the first four personas are not all returned", 4, allKeyTags.size());
+
+        final String previous = Config.getStringProperty(ContentSearchLimit.MAX_LIMIT_PROPERTY, null);
+        Config.setProperty(ContentSearchLimit.MAX_LIMIT_PROPERTY, "2");
+        try {
+            final Response response = pageResource.getPersonalizedPersonasOnPage(request, new EmptyHttpResponse(),
+                    null, 2, 5, "title", "ASC", host.getIdentifier(), page.getIdentifier(), null);
+
+            assertEquals("2", String.valueOf(response.getMetadata()
+                    .getFirst(PaginationUtil.PAGINATION_PER_PAGE_HEADER_NAME)));
+            assertEquals(allKeyTags.subList(2, 4), personaKeyTags(response));
+        } finally {
+            Config.setProperty(ContentSearchLimit.MAX_LIMIT_PROPERTY, previous);
+        }
+    }
+
+    /**
+     * Reads the key tag of every persona in a personas response, in the order returned.
+     *
+     * @param response the personas response
+     * @return the key tags
+     */
+    @SuppressWarnings("unchecked")
+    private static List<Object> personaKeyTags(final Response response) {
+        return ((List<PersonalizationPersonaPageView>) ((ResponseEntityView<?>) response.getEntity()).getEntity())
+                .stream().map(view -> view.getPersona().get(PersonaAPI.KEY_TAG_FIELD))
+                .collect(Collectors.toList());
+    }
+
+    /**
+     * methodToTest {@link PageResource#getPersonalizedPersonasOnPage(HttpServletRequest, HttpServletResponse, String, int, int, String, String, String, String, Boolean)}
+     * Given Scenario: Request the persona list with a limited user that can READ the site holding the page
      * ExpectedResult: Should respect front end roles when the parameter is set to true and not respect it when the
      * parameter is set to false
      */
@@ -525,6 +810,7 @@ public class PageResourceTest {
 
         final User user = new UserDataGen().nextPersisted();
         when(initDataObject.getUser()).thenReturn(user);
+        PageRenderTestUtil.grantPageReadOnSite(host, user);
 
         final PageRenderTestUtil.PageRenderTest pageRenderTest = PageRenderTestUtil.createPage(1, host);
         final HTMLPageAsset pagetest = pageRenderTest.getPage();
@@ -570,19 +856,12 @@ public class PageResourceTest {
         final ContentSearchResults<Contentlet> results = new ContentSearchResults<>(
                 ContentSearchResponse.builder().hits(SearchHits.empty()).tookMillis(0).build(),
                 contentlets);
-        final String query = String.format("{"
-                + "query: {"
-                + "query_string: {"
-                    + "query: \"+basetype:5 +path:*%s*  languageid:1^10\""
-                    + "}"
-                    + "}"
-                + "}", path.replace("/", "\\\\/"));
-
-
-        when(esapi.search(query, false, user, false)).thenReturn(results);
+        when(esapi.search(anyString(), eq(false), eq(user), eq(false))).thenReturn(results);
 
         final Response response = pageResource.searchPage(request,  new EmptyHttpResponse(), path, false, true);
         RestUtilTest.verifySuccessResponse(response);
+        assertEquals("+basetype:5 +path:*" + LuceneQueryUtils.escape(path) + "* languageid:1^10",
+                capturedPageSearchQuery());
 
         final Collection contentLetsResponse = (Collection) ((ResponseEntityView) response.getEntity()).getEntity();
         assertEquals(contentLetsResponse.size(), 1);
@@ -590,6 +869,18 @@ public class PageResourceTest {
         final Map responseMap = (Map) contentLetsResponse.iterator().next();
         assertEquals(responseMap.get("identifier"), contentlet.getIdentifier());
         assertEquals(responseMap.get("inode"), contentlet.getInode());
+    }
+
+    /**
+     * Reads the query text of the last request the page search sent to the mocked content API.
+     *
+     * @return the {@code query_string} text of that request
+     */
+    private String capturedPageSearchQuery() throws DotDataException, DotSecurityException {
+        final ArgumentCaptor<String> request = ArgumentCaptor.forClass(String.class);
+        verify(esapi).search(request.capture(), eq(false), eq(user), eq(false));
+        return new JSONObject(request.getValue()).getJSONObject("query")
+                .getJSONObject("query_string").getString("query");
     }
 
     /**
@@ -608,19 +899,13 @@ public class PageResourceTest {
         final ContentSearchResults<Contentlet> results = new ContentSearchResults<>(
                 ContentSearchResponse.builder().hits(SearchHits.empty()).tookMillis(0).build(),
                 contentlets);
-        String preparedPagePath = String.format("%s/%s",folderName,pageName).replace("/", "\\\\/");
-        final String query = String.format("{"
-                + "query: {"
-                + "query_string: {"
-                + "query: \"+basetype:5 +path:*%s* +conhostName:%s languageid:1^10\""
-                + "}"
-                + "}"
-                + "}", preparedPagePath, host.getHostname());
-
-        when(esapi.search(query, false, user, false)).thenReturn(results);
+        when(esapi.search(anyString(), eq(false), eq(user), eq(false))).thenReturn(results);
 
         final Response response = pageResource.searchPage(request,  new EmptyHttpResponse(), path, false, true);
         RestUtilTest.verifySuccessResponse(response);
+        assertEquals("+basetype:5 +path:*" + LuceneQueryUtils.escape(folderName + "/" + pageName)
+                        + "* +conhostName:" + LuceneQueryUtils.escape(host.getHostname()) + " languageid:1^10",
+                capturedPageSearchQuery());
 
         final Collection contentLetsResponse = (Collection) ((ResponseEntityView) response.getEntity()).getEntity();
         assertEquals(contentLetsResponse.size(), 1);
@@ -637,6 +922,68 @@ public class PageResourceTest {
      * @throws DotSecurityException
      * @throws DotDataException
      */
+    /**
+     * Method to test: {@link PageResource#loadJson(HttpServletRequest, HttpServletResponse, String,
+     * String, String, String, String, String, String)}
+     * <p>
+     * Given Scenario: A page with content is requested as JSON.
+     * <p>
+     * Expected Result: Every contentlet in the response carries a {@code canEdit} flag whose value
+     * matches an independent permission check for the requesting user. Headless editors have no
+     * rendered markup to read {@code data-dot-can-edit} from, so this field is the only way they can
+     * gate the edit affordances -- see issue #37376.
+     */
+    @Test
+    public void test_loadJson_exposes_contentlet_edit_permission()
+            throws DotDataException, DotSecurityException {
+
+        final PageRenderTestUtil.PageRenderTest pageRenderTest =
+                PageRenderTestUtil.createPage(1, host);
+        final HTMLPageAsset page = pageRenderTest.getPage();
+
+        // createPage() only wires up the containers; content has to be placed
+        // explicitly, otherwise the assertion loop below has nothing to iterate.
+        pageRenderTest.addContent(pageRenderTest.getFirstContainer());
+
+        when(request.getRequestURI()).thenReturn(page.getURI());
+
+        final Response response = pageResource.loadJson(request, this.response, page.getURI(),
+                null, null, null, "1", null, null);
+
+        RestUtilTest.verifySuccessResponse(response);
+
+        final PageView pageView =
+                (PageView) ((ResponseEntityView) response.getEntity()).getEntity();
+
+        int assertedContentlets = 0;
+
+        for (final ContainerRaw containerRaw : pageView.getContainers()) {
+            for (final List<Contentlet> contentlets : containerRaw.getContentlets().values()) {
+                for (final Contentlet contentlet : contentlets) {
+
+                    final Object canEdit = contentlet.getMap().get("canEdit");
+
+                    assertNotNull("Contentlet " + contentlet.getIdentifier()
+                            + " must expose a canEdit flag", canEdit);
+
+                    // Compare against an independent check rather than a literal, so the test
+                    // fails if the value is ever hardcoded instead of derived.
+                    final boolean expected = APILocator.getPermissionAPI()
+                            .doesUserHavePermission(contentlet, PermissionAPI.PERMISSION_WRITE,
+                                    user);
+
+                    assertEquals("canEdit must reflect the requesting user's WRITE permission on "
+                            + contentlet.getIdentifier(), expected, canEdit);
+
+                    assertedContentlets++;
+                }
+            }
+        }
+
+        assertTrue("The fixture must place at least one contentlet on the page, otherwise this "
+                + "test asserts nothing", assertedContentlets > 0);
+    }
+
     @Test
     public void testRender() throws DotDataException, DotSecurityException {
 
@@ -659,7 +1006,7 @@ public class PageResourceTest {
 
         final Contentlet checkin = APILocator.getContentletAPIImpl().checkin(checkout, systemUser, false);
         final Response response = pageResource
-                .loadJson(request, this.response, pageUri, null, null,
+                .loadJson(request, this.response, pageUri, null, null, null,
                         String.valueOf(languageId), null, null);
 
         RestUtilTest.verifySuccessResponse(response);
@@ -740,7 +1087,7 @@ public class PageResourceTest {
         when(request.getAttribute(WebKeys.HTMLPAGE_LANGUAGE)).thenReturn(String.valueOf(languageId));
 
         final Response response = pageResource
-                .loadJson(request, this.response, pagePath, "PREVIEW_MODE", null,
+                .loadJson(request, this.response, pagePath, null, "PREVIEW_MODE", null,
                         "1", null, null);
 
         RestUtilTest.verifySuccessResponse(response);
@@ -750,7 +1097,7 @@ public class PageResourceTest {
     }
 
     /**
-     * Method to test: {@link PageResource#loadJson(HttpServletRequest, HttpServletResponse, String, String, String, String, String, String)}
+     * Method to test: {@link PageResource#loadJson(HttpServletRequest, HttpServletResponse, String, String, String, String, String, String, String)}
      * Given Scenario: A page has a container with a single contentlet, and that contentlet is then
      *                 archived. Archiving keeps the working version (it only sets deleted=true on the
      *                 version info), so a showLive=false lookup still resolves it in EDIT/PREVIEW mode.
@@ -824,7 +1171,7 @@ public class PageResourceTest {
     private int renderAndCountContents(final PageMode mode)
             throws DotDataException, DotSecurityException {
         final Response response = pageResource
-                .loadJson(request, this.response, pagePath, mode.name(), null, "1", null, null);
+                .loadJson(request, this.response, pagePath, null, mode.name(), null, "1", null, null);
         RestUtilTest.verifySuccessResponse(response);
         final PageView pageView = (PageView) ((ResponseEntityView) response.getEntity()).getEntity();
         return pageView.getNumberContents();
@@ -866,7 +1213,7 @@ public class PageResourceTest {
         Thread.sleep(500);
 
         final Response response = pageResource
-                .render(request, this.response, String.format("%s/text", baseUrl), "PREVIEW_MODE", null,
+                .render(request, this.response, String.format("%s/text", baseUrl), null, "PREVIEW_MODE", null,
                         "1", null, null);
 
         RestUtilTest.verifySuccessResponse(response);
@@ -874,7 +1221,7 @@ public class PageResourceTest {
 
 
     /**
-     * methodToTest {@link PageResource#render(HttpServletRequest, HttpServletResponse, String, String, String, String, String, String)}
+     * methodToTest {@link PageResource#render(HttpServletRequest, HttpServletResponse, String, String, String, String, String, String, String)}
      * Given Scenario: Create a page with URL Pattern, with a no publish content, and try to get it in ADMIN_MODE
      * ExpectedResult: Should return a 404 HTTP error
      *
@@ -914,12 +1261,12 @@ public class PageResourceTest {
         Thread.sleep(500);
 
         pageResource
-                .render(request, this.response, String.format("%s/text", baseUrl), PageMode.ADMIN_MODE.toString(), null,
+                .render(request, this.response, String.format("%s/text", baseUrl), null, PageMode.ADMIN_MODE.toString(), null,
                         "1", null, null);
     }
 
     /**
-     * methodToTest {@link PageResource#render(HttpServletRequest, HttpServletResponse, String, String, String, String, String, String)}
+     * methodToTest {@link PageResource#render(HttpServletRequest, HttpServletResponse, String, String, String, String, String, String, String)}
      * Given Scenario: Create a page with URL Pattern, with a no publish content, and try to get it in ADMIN_MODE
      * ExpectedResult: Should return a 404 HTTP error
      *
@@ -959,7 +1306,7 @@ public class PageResourceTest {
         Thread.sleep(500);
 
         pageResource
-                .render(request, this.response, String.format("%s/text", baseUrl), PageMode.LIVE.toString(), null,
+                .render(request, this.response, String.format("%s/text", baseUrl), null, PageMode.LIVE.toString(), null,
                         "1", null, null);
     }
 
@@ -1015,7 +1362,7 @@ public class PageResourceTest {
         when(request.getAttribute(WebKeys.HTMLPAGE_LANGUAGE)).thenReturn(String.valueOf(languageId));
 
         final Response response = pageResource
-                .loadJson(request, this.response, pageUri, null, null,
+                .loadJson(request, this.response, pageUri, null, null, null,
                         String.valueOf(languageId), null, null);
 
         RestUtilTest.verifySuccessResponse(response);
@@ -1055,7 +1402,7 @@ public class PageResourceTest {
         when(initDataObject.getUser()).thenReturn(APILocator.systemUser());
 
         final Response response = pageResource
-                .render(request, this.response, page.getURI(), modeParam, persona.getIdentifier(),
+                .render(request, this.response, page.getURI(), null, modeParam, persona.getIdentifier(),
                         String.valueOf(languageId), null, null);
 
         final PageView pageView = (PageView) ((ResponseEntityView) response.getEntity()).getEntity();
@@ -1118,7 +1465,7 @@ public class PageResourceTest {
         when(initDataObject.getUser()).thenReturn(APILocator.systemUser());
 
         final Response response = pageResourceWithHelper
-                .render(request, this.response, pageAsset.getURI(), modeParam, null,
+                .render(request, this.response, pageAsset.getURI(), null, modeParam, null,
                         String.valueOf(languageId), null, null);
 
         final EmptyPageView pageView = (EmptyPageView) ((ResponseEntityView) response.getEntity()).getEntity();
@@ -1138,7 +1485,7 @@ public class PageResourceTest {
         filtersUtil.publishVanityUrl(vanityURLContentlet2);
 
         final Response response2 = pageResourceWithHelper
-                .render(request, this.response, pageAsset.getURI(), modeParam, null,
+                .render(request, this.response, pageAsset.getURI(), null, modeParam, null,
                         String.valueOf(languageId), null, null);
 
         final EmptyPageView pageView2 = (EmptyPageView) ((ResponseEntityView) response2.getEntity()).getEntity();
@@ -1184,7 +1531,7 @@ public class PageResourceTest {
         when(request.getAttribute(WebKeys.HTMLPAGE_LANGUAGE)).thenReturn(String.valueOf(languageId));
 
         final Response response = pageResource
-                .render(request, this.response, page.getURI(), null, persona.getIdentifier(),
+                .render(request, this.response, page.getURI(), null, null, persona.getIdentifier(),
                         String.valueOf(languageId), null, null);
 
         final PageView pageView = (PageView) ((ResponseEntityView) response.getEntity()).getEntity();
@@ -1194,7 +1541,7 @@ public class PageResourceTest {
     }
 
     /***
-     * methodToTest {@link PageResource#render(HttpServletRequest, HttpServletResponse, String, String, String, String, String, String)}
+     * methodToTest {@link PageResource#render(HttpServletRequest, HttpServletResponse, String, String, String, String, String, String, String)}
      * Given Scenario: Create a page with two containers and a content in each of then
      * ExpectedResult: Should render the containers with the contents, the check it look into the render code the
      * content div <pre>assertTrue(code.indexOf("data-dot-object=\"contentlet\"") != -1)</pre>
@@ -1225,7 +1572,7 @@ public class PageResourceTest {
         when(request.getAttribute(WebKeys.HTMLPAGE_LANGUAGE)).thenReturn(String.valueOf(languageId));
 
         final Response response = pageResource
-                .render(request, this.response, page.getURI(), "EDIT_MODE", null,
+                .render(request, this.response, page.getURI(), null, "EDIT_MODE", null,
                         String.valueOf(languageId), null, null);
 
         final PageView pageView = (PageView) ((ResponseEntityView) response.getEntity()).getEntity();
@@ -1249,7 +1596,7 @@ public class PageResourceTest {
 
 
     /**
-     * methodToTest {@link PageResource#render(HttpServletRequest, HttpServletResponse, String, String, String, String, String, String)}
+     * methodToTest {@link PageResource#render(HttpServletRequest, HttpServletResponse, String, String, String, String, String, String, String)}
      * Given Scenario: Create a page with not LIVE version, then publish the page, and then update the page to crate a
      * new working version
      * ExpectedResult: Should return a LIVE attribute to true just in after the page is publish
@@ -1270,7 +1617,7 @@ public class PageResourceTest {
         when(initDataObject.getUser()).thenReturn(APILocator.systemUser());
 
         Response response = pageResource
-                .render(request, this.response, page.getURI(), PageMode.PREVIEW_MODE.toString(), null,
+                .render(request, this.response, page.getURI(), null, PageMode.PREVIEW_MODE.toString(), null,
                         String.valueOf(languageId), null, null);
 
         PageView pageView = (PageView) ((ResponseEntityView) response.getEntity()).getEntity();
@@ -1281,7 +1628,7 @@ public class PageResourceTest {
         APILocator.getContentletAPI().publish(page, user, false);
 
         response = pageResource
-                .render(request, this.response, page.getURI(), PageMode.PREVIEW_MODE.toString(), null,
+                .render(request, this.response, page.getURI(), null, PageMode.PREVIEW_MODE.toString(), null,
                         String.valueOf(languageId), null, null);
 
         pageView = (PageView) ((ResponseEntityView) response.getEntity()).getEntity();
@@ -1292,7 +1639,7 @@ public class PageResourceTest {
         APILocator.getContentletAPI().checkin(checkout, user, false);
 
         response = pageResource
-                .render(request, this.response, page.getURI(), PageMode.PREVIEW_MODE.toString(), null,
+                .render(request, this.response, page.getURI(), null, PageMode.PREVIEW_MODE.toString(), null,
                         String.valueOf(languageId), null, null);
 
         pageView = (PageView) ((ResponseEntityView) response.getEntity()).getEntity();
@@ -1352,7 +1699,7 @@ public class PageResourceTest {
         APILocator.getMultiTreeAPI().saveMultiTree(multiTree);
 
         final Response response = pageResource
-                .render(request, this.response, page.getURI(), modeParam, null,
+                .render(request, this.response, page.getURI(), null, modeParam, null,
                         String.valueOf(languageId), null, null);
 
         final HTMLPageAssetRendered htmlPageAssetRendered = (HTMLPageAssetRendered) ((ResponseEntityView) response.getEntity()).getEntity();
@@ -1459,7 +1806,7 @@ public class PageResourceTest {
         APILocator.getMultiTreeAPI().saveMultiTree(multiTree);
 
         final Response response = pageResource
-                .render(request, this.response, page.getURI(), modeParam, null,
+                .render(request, this.response, page.getURI(), null, modeParam, null,
                         String.valueOf(languageId), null, null);
 
         final HTMLPageAssetRendered htmlPageAssetRendered = (HTMLPageAssetRendered) ((ResponseEntityView) response.getEntity()).getEntity();
@@ -1493,7 +1840,7 @@ public class PageResourceTest {
 
     /**
      * <ul>
-     *     <li><b>Method to Test:</b> {@link PageResource#render(HttpServletRequest, HttpServletResponse, String, String, String, String, String, String)}</li>
+     *     <li><b>Method to Test:</b> {@link PageResource#render(HttpServletRequest, HttpServletResponse, String, String, String, String, String, String, String)}</li>
      *     <li><b>Given Scenario:</b> In Edit Mode, test the rest API</li>
      *     <li><b>Expected Result:</b> Receive the on-number-of-pages data attribute for the contentlet object inside rendered element.</li>
      * </ul>
@@ -1514,7 +1861,7 @@ public class PageResourceTest {
         final HTMLPageAsset pageOne = pageRenderTestOne.getPage();
         final Container container = pageRenderTestOne.getFirstContainer();
         final Contentlet testContent = pageRenderTestOne.addContent(container);
-        Response pageResponse = this.pageResource.render(this.request, this.response, pageOne.getURI(), modeParam, null,
+        Response pageResponse = this.pageResource.render(this.request, this.response, pageOne.getURI(), null, modeParam, null,
                 String.valueOf(languageId), null, null);
 
         final HTMLPageAssetRendered htmlPageAssetRendered =
@@ -1527,7 +1874,7 @@ public class PageResourceTest {
 
     /**
      * <ul>
-     *     <li><b>Method to Test:</b> {@link PageResource#render(HttpServletRequest, HttpServletResponse, String, String, String, String, String, String)}</li>
+     *     <li><b>Method to Test:</b> {@link PageResource#render(HttpServletRequest, HttpServletResponse, String, String, String, String, String, String, String)}</li>
      *     <li><b>Given Scenario:</b> The deviceInode is not set as part of the request</li>
      *     <li><b>Expected Result:</b> The {@link WebKeys#CURRENT_DEVICE} is removed from session</li>
      * </ul>
@@ -1536,14 +1883,14 @@ public class PageResourceTest {
     public void testCleanUpSessionWhenDeviceInodeIsNull() throws Exception {
         when(request.getAttribute(com.liferay.portal.util.WebKeys.USER)).thenReturn(user);
 
-        pageResource.render(request, response, pagePath, null, null, APILocator.getLanguageAPI().getDefaultLanguage().getLanguage(), null, null);
+        pageResource.render(request, response, pagePath, null, null, null, APILocator.getLanguageAPI().getDefaultLanguage().getLanguage(), null, null);
 
         verify(session).removeAttribute(WebKeys.CURRENT_DEVICE);
     }
 
     /**
      * <ul>
-     *     <li><b>Method to Test:</b> {@link PageResource#render(HttpServletRequest, HttpServletResponse, String, String, String, String, String, String)}</li>
+     *     <li><b>Method to Test:</b> {@link PageResource#render(HttpServletRequest, HttpServletResponse, String, String, String, String, String, String, String)}</li>
      *     <li><b>Given Scenario:</b> The deviceInode in the request is blank</li>
      *     <li><b>Expected Result:</b> The {@link WebKeys#CURRENT_DEVICE} is removed from session</li>
      * </ul>
@@ -1552,7 +1899,7 @@ public class PageResourceTest {
     public void testCleanUpSessionWhenDeviceInodeIsBlank() throws Exception {
         when(request.getAttribute(com.liferay.portal.util.WebKeys.USER)).thenReturn(user);
 
-        pageResource.render(request, response, pagePath, null, null, APILocator.getLanguageAPI().getDefaultLanguage().getLanguage(), "", null);
+        pageResource.render(request, response, pagePath, null, null, null, APILocator.getLanguageAPI().getDefaultLanguage().getLanguage(), "", null);
 
         verify(session).removeAttribute(WebKeys.CURRENT_DEVICE);
     }
@@ -1764,7 +2111,7 @@ public class PageResourceTest {
 
         final String myPagePath = String.format("/%s/%s", myFolderName, myPageName);
         final Response myResponse = pageResource
-                .loadJson(this.request, this.response, myPagePath, mode.name(), null,
+                .loadJson(this.request, this.response, myPagePath, null, mode.name(), null,
                         String.valueOf(languageId), null, futureIso8601);
 
         RestUtilTest.verifySuccessResponse(myResponse);
@@ -1851,7 +2198,7 @@ public class PageResourceTest {
     private void validatePageContents(final String pageUri, final String futureTimeMachineIso8601, final String expectedTitle, final boolean live)
             throws DotDataException, DotSecurityException {
         final Response endpointResponse = pageResource
-                .loadJson(this.request, this.response, pageUri, PageMode.LIVE.name(), null,
+                .loadJson(this.request, this.response, pageUri, null, PageMode.LIVE.name(), null,
                         "1", null, futureTimeMachineIso8601);
 
         RestUtilTest.verifySuccessResponse(endpointResponse);
@@ -2165,7 +2512,7 @@ public class PageResourceTest {
             addPermission(host, user, PermissionAPI.INDIVIDUAL_PERMISSION_TYPE, PermissionAPI.PERMISSION_READ);
 
             final Response endpointResponse = pageResource
-                    .loadJson(this.request, this.response, pageInfo.pageUri, PageMode.LIVE.name(), null,
+                    .loadJson(this.request, this.response, pageInfo.pageUri, null, PageMode.LIVE.name(), null,
                             "1", null, matchingFutureIso8601);
 
             RestUtilTest.verifySuccessResponse(endpointResponse);
@@ -2429,7 +2776,7 @@ public class PageResourceTest {
 
             // Test: PageMode.LIVE with future date before scheduled publication
             final Response pareResponse = pageResource
-                    .loadJson(this.request, this.response, pageInfo.pageUri, PageMode.LIVE.name(), null,
+                    .loadJson(this.request, this.response, pageInfo.pageUri, null, PageMode.LIVE.name(), null,
                             "1", null, queryDateIso8601);
 
             final PageView pageView = PageScenarioUtils.extractPageViewFromResponse(pareResponse);
@@ -2485,7 +2832,7 @@ public class PageResourceTest {
             addPermission(host, user, PermissionAPI.INDIVIDUAL_PERMISSION_TYPE, PermissionAPI.PERMISSION_READ);
 
             final Response noPublishDateResponse = pageResource
-                    .loadJson(this.request, this.response, pageInfo.pageUri, PageMode.LIVE.name(), null,
+                    .loadJson(this.request, this.response, pageInfo.pageUri, null, PageMode.LIVE.name(), null,
                             "1", null, null);
 
             //When no publish date is passed, we should get all contentlets that are valid!
@@ -2493,12 +2840,87 @@ public class PageResourceTest {
                     validateNoContentlets(noPublishDateResponse));
 
             final Response withFutureDatePassed = pageResource
-                    .loadJson(this.request, this.response, pageInfo.pageUri, PageMode.LIVE.name(), null,
+                    .loadJson(this.request, this.response, pageInfo.pageUri, null, PageMode.LIVE.name(), null,
                             "1", null, matchingFutureIso8601);
 
             //When publish date is passed, we should still get only valid content since the base case only created expired content in the past, so we should only get valid content
             assertTrue("All content returned should be the valid - publish date provided",
                     validateAllContentletTitlesContaining(withFutureDatePassed, "Valid"));
+
+        } finally {
+            TimeZone.setDefault(defaultZone);
+        }
+    }
+
+    /**
+     * Method to test: {@link PageResource#loadJson}
+     * Given scenario: A headless page holds content that is live right now: one item expiring in 2 days,
+     *                 one expiring in 30 days, one that never expires, and one not published until day 20.
+     *                 The page is requested with a Time Machine date of now + 10 days.
+     * Expected result: The item whose Online To has passed at the Time Machine date is excluded, while the
+     *                 still-valid items are returned. Requesting now + 25 days additionally shows the
+     *                 not-yet-published item, proving the Online From fallback is preserved.
+     * @see <a href="https://github.com/dotCMS/core/issues/36731">#36731</a>
+     */
+    @Test
+    public void TestFutureTimeMachineExcludesLiveContentExpiredAtTimeMachineDate() throws Exception {
+        final TimeZone defaultZone = TimeZone.getDefault();
+        try {
+            final TimeZone utc = TimeZone.getTimeZone("UTC");
+            TimeZone.setDefault(utc);
+
+            // Reference date is NOW, so this content really is live at request time -- that is precisely the
+            // scenario in which the live fallback used to resurrect expired content.
+            final Date now = new Date();
+            final PageInfo pageInfo = createTestPageWithContentConfigs(List.of(
+                    ContentConfig.validWithExpiration("TM Live Expiring Soon", 1, 2),
+                    ContentConfig.validWithExpiration("TM Live Expiring Later", 1, 30),
+                    ContentConfig.neverExpires("TM Live Never Expires", 1),
+                    ContentConfig.neverExpires("TM Not Published Yet", -20)
+            ), now);
+
+            HttpServletResponseThreadLocal.INSTANCE.setResponse(this.response);
+            HttpServletRequestThreadLocal.INSTANCE.setRequest(this.request);
+            when(request.getAttribute(WebKeys.PAGE_MODE_PARAMETER)).thenReturn(PageMode.LIVE);
+            when(request.getAttribute(com.liferay.portal.util.WebKeys.USER)).thenReturn(user);
+            addPermission(host, user, PermissionAPI.INDIVIDUAL_PERMISSION_TYPE, PermissionAPI.PERMISSION_READ);
+
+            // Sanity check: with no Time Machine date the expiring content IS live and returned. Without this,
+            // the assertions below could pass simply because the content was never live to begin with.
+            final PageView livePageView = extractPageViewFromResponse(pageResource.loadJson(this.request,
+                    this.response, pageInfo.pageUri, null, PageMode.LIVE.name(), null, "1", null, null));
+            assertEquals("Content expiring in 2 days must be live right now", 1,
+                    validateContentletTitlesContainingInternal(livePageView, "TM Live Expiring Soon").matched);
+            assertEquals("Content with a future publish date must not be live yet", 0,
+                    validateContentletTitlesContainingInternal(livePageView, "TM Not Published Yet").matched);
+
+            // Time Machine 10 days ahead: past the Online To of "Expiring Soon", before the Online From of
+            // "Not Published Yet".
+            final String tenDaysAhead = now.toInstant().plus(Duration.ofDays(10)).toString();
+            final PageView tenDaysView = extractPageViewFromResponse(pageResource.loadJson(this.request,
+                    this.response, pageInfo.pageUri, null, PageMode.LIVE.name(), null, "1", null, tenDaysAhead));
+
+            assertEquals("Content expired at the Time Machine date must be excluded", 0,
+                    validateContentletTitlesContainingInternal(tenDaysView, "TM Live Expiring Soon").matched);
+            assertEquals("Content expiring after the Time Machine date must be included", 1,
+                    validateContentletTitlesContainingInternal(tenDaysView, "TM Live Expiring Later").matched);
+            assertEquals("Content with no expire date must be included", 1,
+                    validateContentletTitlesContainingInternal(tenDaysView, "TM Live Never Expires").matched);
+            assertEquals("Content not yet published at the Time Machine date must be excluded", 0,
+                    validateContentletTitlesContainingInternal(tenDaysView, "TM Not Published Yet").matched);
+
+            // Time Machine 25 days ahead: the scheduled content is now past its Online From, so the live
+            // fallback for the publish-date case must keep working.
+            final String twentyFiveDaysAhead = now.toInstant().plus(Duration.ofDays(25)).toString();
+            final PageView twentyFiveDaysView = extractPageViewFromResponse(pageResource.loadJson(this.request,
+                    this.response, pageInfo.pageUri, null, PageMode.LIVE.name(), null, "1", null, twentyFiveDaysAhead));
+
+            assertEquals("Content past its publish date must be included", 1,
+                    validateContentletTitlesContainingInternal(twentyFiveDaysView, "TM Not Published Yet").matched);
+            assertEquals("Expired content must stay excluded further into the future", 0,
+                    validateContentletTitlesContainingInternal(twentyFiveDaysView, "TM Live Expiring Soon").matched);
+            assertEquals("Content expiring after the Time Machine date must still be included", 1,
+                    validateContentletTitlesContainingInternal(twentyFiveDaysView, "TM Live Expiring Later").matched);
 
         } finally {
             TimeZone.setDefault(defaultZone);
@@ -2532,7 +2954,7 @@ public class PageResourceTest {
 
             // Test with current date - should only show valid content
             final Response currentDateResponse = pageResource
-                    .loadJson(this.request, this.response, pageInfo.pageUri, PageMode.LIVE.name(), null,
+                    .loadJson(this.request, this.response, pageInfo.pageUri, null, PageMode.LIVE.name(), null,
                             "1", null, matchingFutureIso8601);
 
             final PageView pageView = extractPageViewFromResponse(currentDateResponse);
@@ -2700,7 +3122,7 @@ public class PageResourceTest {
                     .thenReturn(APILocator.systemUser());
 
             final Response response = pageResource
-                    .render(this.request, this.response, pageRenderTest.getPage().getURI(),
+                    .render(this.request, this.response, pageRenderTest.getPage().getURI(), null,
                             PageMode.EDIT_MODE.name(), null, "1", null, null);
 
             final PageView pageView = (PageView) ((ResponseEntityView<?>) response.getEntity()).getEntity();
@@ -2754,7 +3176,7 @@ public class PageResourceTest {
                     .thenReturn(APILocator.systemUser());
 
             final Response response = pageResource
-                    .render(this.request, this.response, pageRenderTest.getPage().getURI(),
+                    .render(this.request, this.response, pageRenderTest.getPage().getURI(), null,
                             PageMode.LIVE.name(), null, "1", null, null);
 
             final PageView pageView = (PageView) ((ResponseEntityView<?>) response.getEntity()).getEntity();

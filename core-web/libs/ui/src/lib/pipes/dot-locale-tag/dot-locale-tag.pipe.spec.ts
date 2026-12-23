@@ -1,4 +1,4 @@
-import { SpectatorPipe, createPipeFactory } from '@openng/spectator/jest';
+import { SpectatorPipe, createPipeFactory } from '@openng/spectator/vitest';
 
 import { DotLanguage } from '@dotcms/dotcms-models';
 
@@ -90,5 +90,23 @@ describe('DotLocaleTagPipe', () => {
 
     it('should return dash when language exists but has no isoCode', () => {
         expect(pipe.transform(3, mockLanguagesMap)).toBe('-');
+    });
+
+    describe('with the nameAndCode format', () => {
+        it('should return the language name followed by its isoCode', () => {
+            expect(pipe.transform(1, mockLanguagesMap, 'nameAndCode')).toBe('English (en)');
+        });
+
+        it('should return the language name alone when the language has no isoCode', () => {
+            expect(pipe.transform(3, mockLanguagesMap, 'nameAndCode')).toBe('French');
+        });
+
+        it('should return dash when language is not found in map', () => {
+            expect(pipe.transform(999, mockLanguagesMap, 'nameAndCode')).toBe('-');
+        });
+    });
+
+    it('should keep returning only the isoCode when the code format is explicit', () => {
+        expect(pipe.transform(1, mockLanguagesMap, 'code')).toBe('en');
     });
 });

@@ -15,6 +15,7 @@ import java.util.Collection;
 import java.util.List;
 import java.util.Map;
 import java.util.Optional;
+import java.util.Set;
 import java.util.stream.Collectors;
 
 public class ExperimentsFactoryImpl implements
@@ -25,7 +26,10 @@ public class ExperimentsFactoryImpl implements
             + "creation_date, created_by, last_modified_by, goals, lookback_window, running_ids) "
             + "VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?, ?)";
 
-    public static final String UPDATE_EXPERIMENT = "UPDATE experiment set name=?, description=?, status=?, " +
+    // page_id is updatable: an Experiment may be repointed at another Page while it is a DRAFT
+    // whose only Variant is the control (see ExperimentsResource#applyPageId). It was absent here,
+    // so the column was written once by the INSERT and never again.
+    public static final String UPDATE_EXPERIMENT = "UPDATE experiment set page_id=?, name=?, description=?, status=?, " +
             "traffic_proportion=?, traffic_allocation=?, mod_date=?, scheduling=?, "
             + " creation_date=?, created_by=?, last_modified_by=?, goals=?, lookback_window=?, running_ids=?"
             + " WHERE id=?";
@@ -41,6 +45,9 @@ public class ExperimentsFactoryImpl implements
     public static final String NAME_FILTER = "AND name LIKE ?";
 
     public static final String STATUS_FILTER = "SELECT * from experiment WHERE status = ?";
+
+    private static final String COUNT_BY_STATUS_IN =
+            "SELECT COUNT(*) AS total FROM experiment WHERE status IN (";
 
     private static final String ACTIVE_EXPERIMENTS_BY_PAGE = "SELECT experiment.* " +
     "FROM experiment " +
@@ -76,7 +83,7 @@ public class ExperimentsFactoryImpl implements
                     .addParam(id)
                     .loadObjectResults();
             if (results.isEmpty()) {
-                Logger.debug(this, "Experiment with id: " + id + " not found");
+                Logger.debug(this, () -> "Experiment with id: " + id + " not found");
                 return Optional.empty();
             }
 
@@ -160,6 +167,7 @@ public class ExperimentsFactoryImpl implements
 
         DotConnect dc = new DotConnect();
         dc.setSQL(UPDATE_EXPERIMENT);
+        dc.addParam(experiment.pageId());
         dc.addParam(experiment.name());
         dc.addParam(experiment.description().orElse(""));
         dc.addParam(experiment.status().name());
@@ -196,5 +204,30 @@ public class ExperimentsFactoryImpl implements
 
             return TransformerLocator.createExperimentTransformer(results).list;
         });
+    }
+
+    @Override
+    public int countByStatuses(final Set<AbstractExperiment.Status> statuses) throws DotDataException {
+        if (statuses == null || statuses.isEmpty()) {
+            return 0;
+        }
+        final String placeholders = statuses.stream()
+                .map(ignored -> "?")
+                .collect(Collectors.joining(", "));
+        final String sql = COUNT_BY_STATUS_IN + placeholders + ")";
+
+        final DotConnect dc = new DotConnect().setSQL(sql);
+        statuses.forEach(status -> dc.addParam(status.name()));
+
+        final List<Map<String, Object>> result = dc.loadObjectResults();
+        return Integer.parseInt(String.valueOf(result.get(0).get("total")));
+    }
+
+    @Override
+    public void acquireFreeSlotLock() throws DotDataException {
+        // nosemgrep: gitlab.find_sec_bugs.CUSTOM_INJECTION-2 -- static SQL, no runtime input
+        new DotConnect()
+                .setSQL("SELECT pg_advisory_xact_lock(hashtext('experiment_free_slot'))")
+                .loadObjectResults();
     }
 }

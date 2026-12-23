@@ -13,6 +13,7 @@ import { DEFAULT_VARIANT_ID, DotLanguage } from '@dotcms/dotcms-models';
 import { DotCMSPage, DotCMSPageAsset } from '@dotcms/types';
 
 import { PERSONA_KEY } from '../../../shared/consts';
+import { UVE_STATUS } from '../../../shared/enums';
 import { normalizeQueryParams } from '../../../utils';
 import { TranslateProps, UVEState } from '../../models';
 import { withHistory } from '../history/withHistory';
@@ -26,6 +27,13 @@ import { withHistory } from '../history/withHistory';
  * @export
  * @interface PageLoadingConfigState
  */
+/**
+ * Where a `pageAssetResponse` actually came from. Tracked explicitly on the response itself
+ * so consumers (the headless iframe push gate, chiefly) never have to infer provenance from
+ * side-signals like `requestMetadata` presence — see dotCMS/core#37097.
+ */
+export type PageAssetSource = 'rest' | 'graphql';
+
 export interface PageLoadingConfigState {
     isClientReady: boolean;
     requestMetadata: {
@@ -35,18 +43,30 @@ export interface PageLoadingConfigState {
     pageAssetResponse: {
         pageAsset: DotCMSPageAsset;
         content?: Record<string, unknown>;
+        source?: PageAssetSource;
     };
+    /**
+     * Whether a HEADLESS client has already been told (`UVE_RELOAD_PAGE`) to reload itself
+     * because the stored asset isn't GraphQL-sourced yet. Bounds the reload effect to one
+     * request per non-resolved streak — see dotCMS/core#37097's regression: without this,
+     * every CLIENT_READY re-announcement (which unconditionally re-patches `requestMetadata`
+     * in `setCustomClient`, changing `pageAsset()`'s reference) re-fires the reload effect,
+     * and each reload triggers a fresh CLIENT_READY, looping indefinitely.
+     */
+    pageReloadPending: boolean;
 }
 
 export type PageClientResponse = {
     pageAsset: DotCMSPageAsset;
     content?: Record<string, unknown>;
+    source?: PageAssetSource;
     requestMetadata: { query: string; variables: Record<string, string> } | null;
 };
 
 export type PageSnapshot =
     | (DotCMSPageAsset & {
           content?: Record<string, unknown>;
+          source?: PageAssetSource;
           requestMetadata?: { query: string; variables: Record<string, string> } | null;
           clientResponse?: PageClientResponse | null;
       })
@@ -61,6 +81,12 @@ export interface PageComputed {
     pageURI: Signal<string>;
     pageVariantId: Signal<string>;
     pageTranslateProps: Signal<TranslateProps>;
+    /**
+     * The language the page finished loading in when the page has no version in it, or `null`.
+     * dotCMS renders such a page through language fallback; the editor warns about it and offers
+     * to create that version.
+     */
+    $pageMissingLanguage: Signal<DotLanguage | null>;
     pageFriendlyParams: Signal<Record<string, string>>;
 }
 
@@ -74,11 +100,19 @@ export interface WithPageMethods extends PageComputed {
     pageAssetResponse: () => {
         pageAsset: DotCMSPageAsset;
         content?: Record<string, unknown>;
+        source?: PageAssetSource;
     } | null;
     isClientReady: () => boolean;
+    pageReloadPending: () => boolean;
 
     // Page loading configuration methods
     setIsClientReady: (isClientReady: boolean) => void;
+    /**
+     * Marks whether a HEADLESS client has already been asked to reload itself for the
+     * current non-GraphQL-sourced streak. Set `true` right before sending `UVE_RELOAD_PAGE`;
+     * cleared on a fresh navigation or once the asset resolves to `'graphql'`.
+     */
+    setPageReloadPending: (pending: boolean) => void;
     setCustomClient: (requestMetadata: {
         query: string;
         variables: Record<string, string>;
@@ -91,10 +125,15 @@ export interface WithPageMethods extends PageComputed {
      * request metadata.
      */
     resetRequestMetadata: () => void;
-    /** Updates page asset (and optionally content). Omit content to merge; include content to replace. */
+    /**
+     * Updates page asset (and optionally content). Omit content to merge; include content to
+     * replace. Omit source to inherit the current response's source (e.g. a mutate-in-place
+     * edit); include it to set it explicitly (every genuine REST/GraphQL fetch must).
+     */
     setPageAsset: (payload: {
         pageAsset: DotCMSPageAsset;
         content?: Record<string, unknown>;
+        source?: PageAssetSource;
     }) => void;
     resetClientConfiguration: () => void;
     /**
@@ -117,7 +156,8 @@ export interface WithPageMethods extends PageComputed {
 const pageLoadingConfigState: PageLoadingConfigState = {
     requestMetadata: null,
     pageAssetResponse: null,
-    isClientReady: false
+    isClientReady: false,
+    pageReloadPending: false
 };
 
 /**
@@ -151,6 +191,9 @@ export function withPage() {
                 setIsClientReady: (isClientReady: boolean) => {
                     patchState(store, { isClientReady });
                 },
+                setPageReloadPending: (pending: boolean) => {
+                    patchState(store, { pageReloadPending: pending });
+                },
                 setCustomClient: ({ query, variables }) => {
                     patchState(store, {
                         requestMetadata: {
@@ -165,13 +208,18 @@ export function withPage() {
                 setPageAsset: (payload) => {
                     const current = store.pageAssetResponse();
                     const content = 'content' in payload ? payload.content : current?.content;
+                    const source = 'source' in payload ? payload.source : current?.source;
                     const nextResponse = {
                         pageAsset: payload.pageAsset,
-                        ...(content !== undefined && { content })
+                        ...(content !== undefined && { content }),
+                        ...(source !== undefined && { source })
                     };
                     patchState(store, {
                         pageAssetResponse: nextResponse,
-                        editorStyleSchemas: payload.pageAsset.page.styleEditorSchemas ?? []
+                        editorStyleSchemas: payload.pageAsset.page.styleEditorSchemas ?? [],
+                        // A GraphQL-sourced asset resolves the streak a pending reload was
+                        // requested for — clear it so a future non-GraphQL streak can ask again.
+                        ...(source === 'graphql' && { pageReloadPending: false })
                     });
                 },
                 setPageAssetResponseOptimistic: (
@@ -196,6 +244,7 @@ export function withPage() {
                     patchState(store, {
                         pageAssetResponse: null,
                         isClientReady: false,
+                        pageReloadPending: false,
                         history: [],
                         historyPointer: -1
                     });
@@ -205,9 +254,13 @@ export function withPage() {
                     // fresh state, but keep `pageAssetResponse` so chrome
                     // and overlays don't unmount mid-navigation. The new
                     // asset will replace the old via setPageAsset when the
-                    // fetch resolves.
+                    // fetch resolves. pageReloadPending resets too: a fresh
+                    // fetch attempt deserves its own single reload request if
+                    // it also lands REST-sourced, rather than inheriting a
+                    // stale "already asked" flag from the page being left.
                     patchState(store, {
                         isClientReady: false,
+                        pageReloadPending: false,
                         history: [],
                         historyPointer: -1
                     });
@@ -246,6 +299,7 @@ export function withPage() {
                 return {
                     ...asset,
                     content: response.content,
+                    source: response.source,
                     requestMetadata,
                     clientResponse
                 };
@@ -296,6 +350,19 @@ export function withPage() {
                 };
             });
 
+            // Only a page that finished loading counts: while one loads, the language may still be
+            // the previous page's. A language missing from `pageLanguages` counts as unknown, not
+            // as missing; every load refreshes that list with all the system's languages.
+            const $pageMissingLanguage = computed<DotLanguage | null>(() => {
+                if (store.uveStatus() !== UVE_STATUS.LOADED) {
+                    return null;
+                }
+
+                const { currentLanguage } = pageTranslateProps();
+
+                return currentLanguage && !currentLanguage.translated ? currentLanguage : null;
+            });
+
             const pageFriendlyParams = computed(() => {
                 const params = {
                     ...(store.pageParams() ?? {}),
@@ -314,6 +381,7 @@ export function withPage() {
                 pageURI,
                 pageVariantId,
                 pageTranslateProps,
+                $pageMissingLanguage,
                 pageFriendlyParams
             } satisfies PageComputed & {
                 $requestWithParams: Signal<{

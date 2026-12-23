@@ -1,0 +1,7 @@
+<dot-content-type-filter
+    [selectedBaseTypes]="$baseTypes()"
+    [selectedContentTypes]="$contentTypes()"
+    [allowedBaseTypes]="$allowedBaseTypes()"
+    [baseTypeLabels]="$baseTypeLabels()"
+    (selectionChange)="onSelectionChange($event)"
+    (contentTypesMissing)="onContentTypesMissing($event)" />

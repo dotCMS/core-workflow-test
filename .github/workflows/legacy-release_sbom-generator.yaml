@@ -17,7 +17,7 @@ jobs:
 
     steps:
       - name: Checkout core-test-results repository
-        uses: actions/checkout@v3
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           repository: dotCMS/core-test-results
           token: ${{ secrets.GITHUB_TOKEN }}
@@ -51,7 +51,10 @@ jobs:
 
       - name: Scan Docker Image with Syft
         run: |
-          pipx run anchore_syft dotcms/dotcms:${{ env.DOTCMS_VERSION }} -o cyclonedx-xml > core-test-results/sbom/cyclonedx.json
+          # --spec + explicit `syft` app: upstream renamed its exposed scripts and an
+          # unpinned `pipx run anchore_syft` stopped resolving (#36755). Version pinned
+          # so a future packaging change can't silently break releases again.
+          pipx run --spec anchore_syft==1.18.1 syft dotcms/dotcms:${{ env.DOTCMS_VERSION }} -o cyclonedx-xml > core-test-results/sbom/cyclonedx.json
 
       - name: Rename SBOM file with dotCMS version
         run: |

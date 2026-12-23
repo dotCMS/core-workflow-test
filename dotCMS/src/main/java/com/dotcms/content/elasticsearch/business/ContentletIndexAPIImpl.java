@@ -1,5 +1,7 @@
 package com.dotcms.content.elasticsearch.business;
 
+import com.dotcms.cost.RequestCost;
+import com.dotcms.cost.RequestPrices.Price;
 import static com.dotcms.content.index.IndexConfigHelper.haltMigration;
 import static com.dotcms.content.index.IndexConfigHelper.isMigrationComplete;
 import static com.dotcms.content.index.IndexConfigHelper.isMigrationNotStarted;
@@ -8,11 +10,6 @@ import static com.dotcms.content.index.IndexConfigHelper.isReadEnabled;
 import static com.dotcms.content.index.IndexConfigHelper.logShadowWriteFailure;
 import static com.dotmarketing.util.StringUtils.builder;
 
-import com.dotcms.api.system.event.message.MessageSeverity;
-import com.dotcms.api.system.event.message.MessageType;
-import com.dotcms.api.system.event.message.SystemMessageEventUtil;
-import com.dotcms.api.system.event.message.builder.SystemMessage;
-import com.dotcms.api.system.event.message.builder.SystemMessageBuilder;
 import com.dotcms.api.web.HttpServletRequestThreadLocal;
 import com.dotcms.business.CloseDBIfOpened;
 import com.dotcms.business.WrapInTransaction;
@@ -24,8 +21,15 @@ import com.dotcms.content.elasticsearch.util.MappingHelper;
 import com.dotcms.content.index.ContentletIndexOperations;
 import com.dotcms.content.index.IndexAPI;
 import com.dotcms.content.index.IndexAPIImpl;
+import com.dotcms.content.index.IndexConfigHelper.MigrationPhase;
+import com.dotcms.content.index.IndexDocumentConstraints;
+import com.dotcms.content.index.IndexDocumentViolation;
+import com.dotcms.content.index.MigrationHaltReport;
 import com.dotcms.content.index.opensearch.IndexStartupValidator;
+import com.dotcms.content.index.opensearch.OSIndexAPIImpl;
+import com.dotcms.content.index.opensearch.OSIndexAPIImpl.ConnectionFailureKind;
 import com.dotcms.content.index.IndexTag;
+import com.dotcms.content.index.IndexTimestamp;
 import com.dotcms.content.index.PhaseRouter;
 import com.dotcms.content.index.VersionedIndices;
 import com.dotcms.content.index.VersionedIndicesAPI;
@@ -39,6 +43,7 @@ import com.dotcms.content.index.opensearch.ContentletIndexOperationsOS;
 import com.dotcms.content.model.annotation.IndexLibraryIndependent;
 import com.dotcms.content.model.annotation.IndexRouter;
 import com.dotcms.content.model.annotation.IndexRouter.IndexAccess;
+import com.dotcms.contenttype.model.field.Field;
 import com.dotcms.contenttype.model.type.ContentType;
 import com.dotcms.exception.ExceptionUtil;
 import com.dotcms.rest.api.v1.DotObjectMapperProvider;
@@ -47,8 +52,10 @@ import com.dotcms.variant.model.Variant;
 import com.dotmarketing.business.APILocator;
 import com.dotmarketing.business.CacheLocator;
 import com.dotmarketing.business.DotStateException;
+import com.dotmarketing.business.FactoryLocator;
 import com.dotmarketing.common.db.DotConnect;
 import com.dotmarketing.common.reindex.BulkProcessorListener;
+import com.dotmarketing.common.reindex.FailedIndexingNotifier;
 import com.dotmarketing.common.reindex.ReindexEntry;
 import com.dotmarketing.common.reindex.ReindexQueueAPI;
 import com.dotmarketing.common.reindex.ReindexThread;
@@ -73,7 +80,6 @@ import com.dotmarketing.util.UtilMethods;
 import com.fasterxml.jackson.databind.ObjectMapper;
 import com.google.common.annotations.VisibleForTesting;
 import com.google.common.collect.ImmutableList;
-import com.liferay.portal.language.LanguageUtil;
 import com.liferay.portal.model.User;
 import com.liferay.portal.util.PortalUtil;
 import com.liferay.util.StringPool;
@@ -83,7 +89,7 @@ import io.vavr.control.Try;
 import java.io.IOException;
 import java.sql.Connection;
 import java.time.Duration;
-import java.time.LocalDateTime;
+import java.time.Instant;
 import java.util.ArrayList;
 import java.util.Arrays;
 import java.util.Collection;
@@ -175,6 +181,8 @@ public class ContentletIndexAPIImpl implements ContentletIndexAPI {
     private final PhaseRouter<ContentletIndexOperations> router;
 
     private static final ObjectMapper objectMapper = DotObjectMapperProvider.createDefaultMapper();
+    /** Predicts which index documents the engine clients' JSON parser would refuse (#37269). */
+    private static final IndexDocumentConstraints documentConstraints = new IndexDocumentConstraints();
 
     /**
      * Max seconds a single reindex-journal entry may spend loading/mapping its contentlets
@@ -188,7 +196,16 @@ public class ContentletIndexAPIImpl implements ContentletIndexAPI {
             new ReindexMappingRunner(
                     () -> Config.getIntProperty(REINDEX_CONTENTLET_MAPPING_TIMEOUT_SECONDS, 120),
                     Config.getIntProperty("REINDEX_CONTENTLET_MAPPING_MAX_THREADS", 8),
+                    Config.getIntProperty("REINDEX_CONTENTLET_MAPPING_MAX_ABANDONED", 32),
                     DbConnectionFactory::closeSilently));
+
+    /**
+     * The process-wide mapping guard, for health reporting. Its counters describe whether content
+     * indexing is able to make progress at all — see {@link ReindexMappingRunner}.
+     */
+    public static ReindexMappingRunner sharedMappingRunner() {
+        return mappingRunner.get();
+    }
 
     public ContentletIndexAPIImpl() {
         this(new ContentletIndexOperationsES(),
@@ -379,11 +396,13 @@ public class ContentletIndexAPIImpl implements ContentletIndexAPI {
             final ContentletIndexOperations ops;
             final IndexBulkProcessor proc;
             /**
-             * {@code true} when OS is acting as the <em>shadow index</em> (Phases 1 and 2).
+             * {@code true} when OS is acting as the <em>shadow index</em>: Phase 1 only, the one
+             * dual-write phase in which ES still serves reads ({@code !isReadEnabled()} in
+             * {@link ContentletIndexAPIImpl#createBulkProcessor}).
              *
              * <p>The shadow index replicates every ES write but is not yet the source of truth.
-             * It transitions to the primary index in Phase 3, at which point this flag is
-             * {@code false} and failures propagate normally.</p>
+             * From Phase 2 on OS serves reads, so this flag is {@code false} and its failures
+             * propagate normally.</p>
              *
              * <p>While {@code true}: failures are fire-and-forget — logged at warn level but
              * never re-thrown, so an OS flush error cannot mask a successful ES flush.</p>
@@ -406,6 +425,14 @@ public class ContentletIndexAPIImpl implements ContentletIndexAPI {
 
         List<Entry> entries() {
             return entries;
+        }
+
+        /** Forwards the withhold to every provider's processor, primary and shadow alike. */
+        @Override
+        public void withhold(final String identifier) {
+            for (final Entry entry : entries) {
+                entry.proc.withhold(identifier);
+            }
         }
 
         @Override
@@ -666,6 +693,72 @@ public class ContentletIndexAPIImpl implements ContentletIndexAPI {
         return primaryResult;
     }
 
+    /**
+     * Applies the custom index mapping of a newly created field to the indices that are currently
+     * live, asking each search provider for the names that it owns.
+     *
+     * <p>The providers do not share index names. Elasticsearch names come from the legacy pointer
+     * store and OpenSearch names from the versioned one, and on an instance whose Elasticsearch
+     * indices already existed before the migration the two differ in timestamp as well as in the
+     * {@code .os} marker, so a name taken from one store cannot be translated into the other's.
+     * Resolving the name per provider is what keeps the mapping on the right index — and it is
+     * also what makes the mapping arrive at all once Elasticsearch is decommissioned and its
+     * pointer store is no longer maintained.</p>
+     *
+     * <p>A provider that cannot be reached is logged and skipped, so a problem on one search
+     * engine neither blocks the other nor fails the transaction that created the field.</p>
+     *
+     * @param field the {@link Field} that was just created
+     */
+    @Override
+    public void addCustomMappingForNewField(final Field field) {
+        addCustomMappingForNewField(field, MappingHelper.getInstance());
+    }
+
+    /**
+     * Same as {@link #addCustomMappingForNewField(Field)}, with the mapping helper supplied by the
+     * caller so that tests can observe which indices each provider was handed without needing a
+     * running cluster or the {@link MappingHelper} singleton.
+     *
+     * @param field  the {@link Field} that was just created
+     * @param helper the helper that applies the field's mapping to a provider's indices
+     */
+    @VisibleForTesting
+    void addCustomMappingForNewField(final Field field, final MappingHelper helper) {
+        for (final ContentletIndexOperations ops : router.writeProviders()) {
+            final ProviderIndices indices = loadProviderIndicesQuietly(ops);
+            if (indices == null) {
+                continue;
+            }
+            final IndexTag tag = ops == operationsES ? IndexTag.ES : IndexTag.OS;
+
+            // The reindex pair is included on purpose: content is written to it while a full
+            // reindex runs, so a field created mid-reindex would otherwise be dynamically mapped
+            // in the index that is about to become live — and dynamic mapping cannot be re-typed
+            // afterwards, which would reintroduce this very defect at switchover.
+            final List<String> targets = indices.activeIndices();
+            if (targets.isEmpty()) {
+                Logger.warn(this.getClass(), String.format(
+                        "No active %s index resolved for field '%s': its mapping was not applied to"
+                        + " that provider. Check the %s index pointer store.",
+                        tag, field.name(), tag));
+                continue;
+            }
+            try {
+                helper.addCustomMapping(field, targets, tag);
+            } catch (Exception e) {
+                final String message = String.format(
+                        "Error setting the %s mapping for field '%s' on indices %s: %s",
+                        tag, field.name(), targets, e.getMessage());
+                if (ops == router.readProvider()) {
+                    Logger.error(this.getClass(), message, e);
+                } else {
+                    Logger.warnAndDebug(this.getClass(), message, e);
+                }
+            }
+        }
+    }
+
 
     /**
      * Create an index exclusively in one of the SE Providers.
@@ -745,9 +838,9 @@ public class ContentletIndexAPIImpl implements ContentletIndexAPI {
         // also surface on the create attempt) stays traceable instead of being silently swallowed.
         final boolean alreadyExists = Try.of(() -> providerApi.indexExists(physicalName))
                 .onFailure(e -> Logger.debug(this,
-                        "Bootstrap existence probe failed for " + physicalName
+                        e, () -> "Bootstrap existence probe failed for " + physicalName
                         + " — treating as 'does not exist' and attempting create: "
-                        + e.getMessage(), e))
+                        + e.getMessage()))
                 .getOrElse(false);
         if (alreadyExists) {
             // Orphan: exists in cluster, missing from store (see method javadoc). Decide by doc
@@ -762,10 +855,15 @@ public class ContentletIndexAPIImpl implements ContentletIndexAPI {
                     .getOrElse(-1L);
 
             if (docCount != 0L) {
-                // Populated (or unknown): reuse in place, untouched. A dotCMS-created index already
-                // carries the full settings + base mapping + custom mapping, so nothing needs to be
-                // (re)applied. Deleting it would force a full reindex (hours, degraded search) —
-                // not justified to clean up an orphan.
+                // Populated (or unknown): reuse in place rather than delete — deleting would force
+                // a full reindex (hours, degraded search), not justified to clean up an orphan.
+                //
+                // The custom mapping is NOT re-applied here — see #36353. The content mapping
+                // references the custom analyzer `my_analyzer`, a static setting that can only be
+                // applied at index creation, so a putMapping-only re-assert against an index that
+                // was not created with dotCMS settings is rejected per content type and leaves the
+                // index half-mapped. QA failed TC-003 on exactly that. An index that is populated
+                // but missing field mappings is repaired by a reindex, not from here.
                 Logger.info(this, String.format(
                         "Bootstrap: orphaned %s index found with %s document(s); reusing in place"
                         + " (not deleting, not remapping): %s",
@@ -844,12 +942,15 @@ public class ContentletIndexAPIImpl implements ContentletIndexAPI {
             return initOSCatchup();
         }
 
-        final String ts = ContentletIndexAPI.threadSafeTimestampFormatter.format(LocalDateTime.now());
-        bootstrapAndPoint(ts, esNeeded, osNeeded);
+        final String ts = IndexTimestamp.now();
+        final boolean osPointed = bootstrapAndPoint(ts, esNeeded, osNeeded);
 
+        // The OS suffix is reported only when the OS bootstrap actually registered its indices:
+        // advertising a suffix after an absorbed failure would break the documented invariant that
+        // a non-empty suffix names an existing index (issue #36222).
         return ImmutableIndexStartResult.builder()
                 .indexSuffixES(esNeeded ? ts : "")
-                .indexSuffixOS(osNeeded ? ts : "")
+                .indexSuffixOS(osPointed ? ts : "")
                 .build();
     }
 
@@ -865,12 +966,16 @@ public class ContentletIndexAPIImpl implements ContentletIndexAPI {
      *
      * <p>Applies to all phases.</p>
      *
-     * @param ts       timestamp string produced by {@link ContentletIndexAPI#threadSafeTimestampFormatter}
+     * <p>ES is bootstrapped first so that a shadow-phase OS failure — which is absorbed by
+     * {@link #handleOsBootstrapFailure} — can never leave ES without indices (issue #36222).</p>
+     *
+     * @param ts       timestamp string produced by {@link IndexTimestamp#now()}
      * @param needsES  {@code true} when ES working/live indices must be created
      * @param needsOS  {@code true} when OS working/live indices must be created
      * @throws DotDataException on persistence or creation failure
      */
-    private void bootstrapAndPoint(final String ts,
+    @VisibleForTesting
+    boolean bootstrapAndPoint(final String ts,
                                    final boolean needsES,
                                    final boolean needsOS) throws DotDataException {
 
@@ -880,8 +985,9 @@ public class ContentletIndexAPIImpl implements ContentletIndexAPI {
             bootstrapAndPointES(workingName, liveName);
         }
         if(needsOS) {
-            bootstrapAndPointOS(workingName, liveName);
+            return bootstrapAndPointOS(workingName, liveName);
         }
+        return false;
     }
 
 
@@ -917,13 +1023,13 @@ public class ContentletIndexAPIImpl implements ContentletIndexAPI {
                     .orElse(workingLogical);
             Logger.info(this, "OS recovery: recreating missing OS cluster index — working="
                     + workingLogical + ", live=" + liveLogical);
-            bootstrapAndPointOS(workingLogical, liveLogical);
+            final boolean osPointed = bootstrapAndPointOS(workingLogical, liveLogical);
             // indexSuffixOS is a pure timestamp — strip the .os tag locally before parsing it out.
             final String workingBase = IndexTag.strip(workingLogical);
             final int lastUnder = workingBase.lastIndexOf('_');
             final String suffix = lastUnder >= 0 ? workingBase.substring(lastUnder + 1) : "";
             return ImmutableIndexStartResult.builder()
-                    .indexSuffixES("").indexSuffixOS(suffix).build();
+                    .indexSuffixES("").indexSuffixOS(osPointed ? suffix : "").build();
         }
 
         // Case 2: OS DB empty — mirror ES names (migration catchup, Phases 1/2).
@@ -934,22 +1040,22 @@ public class ContentletIndexAPIImpl implements ContentletIndexAPI {
                     ? stripClusterPrefix(esInfo.getLive()) : workingLogical;
             Logger.info(this, "OS catchup: mirroring ES names — working=" + workingLogical
                     + ", live=" + liveLogical);
-            bootstrapAndPointOS(workingLogical, liveLogical);
+            final boolean osPointed = bootstrapAndPointOS(workingLogical, liveLogical);
             final int lastUnder = workingLogical.lastIndexOf('_');
             final String suffix = lastUnder >= 0 ? workingLogical.substring(lastUnder + 1) : "";
             return ImmutableIndexStartResult.builder()
-                    .indexSuffixES("").indexSuffixOS(suffix).build();
+                    .indexSuffixES("").indexSuffixOS(osPointed ? suffix : "").build();
         }
 
         // Case 3: no record in either store — fresh install or data-loss scenario.
         Logger.warn(this, "OS catchup: no OS or ES index record found;"
                 + " bootstrapping OS with fresh timestamp");
-        final String ts = ContentletIndexAPI.threadSafeTimestampFormatter
-                .format(LocalDateTime.now());
-        bootstrapAndPointOS(IndexType.WORKING.getPrefix() + "_" + ts,
-                            IndexType.LIVE.getPrefix()    + "_" + ts);
+        final String ts = IndexTimestamp.now();
+        final boolean osPointed = bootstrapAndPointOS(
+                IndexType.WORKING.getPrefix() + "_" + ts,
+                IndexType.LIVE.getPrefix()    + "_" + ts);
         return ImmutableIndexStartResult.builder()
-                .indexSuffixES("").indexSuffixOS(ts).build();
+                .indexSuffixES("").indexSuffixOS(osPointed ? ts : "").build();
     }
 
     /**
@@ -1013,15 +1119,22 @@ public class ContentletIndexAPIImpl implements ContentletIndexAPI {
      * not yet initialised.</p>
      *
      * <p>If either {@link #createContentIndex} call returns {@code false} (soft failure),
-     * the error is logged but execution continues and {@link #pointOS} is still called.
-     * A hard failure propagates as {@link DotDataException}.</p>
+     * the error is logged but execution continues and {@link #pointOS} is still called.</p>
+     *
+     * <p><b>Hard failures are phase-aware</b> (issue #36222): in a dual-write phase the failure is
+     * absorbed by {@link #handleOsBootstrapFailure} — the migration is halted (ES-only) and
+     * {@link #pointOS} is skipped — so an OS-side problem never aborts index initialisation for ES.
+     * In Phase 3 (OS is the primary store) it propagates as {@link DotDataException}.</p>
      *
      * @param workingName logical working index name (no cluster prefix, no vendor tag)
      * @param liveName    logical live index name (no cluster prefix, no vendor tag)
-     * @throws DotDataException if index creation throws {@link IOException} or the OS
-     *                          store cannot be updated
+     * @return {@code true} when the OS indices were registered in the OS index store; {@code false}
+     *         when the bootstrap was skipped or absorbed, so callers do not advertise an OS index
+     *         that does not exist
+     * @throws DotDataException if index creation fails in Phase 3, or the OS store cannot be updated
      */
-    private void bootstrapAndPointOS(final String workingName, final String liveName)
+    @VisibleForTesting
+    boolean bootstrapAndPointOS(final String workingName, final String liveName)
             throws DotDataException {
 
         // Separation gate (issue #36419): OS must be a SEPARATE cluster from ES. Config-only,
@@ -1039,7 +1152,7 @@ public class ContentletIndexAPIImpl implements ContentletIndexAPI {
                     + " (see the preceding error for the cause — e.g. ES/OS endpoint overlap or"
                     + " an unresolved OS config). Migration halted (now ES-only).");
             haltMigration();
-            return;
+            return false;
         }
 
         // Connection gate (issue #36244): verify OS reachability BEFORE creating OS indices.
@@ -1061,7 +1174,7 @@ public class ContentletIndexAPIImpl implements ContentletIndexAPI {
                     + ", live=" + liveName + "): OS was unreachable and the migration was halted"
                     + " (now ES-only). OS indices will be created on a later restart once OS is"
                     + " reachable and the migration phase is re-enabled.");
-            return;
+            return false;
         }
 
         boolean result;
@@ -1069,7 +1182,14 @@ public class ContentletIndexAPIImpl implements ContentletIndexAPI {
             // Targeted: executed directly against this provider only. No phase fan-out here.
             result = createContentIndex(workingName, 1, IndexTag.OS);
             result &= createContentIndex(liveName, 1, IndexTag.OS);
-        } catch (IOException e) {
+        } catch (Exception e) {
+            // Exception (not IOException): the OS client also reports rejections as unchecked
+            // DotStateException — e.g. the HTTP 403 raised when the OS user's role does not cover
+            // the dotCMS index-name prefix (issue #36222). Catching only IOException let those
+            // escape uncaught, aborting the whole index bootstrap (ES included).
+            if (handleOsBootstrapFailure(workingName, liveName, e)) {
+                return false;
+            }
             throw new DotDataException(String.format(
                     "Error creating content indices for indices[ %s ,%s ] with message: %s",
                     workingName, liveName, e.getMessage()), e);
@@ -1081,6 +1201,98 @@ public class ContentletIndexAPIImpl implements ContentletIndexAPI {
         }
         pointOS(operationsOS.toPhysicalName(workingName),
                 operationsOS.toPhysicalName(liveName), null, null);
+        return true;
+    }
+
+    /**
+     * Phase-aware handling of a hard OpenSearch index-creation failure — working/live bootstrap
+     * ({@link #bootstrapAndPointOS}) and reindex slots ({@link #initAndPointReindex}) share this
+     * policy (issue #36222).
+     *
+     * <p>Mirrors the outcome policy of the OS connection gate
+     * ({@code OSIndexAPIImpl.waitUtilIndexReady()}): a shadow-phase OS problem must never take
+     * down an installation whose authoritative store is still ES. The gate only probes
+     * {@code GET /}, which a restricted OS user is allowed to call, so an authorization failure
+     * scoped to <em>index names</em> — the classic case being a role that grants
+     * {@code cluster_&lt;customer&gt;*} while {@code DOT_DOTCMS_CLUSTER_ID} yields a different prefix —
+     * passes the gate and only surfaces here, on the create request.</p>
+     *
+     * <ul>
+     *   <li><strong>Phase 1 / 2 (shadow)</strong> — log an actionable ERROR naming the physical
+     *       index names and the likely cause, halt the migration (ES-only) and return {@code true}
+     *       so the caller skips {@link #pointOS} and completes normally.</li>
+     *   <li><strong>Phase 3 (OS only)</strong> — return {@code false}: OS is the primary store and
+     *       there is no ES to fall back to, so the caller must propagate the failure.</li>
+     * </ul>
+     *
+     * @param workingName logical working index name (no cluster prefix, no vendor tag)
+     * @param liveName    logical live index name (no cluster prefix, no vendor tag)
+     * @param e           the failure raised by the OS provider
+     * @return {@code true} when the failure was absorbed and the migration halted (ES-only);
+     *         {@code false} when the caller must propagate it (Phase 3)
+     */
+    @VisibleForTesting
+    boolean handleOsBootstrapFailure(final String workingName, final String liveName,
+            final Exception e) {
+
+        final MigrationPhase phase = MigrationPhase.current();
+        if (phase.isMigrationComplete()) {
+            // Phase 3: OS is the primary store and ES is decommissioned — no fallback is possible.
+            Logger.fatal(this.getClass(), "OpenSearch index creation failed in " + phase.name()
+                    + " (working=" + workingName + ", live=" + liveName + "): OS is the primary"
+                    + " store, so the failure cannot be degraded to ES. Cause: " + e.getMessage(), e);
+            return false;
+        }
+
+        final ConnectionFailureKind kind = OSIndexAPIImpl.classifyConnectionError(e);
+        final StringBuilder detail = new StringBuilder()
+                .append("OpenSearch index creation failed — working=")
+                .append(operationsOS.toPhysicalName(workingName))
+                .append(", live=").append(operationsOS.toPhysicalName(liveName))
+                .append(", likelyCause=").append(kind.name())
+                .append(" (").append(kind.remediation()).append(")")
+                .append(", error=").append(e.getMessage());
+
+        if (kind == ConnectionFailureKind.AUTH_FORBIDDEN) {
+            // Name the index-prefix mismatch explicitly: it is the permission problem that passes
+            // the connection gate and only fails on create, and its fix is a config change.
+            detail.append(". The OS user reached the cluster but is not allowed to operate on these")
+                  .append(" index names — verify that its role's index pattern covers them, i.e.")
+                  .append(" that DOT_DOTCMS_CLUSTER_ID starts with the customer name the OS role")
+                  .append(" was provisioned for (a role scoped to 'cluster_acme*' rejects an index")
+                  .append(" named 'cluster_other.working_….os')");
+        }
+
+        Logger.error(this.getClass(), detail
+                + " — OS is a shadow store in " + phase.name() + "; falling back to ES-only"
+                + " (resetting FEATURE_FLAG_OPEN_SEARCH_PHASE to 0 via haltMigration)."
+                + " Any OS index created before the failure is left in the cluster and is reused or"
+                + " repaired by the next bootstrap; it is never registered in the OS index store."
+                + " Fix the cause above and re-enable the migration phase when ready.", e);
+
+        // Keep the classified cause where callers outside the index layer can read it: the log line
+        // above is for support, this is what the operator who triggered the operation gets told.
+        MigrationHaltReport.record(new MigrationHaltReport(phase.name(), kind.name(),
+                kind.remediation(),
+                operationsOS.toPhysicalName(workingName) + ", "
+                        + operationsOS.toPhysicalName(liveName)));
+        haltMigration();
+
+        // haltMigration() writes the phase through Config, which the DB-backed ConfigSystemTable
+        // shadows: when FEATURE_FLAG_OPEN_SEARCH_PHASE comes from that source the reset is a no-op
+        // (see MigrationPhase.reset()). Reporting "absorbed" then would leave the worst state —
+        // still dual-write, but with no OS pointer — so say so loudly instead of hiding it.
+        if (!MigrationPhase.current().isMigrationNotStarted()) {
+            Logger.fatal(this.getClass(),
+                    "The OpenSearch migration could NOT be halted: FEATURE_FLAG_OPEN_SEARCH_PHASE is"
+                    + " still " + MigrationPhase.current().name() + " after the reset, which means it"
+                    + " is set through the DB-backed config (system table), where the runtime reset"
+                    + " does not apply. dotCMS keeps serving from Elasticsearch and no OpenSearch"
+                    + " index pointer was registered, but the phase must be set to 0 through the"
+                    + " dotCMS config API (or the cause above fixed) before OpenSearch reads are"
+                    + " enabled — in Phase 2 an empty OpenSearch index store fails reads.");
+        }
+        return true;
     }
 
     /**
@@ -1130,30 +1342,48 @@ public class ContentletIndexAPIImpl implements ContentletIndexAPI {
      */
     private void pointOS(final String working, final String live,
             final String reindexWorking, final String reindexLive) throws DotDataException {
-        final Optional<VersionedIndices> existingOpt =
-                versionedIndicesAPI.loadDefaultVersionedIndices();
-        final VersionedIndicesImpl.Builder builder = VersionedIndicesImpl.builder();
+        // Starting from the existing record is what makes "null preserves the slot" true for every
+        // slot, including the ones this method takes no argument for (siteSearch, version).
+        final VersionedIndicesImpl.Builder builder =
+                rebuildOsStore(versionedIndicesAPI.loadDefaultVersionedIndices());
         if (working != null) {
             builder.working(working);
-        } else {
-            existingOpt.flatMap(VersionedIndices::working).ifPresent(builder::working);
         }
         if (live != null) {
             builder.live(live);
-        } else {
-            existingOpt.flatMap(VersionedIndices::live).ifPresent(builder::live);
         }
         if (reindexWorking != null) {
             builder.reindexWorking(reindexWorking);
-        } else {
-            existingOpt.flatMap(VersionedIndices::reindexWorking).ifPresent(builder::reindexWorking);
         }
         if (reindexLive != null) {
             builder.reindexLive(reindexLive);
-        } else {
-            existingOpt.flatMap(VersionedIndices::reindexLive).ifPresent(builder::reindexLive);
         }
         versionedIndicesAPI.saveIndices(builder.build());
+    }
+
+    /**
+     * Opens a builder for an update to the OpenSearch index store, pre-filled with every slot the
+     * store currently holds. <strong>Every rebuild in this class starts here</strong>, then overrides
+     * the slots it means to change and clears — with an explicit {@code Optional.empty()} — the ones
+     * it means to drop.
+     *
+     * <p>The alternative, building from scratch, is what issue #36360 was:
+     * {@code saveIndices()} is a delete-by-version followed by a re-insert, so a slot the builder
+     * omits is not left alone, it is <em>erased</em>. That put the burden on every rebuild to re-list
+     * slots it has no business touching — in particular {@code siteSearch}, which shares the version
+     * row with the content pointers but is owned by {@code SiteSearchAPI}. Six of them forgot, so a
+     * reindex, switchover, abort, activate or deactivate of a <em>content</em> index silently
+     * deactivated the active Site Search index. Starting from the existing record makes forgetting
+     * safe and clearing deliberate, so the next rebuild added here cannot reintroduce that bug.</p>
+     *
+     * @param existing the store as it stands, or empty on a first bootstrap
+     * @return a builder holding the current state, ready to be overridden slot by slot
+     */
+    private static VersionedIndicesImpl.Builder rebuildOsStore(
+            final Optional<VersionedIndices> existing) {
+        return existing.isPresent()
+                ? VersionedIndicesImpl.builder(existing.get())
+                : VersionedIndicesImpl.builder();
     }
 
 
@@ -1230,28 +1460,61 @@ public class ContentletIndexAPIImpl implements ContentletIndexAPI {
     @WrapInTransaction
     public synchronized IndexStartResult fullReindexStart() throws DotDataException {
         if (indexReady() && !isInFullReindex()) {
-            final User currentUser = Try.of(
-                    () -> PortalUtil.getUser(HttpServletRequestThreadLocal.INSTANCE.getRequest()))
-                    .getOrNull();
-            if (currentUser != null) {
-                Logger.info(this, "Full reindex started by user: "
-                        + currentUser.getUserId() + " (" + currentUser.getEmailAddress()
-                        + ") at " + new java.util.Date());
-            } else {
-                Logger.info(this, "Full reindex started by system user at " + new java.util.Date());
-            }
-
-            final String ts = ContentletIndexAPI.threadSafeTimestampFormatter
-                    .format(LocalDateTime.now());
-            initAndPointReindex(ts);
-
-            return ImmutableIndexStartResult.builder()
-                    .indexSuffixES(ts)
-                    .indexSuffixOS(isMigrationNotStarted() ? "" : ts)
-                    .build();
-        } else {
-            return initIndex();
+            return startFullReindex();
         }
+
+        final boolean migrationWasRunning = isMigrationStarted();
+        final IndexStartResult bootstrapResult = initIndex();
+
+        // A dual-phase OpenSearch rejection makes indexReady() false — an index the OS user may not
+        // even probe reads as missing — so the branch above is skipped and the caller silently gets
+        // a bootstrap instead of the full reindex it asked for. initIndex() absorbs that rejection
+        // and halts the migration (handleOsBootstrapFailure), and once dotCMS is ES-only the reindex
+        // is possible again: run it rather than return a downgraded no-op (issue #36222).
+        //
+        // Gated on the halt, not on a bare indexReady() re-check: on a fresh install initIndex()
+        // legitimately turns indexReady() true by creating the indices, and reindexing brand-new
+        // empty indices is not this method's contract.
+        if (migrationWasRunning && !isMigrationStarted() && indexReady() && !isInFullReindex()) {
+            Logger.warn(this, "The OpenSearch migration was halted while preparing the full reindex."
+                    + " Continuing on Elasticsearch only — see the ERROR above for the cause."
+                    + MigrationHaltReport.last()
+                            .map(report -> " " + report.operatorMessage()).orElse(""));
+            return startFullReindex();
+        }
+
+        return bootstrapResult;
+    }
+
+    /**
+     * Creates the reindex slots for every applicable provider and reports the timestamp they share.
+     *
+     * <p>Extracted from {@link #fullReindexStart()} so that the same work runs both on the happy
+     * path and on the retry that follows an absorbed OpenSearch failure (issue #36222). Callers must
+     * have checked {@link #indexReady()} and {@link #isInFullReindex()} first.</p>
+     *
+     * @return the ES suffix always, and the OS suffix only while the migration is running
+     * @throws DotDataException on persistence or creation failure
+     */
+    private IndexStartResult startFullReindex() throws DotDataException {
+        final User currentUser = Try.of(
+                () -> PortalUtil.getUser(HttpServletRequestThreadLocal.INSTANCE.getRequest()))
+                .getOrNull();
+        if (currentUser != null) {
+            Logger.info(this, "Full reindex started by user: "
+                    + currentUser.getUserId() + " (" + currentUser.getEmailAddress()
+                    + ") at " + new java.util.Date());
+        } else {
+            Logger.info(this, "Full reindex started by system user at " + new java.util.Date());
+        }
+
+        final String ts = IndexTimestamp.now();
+        initAndPointReindex(ts);
+
+        return ImmutableIndexStartResult.builder()
+                .indexSuffixES(ts)
+                .indexSuffixOS(isMigrationNotStarted() ? "" : ts)
+                .build();
     }
 
     /**
@@ -1267,38 +1530,75 @@ public class ContentletIndexAPIImpl implements ContentletIndexAPI {
      *
      * <p>Applies to all phases; OS store is skipped in phase 0.</p>
      *
-     * @param ts timestamp string produced by {@link ContentletIndexAPI#threadSafeTimestampFormatter}
+     * <p><b>Each store is only pointed at slots that were actually created</b> (issue #36222).
+     * Creation is targeted per provider rather than fanned out, because the fan-out
+     * ({@link #createContentIndex(String, int)}) reports only the primary provider's result: an OS
+     * rejection was logged and discarded, and the OS store was then pointed at reindex indices that
+     * do not exist — the reindex writes would make OpenSearch auto-create a dynamically-mapped twin
+     * that {@link #fullReindexSwitchover(boolean)} later promotes to active. An OS failure in a
+     * dual-write phase is absorbed by {@link #handleOsBootstrapFailure} (ES reindex proceeds); in
+     * Phase 3 it propagates.</p>
+     *
+     * @param ts timestamp string produced by {@link IndexTimestamp#now()}
      * @throws DotDataException on persistence or creation failure
      */
-    private void initAndPointReindex(final String ts) throws DotDataException {
+    @VisibleForTesting
+    void initAndPointReindex(final String ts) throws DotDataException {
         final String reindexWorkingName = IndexType.REINDEX_WORKING.getPrefix() + "_" + ts;
         final String reindexLiveName    = IndexType.REINDEX_LIVE.getPrefix()    + "_" + ts;
 
-        // Physical index creation — router fan-out applies name transformation per provider
-        try {
-            createContentIndex(reindexWorkingName, 0);
-            createContentIndex(reindexLiveName, 0);
-        } catch (IOException e) {
-            throw new DotDataException(
-                    "Error creating reindex indices for ts=" + ts + ": " + e.getMessage(), e);
-        }
         // ── LEGACY ES — remove after Phase 3 migration ────────────────────────
         // Persist reindex slots to the legacy ES store, preserving existing working/live pointers.
         // Skipped in Phase 3: ES is decommissioned, so writing ES reindex pointers here would only
         // create orphan NULL-version rows that the OS-only switchover never cleans up (#36077).
         if (!isMigrationComplete()) {
+            try {
+                createContentIndex(reindexWorkingName, 0, IndexTag.ES);
+                createContentIndex(reindexLiveName, 0, IndexTag.ES);
+            } catch (Exception e) {
+                throw new DotDataException(
+                        "Error creating ES reindex indices for ts=" + ts + ": " + e.getMessage(), e);
+            }
             pointES(null, null,
                     operationsES.toPhysicalName(reindexWorkingName),
                     operationsES.toPhysicalName(reindexLiveName));
         }
         // ── END LEGACY ES ─────────────────────────────────────────────────────
 
-        // Persist OS reindex slots, preserving existing working/live pointers.
-        if (isMigrationStarted()) {
-            pointOS(null, null,
-                    operationsOS.toPhysicalName(reindexWorkingName),
-                    operationsOS.toPhysicalName(reindexLiveName));
+        if (!isMigrationStarted()) {
+            return;
         }
+
+        final boolean osCreated;
+        try {
+            // Single & (not &&): the live slot must be attempted even if the working one failed, so
+            // the outcome reflects both — mirrors bootstrapAndPointOS.
+            osCreated = createContentIndex(reindexWorkingName, 0, IndexTag.OS)
+                    & createContentIndex(reindexLiveName, 0, IndexTag.OS);
+        } catch (Exception e) {
+            if (handleOsBootstrapFailure(reindexWorkingName, reindexLiveName, e)) {
+                return; // migration halted (ES-only): leave the OS store untouched
+            }
+            throw new DotDataException(
+                    "Error creating OS reindex indices for ts=" + ts + ": " + e.getMessage(), e);
+        }
+        if (!osCreated) {
+            if (isMigrationComplete()) {
+                throw new DotDataException("Could not create the OpenSearch reindex indices for ts="
+                        + ts + " and OpenSearch is the only store in "
+                        + MigrationPhase.current().name() + "; aborting the reindex.");
+            }
+            Logger.error(this.getClass(), "Could not create the OpenSearch reindex indices for ts="
+                    + ts + "; leaving the OS reindex slots unset rather than pointing them at"
+                    + " indices that do not exist. The Elasticsearch reindex proceeds normally and"
+                    + " OpenSearch catches up on the next successful reindex.");
+            return;
+        }
+
+        // Persist OS reindex slots, preserving existing working/live pointers.
+        pointOS(null, null,
+                operationsOS.toPhysicalName(reindexWorkingName),
+                operationsOS.toPhysicalName(reindexLiveName));
     }
 
     @CloseDBIfOpened
@@ -1320,6 +1620,23 @@ public class ContentletIndexAPIImpl implements ContentletIndexAPI {
     @CloseDBIfOpened
     public boolean fullReindexSwitchover(final boolean forceSwitch) {
         return fullReindexSwitchover(DbConnectionFactory.getConnection(), forceSwitch);
+    }
+
+    /**
+     * Decides whether the reindex has run long enough to be switched over.
+     *
+     * <p>A name ahead of the clock by no more than the minimum is treated as ordinary clock drift
+     * between nodes and still waits, which bounds the wait to twice the minimum. A name ahead by
+     * more than that cannot be a settling index: its timestamp is wrong, and waiting for the clock
+     * to reach it would defer the switchover for no reason (issue #37282).</p>
+     *
+     * @param elapsedMillis time since the reindex index was created, as read from its name;
+     *                      negative when the name is ahead of the clock
+     * @param minimumMillis the configured minimum runtime
+     * @return {@code true} when the switchover may proceed
+     */
+    static boolean minimumRuntimeGuardPasses(final long elapsedMillis, final long minimumMillis) {
+        return elapsedMillis >= minimumMillis || elapsedMillis < -minimumMillis;
     }
 
     /**
@@ -1348,7 +1665,8 @@ public class ContentletIndexAPIImpl implements ContentletIndexAPI {
      * {@code REINDEX_THREAD_MINIMUM_RUNTIME_IN_SEC} seconds ago the method returns
      * {@code false} and sleeps briefly to let the index settle. The timestamp is parsed
      * from the reindex-working index name suffix; both ES and OS use the same
-     * {@code ..._yyyyMMddHHmmss} convention.</p>
+     * {@code ..._yyyyMMddHHmmss} convention. A name too far ahead of the clock to be trusted
+     * does not hold the switchover back (see {@link #minimumRuntimeGuardPasses}).</p>
      */
     @CloseDBIfOpened
     public synchronized boolean fullReindexSwitchover(Connection conn, final boolean forceSwitch) {
@@ -1356,15 +1674,29 @@ public class ContentletIndexAPIImpl implements ContentletIndexAPI {
         // ── Guard: minimum reindex runtime ───────────────────────────────────
         // reindexTimeElapsedInLong() is itself phase-aware: Phase 3 reads from
         // versionedIndicesAPI, all other phases read from legacyIndiciesAPI.
-        if (reindexTimeElapsedInLong()
-                < Config.getLongProperty("REINDEX_THREAD_MINIMUM_RUNTIME_IN_SEC", 30) * 1000) {
+        final long elapsedMillis = reindexTimeElapsedInLong();
+        final long minimumMillis =
+                Config.getLongProperty("REINDEX_THREAD_MINIMUM_RUNTIME_IN_SEC", 30) * 1000;
+        if (elapsedMillis < -minimumMillis) {
+            Logger.warn(this.getClass(), "Reindex index name timestamp is "
+                    + DateUtil.humanReadableFormat(Duration.ofMillis(-elapsedMillis)).toLowerCase()
+                    + " ahead of the current time and cannot be trusted;"
+                    + " skipping the minimum-runtime wait.");
+        }
+        if (!minimumRuntimeGuardPasses(elapsedMillis, minimumMillis)) {
             final Optional<String> reindexTimeElapsed = reindexTimeElapsed();
-            if (reindexTimeElapsed.isPresent()) {
-                Logger.info(this.getClass(),
-                        "Reindex has been running only " + reindexTimeElapsed.orElse("n/a")
+            if (elapsedMillis < 0) {
+                // Slightly ahead of the clock (drift between nodes): wait it out, but say why
+                // instead of "not set" (#37282).
+                Logger.warn(this.getClass(), "Reindex index name timestamp is "
+                        + DateUtil.humanReadableFormat(Duration.ofMillis(-elapsedMillis)).toLowerCase()
+                        + " ahead of the current time; letting the reindex settle.");
+            } else if (reindexTimeElapsed.isPresent()) {
+                Logger.debug(this.getClass(),
+                        () -> "Reindex has been running only " + reindexTimeElapsed.orElse("n/a")
                                 + ". Letting the reindex settle.");
             } else {
-                Logger.info(this.getClass(), "Reindex Time Elapsed not set.");
+                Logger.debug(this.getClass(), "Reindex Time Elapsed not set.");
             }
             ThreadUtils.sleep(3000);
             return false;
@@ -1391,7 +1723,8 @@ public class ContentletIndexAPIImpl implements ContentletIndexAPI {
                 }
                 // Another node is the designated switchover server. Sleep and let it act;
                 // clear local cache so this node picks up the new pointers on the next tick.
-                if (!luckyServer.equals(ConfigUtils.getServerId())) {
+                if (!luckyServer.equals(ConfigUtils.getServerId())
+                        && !stepInForStalledSwitchover(luckyServer, oldInfo.getReindexWorking())) {
                     logSwitchover(oldInfo, luckyServer);
                     DateUtil.sleep(5000);
                     CacheLocator.getIndiciesCache().clearCache();
@@ -1425,12 +1758,16 @@ public class ContentletIndexAPIImpl implements ContentletIndexAPI {
                             osExisting.flatMap(VersionedIndices::reindexWorking);
                     final Optional<String> osLive =
                             osExisting.flatMap(VersionedIndices::reindexLive);
-                    final VersionedIndicesImpl.Builder osBuilder = VersionedIndicesImpl.builder();
-                    // Promote OS reindex slots → active; omitting reindexWorking/reindexLive
-                    // from the builder clears them to Optional.empty() in the store.
-                    osWorking.ifPresent(osBuilder::working);
-                    osLive.ifPresent(osBuilder::live);
-                    versionedIndicesAPI.saveIndices(osBuilder.build());
+                    // Promote OS reindex slots → active and clear the reindex slots. working/live
+                    // are set from the Optionals rather than only when present, so an absent
+                    // reindex slot clears the active one it was going to replace — the same
+                    // wholesale replacement of the content pointers the ES record above does.
+                    versionedIndicesAPI.saveIndices(rebuildOsStore(osExisting)
+                            .working(osWorking)
+                            .live(osLive)
+                            .reindexWorking(Optional.empty())
+                            .reindexLive(Optional.empty())
+                            .build());
                     // Capture the promoted OS names (.os-tagged, from the OS store) so they can be
                     // optimized on the OS provider directly — see optimizeNewActiveIndicesAsync.
                     if (osWorking.isPresent() && osLive.isPresent()) {
@@ -1454,7 +1791,7 @@ public class ContentletIndexAPIImpl implements ContentletIndexAPI {
             optimizeNewActiveIndicesAsync(
                     List.of(newInfo.getWorking(), newInfo.getLive()), newActiveOs);
 
-            notifyAdminsOfFailedReindex();
+            notifyReindexFinished(forceSwitch);
 
         } catch (Exception e) {
             throw new DotRuntimeException(e.getMessage(), e);
@@ -1492,8 +1829,10 @@ public class ContentletIndexAPIImpl implements ContentletIndexAPI {
                 return false;
             }
             // Same cluster-coordination as the ES path: only the oldest node acts.
-            if (!luckyServer.equals(ConfigUtils.getServerId())) {
-                Logger.info(this, "OS switchover: waiting for lucky server " + luckyServer);
+            if (!luckyServer.equals(ConfigUtils.getServerId())
+                    && !stepInForStalledSwitchover(luckyServer,
+                            existing.reindexWorking().orElse(null))) {
+                Logger.debug(this, () -> "OS switchover: waiting for lucky server " + luckyServer);
                 DateUtil.sleep(5000);
                 CacheLocator.getIndiciesCache().clearCache();
                 return false;
@@ -1501,7 +1840,6 @@ public class ContentletIndexAPIImpl implements ContentletIndexAPI {
         }
 
         // Log what is being switched so operators can correlate with ES behaviour.
-        Logger.info(this, "-------------------------------");
         reindexTimeElapsed().ifPresent(d -> Logger.info(this, "Reindex took        : " + d));
         Logger.info(this, "Switching Server Id : " + luckyServer);
         Logger.info(this, "Old OS indicies     : ["
@@ -1510,26 +1848,31 @@ public class ContentletIndexAPIImpl implements ContentletIndexAPI {
         Logger.info(this, "New OS indicies     : ["
                 + existing.reindexWorking().map(indexAPI::removeClusterIdFromName).orElse("none") + ","
                 + existing.reindexLive().map(indexAPI::removeClusterIdFromName).orElse("none") + "]");
-        Logger.info(this, "-------------------------------");
 
-        // Promote OS reindex slots → active; omitting reindexWorking/reindexLive from the
-        // builder clears them to Optional.empty() — there is no longer an ongoing reindex.
-        final VersionedIndicesImpl.Builder osBuilder = VersionedIndicesImpl.builder();
-        existing.reindexWorking().ifPresent(osBuilder::working);
-        existing.reindexLive().ifPresent(osBuilder::live);
-        versionedIndicesAPI.saveIndices(osBuilder.build());
+        // Promote OS reindex slots → active and clear the reindex slots: there is no longer an
+        // ongoing reindex. Both presence checks below already ran at the top of this method.
+        versionedIndicesAPI.saveIndices(rebuildOsStore(Optional.of(existing))
+                .working(existing.reindexWorking())
+                .live(existing.reindexLive())
+                .reindexWorking(Optional.empty())
+                .reindexLive(Optional.empty())
+                .build());
 
-        // Purge leftover legacy ES content-index rows (NULL version) from the indicies table:
-        // old live/working plus any transient reindex_live/reindex_working that predate Phase 3.
-        // ES is decommissioned, so these rows are pure orphans — without this the table would
-        // accumulate stale ES rows on every Phase-3 reindex (#36077). DB-only: never contacts the
-        // ES cluster (which may be down). Best-effort — the OS promotion above already succeeded
-        // and must not be undone by a housekeeping failure. Physical ES index deletion is left to
-        // the scheduled DeleteInactiveLiveWorkingIndicesJob.
+        // Purge leftover legacy ES reindex slots (NULL version) from the indicies table — the
+        // transient reindex_live/reindex_working rows that predate Phase 3, which used to accumulate
+        // one pair per reindex (#36077). DB-only: never contacts the ES cluster (which may be down).
+        // Best-effort — the OS promotion above already succeeded and must not be undone by a
+        // housekeeping failure.
+        //
+        // The active ES live/working pointers are NOT purged, on purpose. They name the Elasticsearch
+        // index that still holds the pre-migration content — an index this phase can never delete, so
+        // it outlives the migration — and nothing else records its name. Dropping the pointer here
+        // would strand it permanently and force a rollback to rebuild from scratch, which is exactly
+        // what a reindex (the documented repair at this phase) must not cause (#37635).
         try {
-            versionedIndicesAPI.removeLegacyIndices();
+            versionedIndicesAPI.removeLegacyReindexIndices();
         } catch (Exception cleanupEx) {
-            Logger.warn(this, "Phase 3 switchover: could not purge legacy ES indicies rows", cleanupEx);
+            Logger.warn(this, "Phase 3 switchover: could not purge legacy ES reindex rows", cleanupEx);
         }
 
         // Async: optimize the newly active OS indices (merge segments, adjust replicas).
@@ -1539,7 +1882,7 @@ public class ContentletIndexAPIImpl implements ContentletIndexAPI {
         final String newLive    = existing.reindexLive().orElseThrow();
         optimizeNewActiveIndicesAsync(List.of(), List.of(newWorking, newLive));
 
-        notifyAdminsOfFailedReindex();
+        notifyReindexFinished(forceSwitch);
         return true;
     }
 
@@ -1574,12 +1917,10 @@ public class ContentletIndexAPIImpl implements ContentletIndexAPI {
                     + reindexLive.orElse("none") + "] so they can never be adopted as active"
                     + " (#36471)");
 
-            final VersionedIndicesImpl.Builder osBuilder = VersionedIndicesImpl.builder();
-            osExisting.flatMap(VersionedIndices::working).ifPresent(osBuilder::working);
-            osExisting.flatMap(VersionedIndices::live).ifPresent(osBuilder::live);
-            osExisting.flatMap(VersionedIndices::siteSearch).ifPresent(osBuilder::siteSearch);
-            // reindexWorking / reindexLive intentionally omitted → cleared
-            final VersionedIndices rebuilt = osBuilder.build();
+            final VersionedIndices rebuilt = rebuildOsStore(osExisting)
+                    .reindexWorking(Optional.empty())
+                    .reindexLive(Optional.empty())
+                    .build();
             if (rebuilt.hasAnyIndex()) {
                 versionedIndicesAPI.saveIndices(rebuilt);
             } else {
@@ -1643,28 +1984,24 @@ public class ContentletIndexAPIImpl implements ContentletIndexAPI {
     }
 
     /**
-     * Sends a system-wide warning message to CMS administrators if any content documents
-     * failed to be reindexed during the last full-reindex run.
+     * Tells the CMS administrators how the full reindex that just switched over finished: the
+     * usual "finished successfully" notification, or — when contents were skipped or the operator
+     * stopped the reindex — a pop-up and a notification for each, both pointing to the index
+     * status.
+     *
+     * @param switchForced {@code true} when the switchover was forced from the Maintenance
+     *                     portlet's "Stop Reindex and Make Active", which deletes the pending
+     *                     journal records, so the promoted index is incomplete and the reindex
+     *                     must never be reported as having finished successfully
      */
-    private void notifyAdminsOfFailedReindex() {
+    private void notifyReindexFinished(final boolean switchForced) {
         try {
-            final long failedRecords = queueApi.getFailedReindexRecords().size();
-            if (failedRecords == 0) {
-                return;
-            }
-            final String message = LanguageUtil.get(
-                            APILocator.getCompanyAPI().getDefaultCompany(),
-                            "Contents-Failed-Reindex-message")
-                    .replace("{0}", String.valueOf(failedRecords));
-            final SystemMessage systemMessage = new SystemMessageBuilder()
-                    .setMessage(message)
-                    .setType(MessageType.SIMPLE_MESSAGE)
-                    .setSeverity(MessageSeverity.WARNING)
-                    .setLife(3600000)
-                    .create();
-            final List<String> users = APILocator.getRoleAPI()
-                    .findUserIdsForRole(APILocator.getRoleAPI().loadCMSAdminRole());
-            SystemMessageEventUtil.getInstance().pushMessage(systemMessage, users);
+            // One message per channel with the same words: a pop-up for whoever is connected
+            // and a bell notification — "finished successfully", how many contents were skipped,
+            // and, on a forced switchover, that the reindex was stopped before it had finished.
+            // Parked rows only: a row still being retried was not skipped (#37270).
+            new FailedIndexingNotifier().reindexFinished(
+                    queueApi.parkedRecordCount(), switchForced);
         } catch (Exception e) {
             Logger.warnAndDebug(this.getClass(), "Could not send failed-reindex notification: " + e.getMessage(), e);
         }
@@ -1689,7 +2026,8 @@ public class ContentletIndexAPIImpl implements ContentletIndexAPI {
                         .map(this::elapsedSinceIndexCreated)
                         .orElse(0L);
             } catch (Exception e) {
-                Logger.debug(this, "unable to parse reindex time from OS store: " + e, e);
+                Logger.warnAndDebug(this.getClass(),
+                        "unable to parse reindex time from OS store: " + e, e);
                 return 0;
             }
         }
@@ -1700,7 +2038,7 @@ public class ContentletIndexAPIImpl implements ContentletIndexAPI {
                 return oldInfo.getIndexTimeStamp(IndexType.REINDEX_WORKING);
             }
         } catch (Exception e) {
-            Logger.debug(this, "unable to parse time:" + e, e);
+            Logger.warnAndDebug(this.getClass(), "unable to parse reindex time: " + e, e);
         }
         return 0;
     }
@@ -1718,14 +2056,10 @@ public class ContentletIndexAPIImpl implements ContentletIndexAPI {
      */
     private long elapsedSinceIndexCreated(final String indexName) {
         try {
-            // The timestamp parser cannot consume a trailing .os tag — strip it locally
-            // before parsing (the name identity is unaffected; see OPENSEARCH_MIGRATION.md).
-            final String base = IndexTag.strip(indexName);
-            final String ts = base.substring(base.lastIndexOf('_') + 1);
-            final Date startTime = IndiciesInfo.timestampFormatter.parse(ts);
-            return System.currentTimeMillis() - startTime.getTime();
+            return IndexTimestamp.elapsedSince(indexName).toMillis();
         } catch (Exception e) {
-            Logger.debug(this, "unable to parse timestamp from index name '" + indexName + "': " + e, e);
+            Logger.warnAndDebug(this.getClass(),
+                    "unable to parse timestamp from index name '" + indexName + "': " + e, e);
             return 0;
         }
     }
@@ -1735,20 +2069,54 @@ public class ContentletIndexAPIImpl implements ContentletIndexAPI {
     public Optional<String> reindexTimeElapsed() {
         try {
 
-            long elapsedTime = reindexTimeElapsedInLong();
+            final long elapsedTime = reindexTimeElapsedInLong();
             if (elapsedTime > 0) {
                 return Optional.of(
-                        DateUtil.humanReadableFormat(Duration.ofMillis(reindexTimeElapsedInLong()))
+                        DateUtil.humanReadableFormat(Duration.ofMillis(elapsedTime))
                                 .toLowerCase());
             }
         } catch (Exception e) {
-            Logger.debug(this, "unable to parse time:" + e, e);
+            Logger.debug(this, e, () -> "unable to parse time:" + e);
         }
         return Optional.empty();
     }
 
+    /**
+     * How long a server waits for the designated server to promote a finished reindex before doing
+     * it itself. Read once: consulted on every switchover tick.
+     */
+    private static final Lazy<Duration> SWITCHOVER_TAKEOVER_THRESHOLD = Lazy.of(() ->
+            Duration.ofSeconds(Config.getIntProperty("REINDEX_SWITCHOVER_TAKEOVER_SECONDS", 120)));
+
+    private final StalledSwitchoverGuard stalledSwitchoverGuard =
+            new StalledSwitchoverGuard(SWITCHOVER_TAKEOVER_THRESHOLD.get());
+
+    /**
+     * Whether this server, which is not the designated one, should perform the switchover itself
+     * because the designated server has left a finished reindex unpromoted for too long.
+     *
+     * <p>The switchover is only reached once the queue is empty, so the rebuilt indices are
+     * complete; what is missing is the designated server acting on them. It is chosen as the oldest
+     * server that pinged in the last few minutes, and one that keeps pinging without acting would
+     * otherwise keep the full reindex "in progress" forever (issue #36482). Called from the
+     * {@code synchronized} switchover methods only.</p>
+     *
+     * @param luckyServer   the designated server
+     * @param reindexTarget the working index being promoted, identifying this reindex
+     */
+    private boolean stepInForStalledSwitchover(final String luckyServer,
+            final String reindexTarget) {
+        if (!stalledSwitchoverGuard.shouldTakeOver(luckyServer, reindexTarget, Instant.now())) {
+            return false;
+        }
+        Logger.warn(this, String.format("Server %s is designated to switch over the finished "
+                        + "reindex to '%s' but has not done it for over %d s, although it is listed "
+                        + "as alive. This server is doing the switchover instead (issue #36482).",
+                luckyServer, reindexTarget, SWITCHOVER_TAKEOVER_THRESHOLD.get().getSeconds()));
+        return true;
+    }
+
     private void logSwitchover(final IndiciesInfo oldInfo, final String luckyServer) {
-        Logger.info(this, "-------------------------------");
         final String myServerId = APILocator.getServerAPI().readServerId();
         final Optional<String> duration = reindexTimeElapsed();
         if (duration.isPresent()) {
@@ -1764,7 +2132,6 @@ public class ContentletIndexAPIImpl implements ContentletIndexAPI {
         Logger.info(this, "New indicies        : [" + indexAPI
                 .removeClusterIdFromName(oldInfo.getReindexWorking()) + "," + indexAPI
                 .removeClusterIdFromName(oldInfo.getReindexLive()) + "]");
-        Logger.info(this, "-------------------------------");
 
     }
 
@@ -1914,7 +2281,7 @@ public class ContentletIndexAPIImpl implements ContentletIndexAPI {
                     // case where only the shadow engine held the index (issue #35640 lastOsSlot;
                     // reconciles #36430's primary-failure propagation with that cleanup path).
                     Logger.debug(this.getClass(),
-                            "Delete of " + physicalName + " hit a missing index; treating as a no-op");
+                            () -> "Delete of " + physicalName + " hit a missing index; treating as a no-op");
                     primaryResult = true;
                 } else if (ops == primary) {
                     // Genuine primary failure (engine down, auth, ...) — surface at ERROR and
@@ -1991,6 +2358,11 @@ public class ContentletIndexAPIImpl implements ContentletIndexAPI {
                 && logicalName.equals(IndexTag.OS.untag(indexAPI.removeClusterIdFromName(storedName)));
     }
 
+    /** {@link #matchesLogical(String, String)} for the {@link Optional} slots of the OS store. */
+    private boolean matchesLogical(final Optional<String> storedName, final String logicalName) {
+        return storedName.isPresent() && matchesLogical(storedName.get(), logicalName);
+    }
+
     /** Clears any legacy ES-store ({@link IndiciesInfo}) slot pointing at {@code logicalName}. */
     private void clearEsStorePointer(final String logicalName) throws DotDataException {
         final IndiciesInfo info = legacyIndiciesAPI.loadIndicies();
@@ -2013,29 +2385,17 @@ public class ContentletIndexAPIImpl implements ContentletIndexAPI {
             return;
         }
         final VersionedIndices existing = existingOpt.get();
-        final VersionedIndicesImpl.Builder builder = VersionedIndicesImpl.builder();
+        final VersionedIndicesImpl.Builder builder = rebuildOsStore(existingOpt);
         boolean changed = false;
-        // Re-add every slot except the one(s) that resolve to the deleted logical name.
-        if (existing.working().isPresent()) {
-            if (matchesLogical(existing.working().get(), logicalName)) { changed = true; }
-            else { builder.working(existing.working().get()); }
-        }
-        if (existing.live().isPresent()) {
-            if (matchesLogical(existing.live().get(), logicalName)) { changed = true; }
-            else { builder.live(existing.live().get()); }
-        }
-        if (existing.reindexWorking().isPresent()) {
-            if (matchesLogical(existing.reindexWorking().get(), logicalName)) { changed = true; }
-            else { builder.reindexWorking(existing.reindexWorking().get()); }
-        }
-        if (existing.reindexLive().isPresent()) {
-            if (matchesLogical(existing.reindexLive().get(), logicalName)) { changed = true; }
-            else { builder.reindexLive(existing.reindexLive().get()); }
-        }
-        if (existing.siteSearch().isPresent()) {
-            if (matchesLogical(existing.siteSearch().get(), logicalName)) { changed = true; }
-            else { builder.siteSearch(existing.siteSearch().get()); }
-        }
+        // Clear only the slot(s) that resolve to the deleted logical name; the rest ride along.
+        // Unlike the other rebuilds here this one does consider siteSearch: the index being deleted
+        // may itself be the site-search one, and leaving a pointer at a deleted index is the very
+        // thing this method exists to prevent.
+        if (matchesLogical(existing.working(), logicalName))        { builder.working(Optional.empty());        changed = true; }
+        if (matchesLogical(existing.live(), logicalName))           { builder.live(Optional.empty());           changed = true; }
+        if (matchesLogical(existing.reindexWorking(), logicalName)) { builder.reindexWorking(Optional.empty()); changed = true; }
+        if (matchesLogical(existing.reindexLive(), logicalName))    { builder.reindexLive(Optional.empty());    changed = true; }
+        if (matchesLogical(existing.siteSearch(), logicalName))     { builder.siteSearch(Optional.empty());     changed = true; }
         if (changed) {
             final VersionedIndices rebuilt = builder.build();
             if (rebuilt.hasAnyIndex()) {
@@ -2070,7 +2430,7 @@ public class ContentletIndexAPIImpl implements ContentletIndexAPI {
             return;
         }
 
-        Logger.info(this,
+        Logger.debug(this,
                 "Indexing: ContentletIdentifier:" + parentContenlet.getIdentifier() + " " +
                         "ContentletInode: " + parentContenlet.getInode() + " " +
                         "ContentletTitle: " + parentContenlet.getTitle() + " " +
@@ -2116,6 +2476,7 @@ public class ContentletIndexAPIImpl implements ContentletIndexAPI {
         }
     }
 
+    @RequestCost(Price.CONTENT_INDEX)
     @Override
     public void addContentToIndex(final List<Contentlet> contentToIndex) {
 
@@ -2127,40 +2488,114 @@ public class ContentletIndexAPIImpl implements ContentletIndexAPI {
                         contentlet -> contentlet.getIndexPolicy() == IndexPolicy.WAIT_FOR,
                         contentlet -> contentlet.getIndexPolicy() == IndexPolicy.FORCE);
 
-        if (UtilMethods.isSet(partitions.get(0))) {
-            this.indexContentListDefer(partitions.get(0));
+        final List<IndexDocumentViolation> withheld = new ArrayList<>();
+        try {
+            if (UtilMethods.isSet(partitions.get(0))) {
+                this.indexContentListDefer(partitions.get(0), withheld);
+            }
+
+            if (UtilMethods.isSet(partitions.get(1))) {
+                this.indexContentListWaitFor(partitions.get(1), withheld);
+            }
+
+            if (UtilMethods.isSet(partitions.get(2))) {
+                this.indexContentListNow(partitions.get(2), withheld);
+            }
+        } catch (final RuntimeException sendFailure) {
+            // The engine's error is what the caller has always seen; the documents withheld so
+            // far travel with it instead of being lost (#37269).
+            if (!withheld.isEmpty()) {
+                sendFailure.addSuppressed(withheldException(withheld));
+            }
+            throw sendFailure;
         }
 
-        if (UtilMethods.isSet(partitions.get(1))) {
-            this.indexContentListWaitFor(partitions.get(1));
-        }
-
-        if (UtilMethods.isSet(partitions.get(2))) {
-            this.indexContentListNow(partitions.get(2));
-        }
-
+        // Every healthy document has been sent by now; only then report the withheld ones, so a
+        // single oversized document no longer costs the rest of the list its indexing (#37269).
+        throwIfWithheld(withheld);
     }
 
-    private void indexContentListNow(final List<Contentlet> contentToIndex) {
-        final IndexBulkRequest bulkRequest = createBulkRequest(contentToIndex);
+    /**
+     * Sends the list to the index with an immediate refresh.
+     *
+     * @param withheld receives the documents left out because the engine clients' parser would
+     *                 refuse them, before the request is sent
+     */
+    private void indexContentListNow(final List<Contentlet> contentToIndex,
+            final List<IndexDocumentViolation> withheld) {
+        final IndexBulkRequest bulkRequest = createBulkRequest(contentToIndex, withheld);
         this.setRefreshPolicy(bulkRequest, IndexBulkRequest.RefreshPolicy.IMMEDIATE);
         putToIndex(bulkRequest);
         CacheLocator.getESQueryCache().clearCache();
         CacheLocator.getOSQueryCache().clearCache();
     } // indexContentListNow.
 
-    private void indexContentListWaitFor(final List<Contentlet> contentToIndex) {
-        final IndexBulkRequest bulkRequest = createBulkRequest(contentToIndex);
+    /**
+     * Sends the list to the index and waits for the refresh.
+     *
+     * @param withheld receives the documents left out because the engine clients' parser would
+     *                 refuse them, before the request is sent
+     */
+    private void indexContentListWaitFor(final List<Contentlet> contentToIndex,
+            final List<IndexDocumentViolation> withheld) {
+        final IndexBulkRequest bulkRequest = createBulkRequest(contentToIndex, withheld);
         this.setRefreshPolicy(bulkRequest, IndexBulkRequest.RefreshPolicy.WAIT_FOR);
         putToIndex(bulkRequest);
         CacheLocator.getESQueryCache().clearCache();
         CacheLocator.getOSQueryCache().clearCache();
     } // indexContentListWaitFor.
 
-    private void indexContentListDefer(final List<Contentlet> contentToIndex) {
-        final IndexBulkRequest bulkRequest = createBulkRequest(contentToIndex);
+    /**
+     * Sends the list to the index with the default refresh.
+     *
+     * @param withheld receives the documents left out because the engine clients' parser would
+     *                 refuse them, before the request is sent
+     */
+    private void indexContentListDefer(final List<Contentlet> contentToIndex,
+            final List<IndexDocumentViolation> withheld) {
+        final IndexBulkRequest bulkRequest = createBulkRequest(contentToIndex, withheld);
         putToIndex(bulkRequest);
     } // indexContentListDefer.
+
+    /**
+     * Fails the direct indexing call when documents were withheld, naming each one.
+     *
+     * <p>Called only after the healthy documents of the call were sent, so the caller still gets
+     * an exception, as before #37269, without losing the rest of the list.</p>
+     *
+     * @param withheld the documents left out of the request
+     * @throws DotRuntimeException listing every withheld document, one per line
+     */
+    private void throwIfWithheld(final List<IndexDocumentViolation> withheld) {
+        if (withheld.isEmpty()) {
+            return;
+        }
+        throw withheldException(withheld);
+    }
+
+    /**
+     * Logs the withheld documents and builds the exception that names them.
+     *
+     * @param withheld the documents left out of the request, at least one
+     * @return an exception whose message lists every withheld document, one per line
+     */
+    private DotRuntimeException withheldException(final List<IndexDocumentViolation> withheld) {
+        return new DotRuntimeException(logWithheld(withheld));
+    }
+
+    /**
+     * Logs, as a warning, every withheld document.
+     *
+     * @param withheld the documents left out of the request, at least one
+     * @return the withheld documents' reasons, one per line
+     */
+    private String logWithheld(final List<IndexDocumentViolation> withheld) {
+        final String reasons = withheld.stream().map(IndexDocumentViolation::toFailureReason)
+                .collect(Collectors.joining("\n"));
+        Logger.warn(this, "Withheld " + withheld.size()
+                + " index document(s) the engine clients' parser would reject:\n" + reasons);
+        return reasons;
+    }
 
     /**
      * Sets the refresh policy on the batch.
@@ -2209,15 +2644,31 @@ public class ContentletIndexAPIImpl implements ContentletIndexAPI {
             } catch (final Exception e) {
                 esException = new DotRuntimeException(e.getMessage(), e);
             }
+            RuntimeException osException = null;
             try {
                 operationsOS.putToIndex(dual.osReq);
             } catch (final Exception e) {
-                Logger.warnAndDebug(this.getClass(),
-                        "OS shadow write failed in putToIndex — "
-                                + "OS index may diverge until next reindex. Cause: " + e.getMessage(), e);
+                if (isReadEnabled()) {
+                    // Phase 2: OS serves reads (PhaseRouter.readProvider), so a failure here is
+                    // not a shadow divergence — it leaves the index users actually query out of
+                    // sync with the database (#37276). Surface it once ES has been given its
+                    // chance, so the caller can retry rather than assume the write landed.
+                    osException = (e instanceof RuntimeException)
+                            ? (RuntimeException) e
+                            : new DotRuntimeException(e.getMessage(), e);
+                } else {
+                    Logger.warnAndDebug(this.getClass(),
+                            "OS shadow write failed in putToIndex — "
+                                    + "OS index may diverge until next reindex. Cause: " + e.getMessage(), e);
+                }
             }
+            // ES stays authoritative when both legs fail: its exception is the one callers have
+            // always seen, and demoting it would change behaviour beyond this fix.
             if (esException != null) {
                 throw esException;
+            }
+            if (osException != null) {
+                throw osException;
             }
         } else {
             // Single-provider phase (0 or 3): forward to the sole active provider.
@@ -2226,10 +2677,35 @@ public class ContentletIndexAPIImpl implements ContentletIndexAPI {
         }
     }
 
+    /**
+     * Builds a bulk request for the given contentlets.
+     *
+     * <p>A document the engine clients' parser would refuse makes this method throw, naming it,
+     * and the request is not returned (#37269). The healthy contentlets have already been marked
+     * as reindexed by then, as they were before when the client failed part-way through. Internal
+     * callers use {@link #createBulkRequest(List, List)} instead, so they can send the healthy
+     * documents first.</p>
+     */
     @Override
     public IndexBulkRequest createBulkRequest(final List<Contentlet> contentToIndex) {
+        final List<IndexDocumentViolation> withheld = new ArrayList<>();
+        final IndexBulkRequest req = createBulkRequest(contentToIndex, withheld);
+        throwIfWithheld(withheld);
+        return req;
+    }
+
+    /**
+     * Builds a bulk request for the given contentlets, leaving out any document the engine
+     * clients' parser would refuse.
+     *
+     * @param contentToIndex the contentlets to index
+     * @param withheld       receives the documents left out of the request
+     * @return the request holding every healthy document
+     */
+    private IndexBulkRequest createBulkRequest(final List<Contentlet> contentToIndex,
+            final List<IndexDocumentViolation> withheld) {
         final IndexBulkRequest req = createBulkRequest();
-        this.appendBulkRequestFromContentlets(req, contentToIndex);
+        withheld.addAll(this.addBulkRequest(req, contentToIndex, false));
         return req;
     }
 
@@ -2278,10 +2754,18 @@ public class ContentletIndexAPIImpl implements ContentletIndexAPI {
         final boolean isDualWrite = providers.size() > 1;
         final List<CompositeBulkProcessor.Entry> entries = new ArrayList<>();
         for (final ContentletIndexOperations ops : providers) {
-            // OS is the shadow index in Phases 1 and 2 (dual-write): it replicates ES writes
-            // but is not yet the source of truth. In Phase 3 isDualWrite=false, so shadow=false
-            // and OS becomes the primary — failures propagate normally from that point.
-            final boolean shadow = isDualWrite && ops == operationsOS;
+            // OS is the shadow index in Phase 1 only: it replicates ES writes and nothing reads
+            // from it, so a failure there is genuinely tolerable (ADR-0009).
+            //
+            // Phase 2 is different and used to be handled as if it were Phase 1. Reads are served
+            // by OS from Phase 2 onwards (PhaseRouter.readProvider), so an OS write failure is
+            // immediately user-visible: a removal lost on the OS leg leaves an orphaned document
+            // in the very index being queried — the #37276 symptom, in the phase the migration
+            // spends the longest in. Treating OS as a shadow there also meant the journal entry
+            // was acked on the ES result alone and never retried.
+            //
+            // In Phase 3 isDualWrite=false, so shadow=false and OS is simply the primary.
+            final boolean shadow = isDualWrite && ops == operationsOS && !isReadEnabled();
             // Each provider gets its own listener so counters and log output stay per-provider.
             // The shadow OS listener never touches the reindex queue or triggers a rebuild.
             final IndexBulkListener listenerForOps = shadow
@@ -2307,13 +2791,24 @@ public class ContentletIndexAPIImpl implements ContentletIndexAPI {
     public void appendToBulkProcessor(final IndexBulkProcessor bulk,
             final Collection<ReindexEntry> idxs) throws DotDataException {
         for (final ReindexEntry idx : idxs) {
-            appendToBulkProcessorEntry(bulk, idx);
+            try {
+                appendToBulkProcessorEntry(bulk, idx);
+            } catch (final ReindexPoolExhaustedException poolUnavailable) {
+                if (poolUnavailable.isCircuitOpen()) {
+                    // Storage (or the index endpoint) is down: abandon the rest of the batch so the
+                    // reindex loop can back off. Every remaining entry is left exactly as it was.
+                    throw poolUnavailable;
+                }
+                // Momentary saturation only — skip this entry, untouched, and try the next one.
+                Logger.debug(this, () -> "Mapping pool momentarily saturated, deferring entry "
+                        + idx.getIdentToIndex());
+            }
         }
     }
 
     private void appendToBulkProcessorEntry(final IndexBulkProcessor bulk,
             final ReindexEntry idx) throws DotDataException {
-        Logger.debug(this, "Indexing document " + idx.getIdentToIndex());
+        Logger.debug(this, () -> "Indexing document " + idx.getIdentToIndex());
         if (idx.isDelete()) {
             appendBulkRemoveRequestToProcessor(bulk, idx);
         } else {
@@ -2327,7 +2822,7 @@ public class ContentletIndexAPIImpl implements ContentletIndexAPI {
         if (bulkRequest == null) {
             bulkRequest = createBulkRequest();
         }
-        Logger.debug(this, "Indexing document " + idx.getIdentToIndex());
+        Logger.debug(this, () -> "Indexing document " + idx.getIdentToIndex());
         if (idx.isDelete()) {
             appendBulkRemoveRequestInternal(bulkRequest, idx);
         } else {
@@ -2339,7 +2834,10 @@ public class ContentletIndexAPIImpl implements ContentletIndexAPI {
     /**
      * Loads and null-filters the contentlet inodes for a reindex entry.
      * If no versions are found, deletes the queue entry and returns an empty map.
+     * Story Block values are loaded as stored, so the indexed document does not depend on the
+     * user of the request that happens to trigger the reindex.
      */
+    @CloseDBIfOpened
     private Map<String, Contentlet> loadVersionInodes(final ReindexEntry idx) throws Exception {
         final List<ContentletVersionInfo> versions = APILocator.getVersionableAPI()
                 .findContentletVersionInfos(idx.getIdentToIndex());
@@ -2348,17 +2846,17 @@ public class ContentletIndexAPIImpl implements ContentletIndexAPI {
             final String workingInode = cvi.getWorkingInode();
             final String liveInode = cvi.getLiveInode();
             inodes.put(workingInode,
-                    APILocator.getContentletAPI().findInDb(workingInode).orElse(null));
+                    FactoryLocator.getContentletFactory().findInDb(workingInode, true).orElse(null));
             if (UtilMethods.isSet(liveInode) && !inodes.containsKey(liveInode)) {
                 inodes.put(liveInode,
-                        APILocator.getContentletAPI().findInDb(liveInode).orElse(null));
+                        FactoryLocator.getContentletFactory().findInDb(liveInode, true).orElse(null));
             }
         }
         inodes.values().removeIf(Objects::isNull);
         if (inodes.isEmpty()) {
             // If there is no content for this entry, delete it to avoid future attempts that will also fail
             APILocator.getReindexQueueAPI().deleteReindexEntry(idx);
-            Logger.debug(this, String.format(
+            Logger.debug(this, () -> String.format(
                     "Unable to find versions for content id: '%s'. Deleting content " +
                             "reindex entry.", idx.getIdentToIndex()));
         }
@@ -2376,11 +2874,20 @@ public class ContentletIndexAPIImpl implements ContentletIndexAPI {
     private void appendBulkRequestInternal(final IndexBulkRequest req, final ReindexEntry idx)
             throws DotDataException {
         try {
+            final List<String> rejections = new ArrayList<>();
             for (final Contentlet contentlet : loadVersionInodes(idx).values()) {
-                Logger.debug(this, String.format("Indexing id: '%s', priority: '%s'",
+                Logger.debug(this, () -> String.format("Indexing id: '%s', priority: '%s'",
                         contentlet.getInode(), idx.getPriority()));
                 contentlet.setIndexPolicy(IndexPolicy.DEFER);
-                addBulkRequest(req, List.of(contentlet), idx.isReindex());
+                addBulkRequest(req, List.of(contentlet), idx.isReindex()).forEach(
+                        violation -> rejections.add(violation.toFailureReason()));
+            }
+            if (!rejections.isEmpty()) {
+                // The healthy versions stay in the request; the entry records the withheld one.
+                final String rejectionReason = String.join("; ", rejections);
+                Logger.warn(this, "Withholding index document(s) for identifier '"
+                        + idx.getIdentToIndex() + "': " + rejectionReason);
+                APILocator.getReindexQueueAPI().markAsFailed(idx, rejectionReason);
             }
         } catch (final Exception e) {
             // An error occurred when trying to reindex the Contentlet. Flag it as "failed"
@@ -2388,18 +2895,72 @@ public class ContentletIndexAPIImpl implements ContentletIndexAPI {
         }
     }
 
+    /**
+     * Maps one reindex entry to its index documents and queues them on the processor.
+     *
+     * <p>Mapping runs under the bounded {@link ReindexMappingRunner} guard; queueing does not. A
+     * document the engine clients' parser would refuse is withheld: the processor is told to
+     * {@link IndexBulkProcessor#withhold(String) withhold} the identifier and the entry is marked
+     * failed with the field and size, before any healthy sibling is queued (#37269). A mapping
+     * failure marks the entry failed. A primary queueing failure also withholds it, since some of
+     * its documents may already be queued (#37270). A pool-exhaustion failure is rethrown
+     * untouched so the reindex loop can back off.</p>
+     *
+     * @param proc the bulk processor of the current reindex iteration
+     * @param idx  the journal entry to index
+     * @throws DotDataException if the journal cannot be updated
+     */
     private void appendBulkRequestToProcessor(final IndexBulkProcessor proc,
             final ReindexEntry idx) throws DotDataException {
+        final List<MappedDocument> documents;
         try {
             // Bounded timeout: loading and mapping touch binary files, and a hung stat on
-            // network-backed storage must fail this entry instead of wedging the reindex
-            // thread forever (issue #36498).
-            mappingRunner().run(() -> {
-                mapEntryForProcessor(proc, idx);
-                return null;
-            }, "reindex entry with identifier '" + idx.getIdentToIndex() + "'");
+            // network-backed storage must fail this entry instead of wedging the reindex thread
+            // forever (issue #36498). Only the mapping is guarded: the bulk enqueue below has its
+            // own, longer retry budget and timing it out here made index slowness alone look like
+            // dead storage (issue #37038).
+            documents = mappingRunner().run(() -> mapEntry(idx),
+                    "reindex entry with identifier '" + idx.getIdentToIndex() + "'");
+        } catch (final ReindexPoolExhaustedException poolUnavailable) {
+            // Infrastructure failure, not this entry's fault. Leave its error count and priority
+            // untouched so it is retried later, and let the reindex loop back off — charging a
+            // retry attempt per rejection is what pushed 300K entries past Priority.ERROR, where
+            // the queue loader never reads them again (issue #37038).
+            throw poolUnavailable;
         } catch (final Exception e) {
             APILocator.getReindexQueueAPI().markAsFailed(idx, e.getMessage());
+            return;
+        }
+        final List<MappedDocument> healthy = new ArrayList<>(documents.size());
+        final List<String> rejections = new ArrayList<>();
+        for (final MappedDocument document : documents) {
+            if (document.isRejected()) {
+                rejections.add(document.rejection().toFailureReason());
+            } else {
+                healthy.add(document);
+            }
+        }
+        final String rejectionReason = String.join("; ", rejections);
+        if (!rejections.isEmpty()) {
+            // A document the engine clients' parser would refuse is withheld on its own instead of
+            // failing every document that would share its bulk request (#37269).
+            Logger.warn(this, "Withholding index document(s) for identifier '"
+                    + idx.getIdentToIndex() + "': " + rejectionReason);
+            // Before any sibling is queued: the processor can flush mid-append, and a sibling's
+            // success must not delete the entry that now holds this failure.
+            proc.withhold(idx.getIdentToIndex());
+            APILocator.getReindexQueueAPI().markAsFailed(idx, rejectionReason);
+        }
+        try {
+            enqueueMappedDocuments(proc, healthy, idx.isReindex());
+        } catch (final Exception e) {
+            // Siblings queued before the failure will succeed: without the withhold, the end of
+            // the batch would acknowledge this entry and delete the row holding the failure.
+            proc.withhold(idx.getIdentToIndex());
+            // Keep the withheld document's attribution: the primary's error must not replace it.
+            APILocator.getReindexQueueAPI().markAsFailed(idx, rejections.isEmpty()
+                    ? e.getMessage()
+                    : rejectionReason + "; " + e.getMessage());
         }
     }
 
@@ -2413,120 +2974,92 @@ public class ContentletIndexAPIImpl implements ContentletIndexAPI {
     }
 
     /**
-     * Loads all versions of the entry's contentlet and appends their index operations to the
-     * processor. Runs on a {@link ReindexMappingRunner} worker thread when the mapping timeout
-     * guard is enabled, so it must not rely on caller-thread state.
+     * Loads all versions of the entry's contentlet and maps each one to its index document.
+     *
+     * <p>This is the storage-touching half of indexing — it reads binary field metadata from the
+     * filesystem — and therefore the half that runs inside the {@link ReindexMappingRunner}
+     * guard. It must not rely on caller-thread state, and it deliberately does <em>not</em> talk
+     * to the index: enqueuing is {@link #enqueueMappedDocuments}'s job, outside the guard.</p>
      */
     @VisibleForTesting
-    void mapEntryForProcessor(final IndexBulkProcessor proc, final ReindexEntry idx)
-            throws Exception {
+    List<MappedDocument> mapEntry(final ReindexEntry idx) throws Exception {
+        final List<MappedDocument> documents = new ArrayList<>();
         for (final Contentlet contentlet : loadVersionInodes(idx).values()) {
-            Logger.debug(this, String.format("Indexing id: '%s', priority: '%s'",
+            Logger.debug(this, () -> String.format("Indexing id: '%s', priority: '%s'",
                     contentlet.getInode(), idx.getPriority()));
             contentlet.setIndexPolicy(IndexPolicy.DEFER);
-            addBulkRequestToProcessor(proc, List.of(contentlet), idx.isReindex());
+            mapContentletForProcessor(contentlet).ifPresent(documents::add);
         }
-    }
-
-    private void appendBulkRequestFromContentlets(final IndexBulkRequest req,
-            final List<Contentlet> contentToIndex) {
-        this.addBulkRequest(req, contentToIndex, false);
+        return documents;
     }
 
     /**
-     * Appends index operations for a single provider into its native bulk request.
-     *
-     * <p>Uses the provided {@code ops} and {@code indices} so that the caller controls
-     * which provider and which index names receive the operations. Each contentlet in
-     * {@code contentToIndex} is processed exactly once (duplicates are expected to have
-     * already been removed by the caller).</p>
+     * One write provider together with the native request and index names it writes into.
      */
-    private void addBulkRequestToProvider(
-            final IndexBulkRequest req,
-            final ContentletIndexOperations ops,
-            final ProviderIndices indices,
-            final Set<Contentlet> contentToIndex,
-            final boolean forReindex) {
+    private record ProviderTarget(ContentletIndexOperations ops, IndexBulkRequest req,
+                                  ProviderIndices indices) {
+    }
 
-        for (final Contentlet contentlet : contentToIndex) {
-            final String id = contentlet.getIdentifier() + "_" + contentlet.getLanguageId()
-                    + "_" + contentlet.getVariantId();
-            String mapping = null;
-            try {
-                if (this.isWorking(contentlet)) {
-                    mapping = Try.of(
-                                    () -> objectMapper.writeValueAsString(
-                                            getMappingAPI().toMap(contentlet)))
-                            .getOrElseThrow(DotRuntimeException::new);
-                    if (indices.working != null && (!forReindex || indices.reindexWorking == null)) {
-                        ops.addIndexOp(req, indices.working, id, mapping);
-                    }
-                    if (indices.reindexWorking != null) {
-                        ops.addIndexOp(req, indices.reindexWorking, id, mapping);
-                    }
-                }
-                if (this.isLive(contentlet)) {
-                    if (mapping == null) {
-                        mapping = Try.of(
-                                        () -> objectMapper.writeValueAsString(
-                                                getMappingAPI().toMap(contentlet)))
-                                .getOrElseThrow(DotRuntimeException::new);
-                    }
-                    if (indices.live != null && (!forReindex || indices.reindexLive == null)) {
-                        ops.addIndexOp(req, indices.live, id, mapping);
-                    }
-                    if (indices.reindexLive != null) {
-                        ops.addIndexOp(req, indices.reindexLive, id, mapping);
-                    }
-                }
-                contentlet.markAsReindexed();
-            } catch (Exception ex) {
-                Logger.error(this,
-                        "Can't get a mapping for contentlet with id_lang:" + id
-                                + " Content data: " + contentlet.getMap(), ex);
-                throw ex;
+    /**
+     * Appends one mapped document to a provider's native bulk request, once per index it belongs
+     * to: working and/or live, plus the reindex counterparts while a full reindex is running.
+     *
+     * @param target     the provider, its request and its index names
+     * @param document   the mapped, already checked document
+     * @param forReindex {@code true} when the document goes only to the reindex indices when they
+     *                   exist
+     */
+    private static void addDocumentToProvider(final ProviderTarget target,
+            final MappedDocument document, final boolean forReindex) {
+        final ContentletIndexOperations ops = target.ops();
+        final IndexBulkRequest req = target.req();
+        final ProviderIndices indices = target.indices();
+        final String id = document.id();
+        final String mapping = document.mapping();
+        if (document.isWorking()) {
+            if (indices.working != null && (!forReindex || indices.reindexWorking == null)) {
+                ops.addIndexOp(req, indices.working, id, mapping);
+            }
+            if (indices.reindexWorking != null) {
+                ops.addIndexOp(req, indices.reindexWorking, id, mapping);
+            }
+        }
+        if (document.isLive()) {
+            if (indices.live != null && (!forReindex || indices.reindexLive == null)) {
+                ops.addIndexOp(req, indices.live, id, mapping);
+            }
+            if (indices.reindexLive != null) {
+                ops.addIndexOp(req, indices.reindexLive, id, mapping);
             }
         }
     }
 
     /**
-     * Adds document index operations to {@code req} for every active write provider.
+     * Resolves, for every active write provider, the native request it writes into and its index
+     * names.
      *
      * <p>In dual-write phases, {@code req} is a {@link DualIndexBulkRequest}; each provider
-     * receives its own native sub-request populated with its own index names.  In single-provider
-     * phases, {@code req} belongs to the sole write provider and is used directly.</p>
+     * receives its own native sub-request populated with its own index names. In single-provider
+     * phases, {@code req} belongs to the sole write provider and is used directly. A provider
+     * whose index names cannot be loaded (OS record not yet initialized) is skipped.</p>
      */
-    private void addBulkRequest(final IndexBulkRequest req, final List<Contentlet> contentToIndex,
-            final boolean forReindex) {
-        if (contentToIndex == null || contentToIndex.isEmpty()) {
-            return;
-        }
-        Logger.debug(this.getClass(),
-                "Indexing " + contentToIndex.size() + " contents, starting with identifier [ "
-                        + contentToIndex.get(0).getIdentifier() + "]");
-
-        final Set<Contentlet> deduped = new HashSet<>(contentToIndex);
-        // Detect whether this is a dual-write batch so we can dispatch each provider's
-        // ops to its own native sub-request (with its own index names).
+    private List<ProviderTarget> resolveRequestTargets(final IndexBulkRequest req) {
         final DualIndexBulkRequest dualReq =
                 req instanceof DualIndexBulkRequest ? (DualIndexBulkRequest) req : null;
-
-        // Fan-out: iterate over 1 provider (phases 0/3) or 2 providers (phases 1/2).
+        final List<ProviderTarget> targets = new ArrayList<>(2);
+        // Fan-out: 1 provider (phases 0/3) or 2 providers (phases 1/2).
         for (final ContentletIndexOperations ops : router.writeProviders()) {
             final ProviderIndices indices = loadProviderIndicesQuietly(ops);
             if (indices == null) {
                 // OS record not yet initialized — skip silently (logged inside loadProviderIndices)
                 continue;
             }
-            // Resolve which native batch this provider should write into.
-            // In dual-write the batch is split; in single-provider phases req IS the batch.
             final IndexBulkRequest providerReq;
             if (dualReq != null) {
                 providerReq = (ops == operationsES) ? dualReq.esReq : dualReq.osReq;
             } else {
                 providerReq = req;
             }
-
             Logger.debug(this,
                     () -> "\n*********----------- Indexing via " + ops.getClass().getSimpleName()
                             + " on thread " + Thread.currentThread().getName());
@@ -2536,76 +3069,213 @@ public class ContentletIndexAPIImpl implements ContentletIndexAPI {
                     + ExceptionUtil.getCurrentStackTraceAsString(
                             Config.getIntProperty("stacktracelimit", 10))
                     + "\n");
+            targets.add(new ProviderTarget(ops, providerReq, indices));
+        }
+        return targets;
+    }
 
-            addBulkRequestToProvider(providerReq, ops, indices, deduped, forReindex);
+    /**
+     * Adds document index operations to {@code req} for every active write provider.
+     *
+     * <p>Each contentlet is mapped and checked once and its document is added to every provider
+     * before the next contentlet is mapped, so only one serialized document is held outside the
+     * requests at a time. A document the engine clients' parser would refuse is left out of the
+     * request for every provider and returned, so the caller can send the healthy ones and then
+     * report it (#37269).</p>
+     *
+     * @return the documents left out of the request; empty when every document was added
+     */
+    private List<IndexDocumentViolation> addBulkRequest(final IndexBulkRequest req,
+            final List<Contentlet> contentToIndex, final boolean forReindex) {
+        if (contentToIndex == null || contentToIndex.isEmpty()) {
+            return List.of();
+        }
+        Logger.debug(this.getClass(),
+                () -> "Indexing " + contentToIndex.size() + " contents, starting with identifier [ "
+                        + contentToIndex.get(0).getIdentifier() + "]");
+
+        final List<ProviderTarget> targets = resolveRequestTargets(req);
+        if (targets.isEmpty()) {
+            // No provider can take the documents (e.g. Phase 3 before the OpenSearch index record
+            // exists): map nothing and mark nothing as reindexed, as nothing is sent.
+            Logger.debug(this, () -> "No write provider has index names; skipping "
+                    + contentToIndex.size() + " contents");
+            return List.of();
+        }
+        final List<IndexDocumentViolation> withheld = new ArrayList<>();
+        for (final Contentlet contentlet : new HashSet<>(contentToIndex)) {
+            final Optional<MappedDocument> mapped = mapContentletForProcessor(contentlet);
+            if (mapped.isPresent() && mapped.get().isRejected()) {
+                withheld.add(mapped.get().rejection());
+                continue;
+            }
+            mapped.ifPresent(document -> targets.forEach(
+                    target -> addDocumentToProvider(target, document, forReindex)));
+            contentlet.markAsReindexed();
+        }
+        return withheld;
+    }
+
+    /**
+     * A contentlet already rendered to its index document.
+     *
+     * <p>Splitting the mapping from the enqueue is what lets the storage-touching work run under
+     * the {@link ReindexMappingRunner} timeout while the index call — which has its own, longer
+     * retry budget — runs outside it (issue #37038).</p>
+     */
+    @VisibleForTesting
+    record MappedDocument(Contentlet contentlet, String id, String mapping, boolean isWorking,
+                          boolean isLive, IndexDocumentViolation rejection) {
+
+        /**
+         * Creates a document ready to be sent to the index.
+         */
+        MappedDocument(final Contentlet contentlet, final String id, final String mapping,
+                final boolean isWorking, final boolean isLive) {
+            this(contentlet, id, mapping, isWorking, isLive, null);
+        }
+
+        /**
+         * Creates a placeholder for a document that must not be sent because the engine clients'
+         * parser would reject it (#37269).
+         *
+         * @param contentlet the offending contentlet version
+         * @param id         the index document id it would have had
+         * @param rejection  why it is withheld
+         * @return a rejected document with no mapping
+         */
+        static MappedDocument rejected(final Contentlet contentlet, final String id,
+                final IndexDocumentViolation rejection) {
+            return new MappedDocument(contentlet, id, null, false, false, rejection);
+        }
+
+        /**
+         * Tells whether this document was withheld instead of mapped.
+         *
+         * @return {@code true} when the document must not be sent to the index
+         */
+        boolean isRejected() {
+            return rejection != null;
         }
     }
 
     /**
-     * Adds document index operations to the async {@code proc} for the current read provider.
+     * Renders one contentlet to its index document. This is the storage-touching step: building
+     * the mapping reads binary field metadata from the filesystem.
      *
-     * <p>The async processor is always owned by a single provider (the one returned by
-     * {@link #createBulkProcessor}). Dual-write via the processor path is not yet supported;
-     * full dual-write is handled by the synchronous bulk-request path instead.</p>
+     * @return empty when the contentlet is neither working nor live and so has nothing to index;
+     *         a {@link MappedDocument#rejected rejected} placeholder, carrying the violation and no
+     *         mapping, when the engine clients' parser would refuse the document (#37269)
      */
-    private void addBulkRequestToProcessor(final IndexBulkProcessor proc,
-            final List<Contentlet> contentToIndex, final boolean forReindex) {
-        if (contentToIndex == null || contentToIndex.isEmpty()) {
+    private Optional<MappedDocument> mapContentletForProcessor(final Contentlet contentlet) {
+        final String id = contentlet.getIdentifier() + "_" + contentlet.getLanguageId()
+                + "_" + contentlet.getVariantId();
+        try {
+            final boolean isWorking = this.isWorking(contentlet);
+            final boolean isLive    = this.isLive(contentlet);
+            if (!isWorking && !isLive) {
+                return Optional.empty();
+            }
+            // Compute mapping once; reuse across all providers for the same contentlet.
+            final Map<String, Object> document = Try.of(() -> getMappingAPI().toMap(contentlet))
+                    .getOrElseThrow(DotRuntimeException::new);
+            // Both engine clients re-read the document with Jackson before sending it; one that
+            // their parser would refuse is withheld here, before anything is queued, so it cannot
+            // fail the whole bulk request it would have joined (#37269).
+            final Optional<IndexDocumentConstraints.Violation> violation =
+                    documentConstraints.check(document);
+            if (violation.isPresent()) {
+                return Optional.of(MappedDocument.rejected(contentlet, id,
+                        new IndexDocumentViolation(contentlet.getIdentifier(), contentlet.getInode(),
+                                contentlet.getLanguageId(), violation.get())));
+            }
+            final String mapping = Try.of(() -> objectMapper.writeValueAsString(document))
+                    .getOrElseThrow(DotRuntimeException::new);
+            return Optional.of(new MappedDocument(contentlet, id, mapping, isWorking, isLive));
+        } catch (final Exception ex) {
+            // Identity only: the content map can be many MB and may hold sensitive values.
+            Logger.error(this,
+                    "Can't get a mapping for contentlet with id_lang:" + id
+                            + " (inode " + contentlet.getInode() + ")", ex);
+            throw ex;
+        }
+    }
+
+    /**
+     * Adds document index operations for already-mapped documents to the async {@code proc}.
+     *
+     * <p>Runs on the caller thread, deliberately outside the mapping guard: {@code add()} blocks
+     * on the index client's in-flight-request semaphore and its backoff budget can exceed the
+     * mapping timeout, so guarding it made index slowness indistinguishable from dead storage
+     * (issue #37038).</p>
+     *
+     * <p>CompositeBulkProcessor spans all write providers (1 in Phase 0/3, 2 in Phase 1/2). A
+     * non-composite proc (e.g. from test code) is treated as a single-provider fallback.</p>
+     */
+    private void enqueueMappedDocuments(final IndexBulkProcessor proc,
+            final List<MappedDocument> documents, final boolean forReindex) {
+        if (documents == null || documents.isEmpty()) {
             return;
         }
         Logger.debug(this.getClass(),
-                "Indexing " + contentToIndex.size() + " contents via processor, starting with identifier ["
-                        + contentToIndex.get(0).getIdentifier() + "]");
+                () -> "Indexing " + documents.size() + " contents via processor, starting with identifier ["
+                        + documents.get(0).contentlet().getIdentifier() + "]");
 
-        // Resolve provider targets from the composite processor.
-        // CompositeBulkProcessor spans all write providers (1 in Phase 0/3, 2 in Phase 1/2).
-        // A non-composite proc (e.g. from test code) is treated as a single-provider fallback.
         final List<CompositeBulkProcessor.Entry> targets = resolveProcessorTargets(proc);
 
-        final Set<Contentlet> deduped = new HashSet<>(contentToIndex);
-        for (final Contentlet contentlet : deduped) {
-            final String id = contentlet.getIdentifier() + "_" + contentlet.getLanguageId()
-                    + "_" + contentlet.getVariantId();
-            try {
-                final boolean isWorking = this.isWorking(contentlet);
-                final boolean isLive    = this.isLive(contentlet);
-                if (!isWorking && !isLive) {
+        for (final MappedDocument document : documents) {
+            for (final CompositeBulkProcessor.Entry target : targets) {
+                if (!target.shadow) {
+                    addDocumentToTarget(target, document, forReindex);
                     continue;
                 }
-                // Compute mapping once; reuse across all providers for the same contentlet.
-                final String mapping = Try.of(
-                                () -> objectMapper.writeValueAsString(getMappingAPI().toMap(contentlet)))
-                        .getOrElseThrow(DotRuntimeException::new);
-
-                for (final CompositeBulkProcessor.Entry target : targets) {
-                    final ProviderIndices indices = loadProviderIndicesQuietly(target.ops);
-                    if (indices == null) {
-                        Logger.warn(this, "No index info for provider — skipping processor indexing");
-                        continue;
-                    }
-                    if (isWorking) {
-                        if (indices.working != null && (!forReindex || indices.reindexWorking == null)) {
-                            target.ops.addIndexOpToProcessor(target.proc, indices.working, id, mapping);
-                        }
-                        if (indices.reindexWorking != null) {
-                            target.ops.addIndexOpToProcessor(target.proc, indices.reindexWorking, id, mapping);
-                        }
-                    }
-                    if (isLive) {
-                        if (indices.live != null && (!forReindex || indices.reindexLive == null)) {
-                            target.ops.addIndexOpToProcessor(target.proc, indices.live, id, mapping);
-                        }
-                        if (indices.reindexLive != null) {
-                            target.ops.addIndexOpToProcessor(target.proc, indices.reindexLive, id, mapping);
-                        }
-                    }
+                try {
+                    addDocumentToTarget(target, document, forReindex);
+                } catch (final Exception e) {
+                    // Phase 1 shadow: fire-and-forget. A document the shadow cannot accept must
+                    // neither fail the entry nor stop the rest of it from reaching the primary
+                    // (#37269).
+                    logShadowWriteFailure(this.getClass(), "[OS] Could not queue document '"
+                            + document.id() + "' to the shadow index (fire-and-forget); the"
+                            + " primary is unaffected. Cause: " + e.getMessage(), e);
                 }
-                contentlet.markAsReindexed();
-            } catch (Exception ex) {
-                Logger.error(this,
-                        "Can't get a mapping for contentlet with id_lang:" + id
-                                + " Content data: " + contentlet.getMap(), ex);
-                throw ex;
+            }
+            document.contentlet().markAsReindexed();
+        }
+    }
+
+    /**
+     * Adds one mapped document to one provider's processor, once per index it belongs to:
+     * working and/or live, plus the reindex counterparts while a full reindex is running.
+     *
+     * @param target     the provider and its processor
+     * @param document   the mapped document to queue
+     * @param forReindex {@code true} when the entry comes from a full reindex, in which case the
+     *                   document goes only to the reindex indices when they exist
+     */
+    private void addDocumentToTarget(final CompositeBulkProcessor.Entry target,
+            final MappedDocument document, final boolean forReindex) {
+        final ProviderIndices indices = loadProviderIndicesQuietly(target.ops);
+        if (indices == null) {
+            Logger.warn(this, "No index info for provider — skipping processor indexing");
+            return;
+        }
+        final String id = document.id();
+        final String mapping = document.mapping();
+        if (document.isWorking()) {
+            if (indices.working != null && (!forReindex || indices.reindexWorking == null)) {
+                target.ops.addIndexOpToProcessor(target.proc, indices.working, id, mapping);
+            }
+            if (indices.reindexWorking != null) {
+                target.ops.addIndexOpToProcessor(target.proc, indices.reindexWorking, id, mapping);
+            }
+        }
+        if (document.isLive()) {
+            if (indices.live != null && (!forReindex || indices.reindexLive == null)) {
+                target.ops.addIndexOpToProcessor(target.proc, indices.live, id, mapping);
+            }
+            if (indices.reindexLive != null) {
+                target.ops.addIndexOpToProcessor(target.proc, indices.reindexLive, id, mapping);
             }
         }
     }
@@ -2740,7 +3410,7 @@ public class ContentletIndexAPIImpl implements ContentletIndexAPI {
                         final String id = entry.getIdentToIndex()
                                 + StringPool.UNDERLINE + language.getId()
                                 + StringPool.UNDERLINE + variant.name();
-                        Logger.debug(this.getClass(), "deleting:" + id);
+                        Logger.debug(this.getClass(), () -> "deleting:" + id);
                         ops.addDeleteOp(providerReq, index, id);
                     }
                 }
@@ -2763,7 +3433,7 @@ public class ContentletIndexAPIImpl implements ContentletIndexAPI {
                         final String id = entry.getIdentToIndex()
                                 + StringPool.UNDERLINE + language.getId()
                                 + StringPool.UNDERLINE + variant.name();
-                        Logger.debug(this.getClass(), "deleting:" + id);
+                        Logger.debug(this.getClass(), () -> "deleting:" + id);
                         target.ops.addDeleteOpToProcessor(target.proc, index, id);
                     }
                 }
@@ -2863,7 +3533,13 @@ public class ContentletIndexAPIImpl implements ContentletIndexAPI {
 
         final DualIndexBulkRequest dualReq = bulkRequest instanceof DualIndexBulkRequest ? (DualIndexBulkRequest) bulkRequest : null;
 
-        for (final ContentletIndexOperations ops : router.writeProviders()) {
+        // writeProviders() is ordered primary-first in every phase (0 → [ES], 1/2 → [ES, OS],
+        // 3 → [OS]), so element 0 is the provider whose outcome the caller is entitled to.
+        final List<ContentletIndexOperations> deleteProviders = router.writeProviders();
+        final ContentletIndexOperations primary = deleteProviders.get(0);
+        int primaryDeleteOps = 0;
+
+        for (final ContentletIndexOperations ops : deleteProviders) {
             final ProviderIndices indices = loadProviderIndicesQuietly(ops);
             if (indices == null) {
                 continue;
@@ -2874,20 +3550,46 @@ public class ContentletIndexAPIImpl implements ContentletIndexAPI {
             } else {
                 providerReq = bulkRequest;
             }
+            int opsAdded = 0;
             if (indices.live != null) {
                 ops.addDeleteOp(providerReq, indices.live, id);
+                opsAdded++;
             }
             if (indices.reindexLive != null) {
                 ops.addDeleteOp(providerReq, indices.reindexLive, id);
+                opsAdded++;
             }
             if (!onlyLive) {
                 if (indices.working != null) {
                     ops.addDeleteOp(providerReq, indices.working, id);
+                    opsAdded++;
                 }
                 if (indices.reindexWorking != null) {
                     ops.addDeleteOp(providerReq, indices.reindexWorking, id);
+                    opsAdded++;
                 }
             }
+            if (ops == primary) {
+                primaryDeleteOps = opsAdded;
+            }
+        }
+
+        // The primary contributing no delete operations means the removal did not happen, and
+        // putToIndex early-returns on an empty batch — so without this check it is
+        // indistinguishable from a completed removal (#37276, loss point L2).
+        //
+        // Counting the operations rather than testing for a null ProviderIndices covers both
+        // ways the primary can come up empty: its pointers failed to load (loadProviderIndices
+        // threw), or they loaded but hold no active index at all. The second reads as success
+        // just as silently as the first, and only the operation count sees both.
+        //
+        // A shadow provider keeps warn-and-continue, matching how putToIndex already isolates
+        // the OS leg under ADR-0009.
+        if (primaryDeleteOps == 0) {
+            throw new DotRuntimeException(
+                    "Cannot remove content from the index: the primary provider ("
+                            + primary.getClass().getSimpleName() + ") resolved no active index "
+                            + "for document " + id + ". The removal was NOT performed.");
         }
 
         if (!onlyLive && UtilMethods.isSet(relationships)) {
@@ -2907,6 +3609,36 @@ public class ContentletIndexAPIImpl implements ContentletIndexAPI {
             final List<Relationship> relationships,
             final IndexPolicy indexPolicy)
             throws DotDataException, DotSecurityException, DotMappingException {
+
+        final List<IndexDocumentViolation> withheld = new ArrayList<>();
+        try {
+            reindexRelatedContent(contentlet, relationships, indexPolicy, withheld);
+        } catch (final Exception failure) {
+            // Checked failures too (e.g. searching a later relationship's content): documents
+            // withheld for earlier relationships travel with the error instead of being lost.
+            if (!withheld.isEmpty()) {
+                failure.addSuppressed(withheldException(withheld));
+            }
+            throw failure;
+        }
+        // Related documents the engine clients' parser would refuse were left out and are only
+        // logged: reindexing related content is clean-up after a removal, and throwing here would
+        // stop the removal itself — still unsent — from reaching the index (#37269).
+        if (!withheld.isEmpty()) {
+            logWithheld(withheld);
+        }
+    }
+
+    /**
+     * Reindexes, directly, the content related to a deleted contentlet through each relationship.
+     *
+     * @param withheld receives the related documents left out because the engine clients' parser
+     *                 would refuse them
+     */
+    private void reindexRelatedContent(final Contentlet contentlet,
+            final List<Relationship> relationships, final IndexPolicy indexPolicy,
+            final List<IndexDocumentViolation> withheld)
+            throws DotDataException, DotSecurityException {
 
         for (final Relationship relationship : relationships) {
 
@@ -2929,13 +3661,13 @@ public class ContentletIndexAPIImpl implements ContentletIndexAPI {
             switch (indexPolicy) {
 
                 case WAIT_FOR:
-                    indexContentListWaitFor(related);
+                    indexContentListWaitFor(related, withheld);
                     break;
                 case FORCE:
-                    indexContentListNow(related);
+                    indexContentListNow(related, withheld);
                     break;
                 default: // DEFER
-                    indexContentListDefer(related);
+                    indexContentListDefer(related, withheld);
             }
         }
     }
@@ -3025,14 +3757,12 @@ public class ContentletIndexAPIImpl implements ContentletIndexAPI {
 
             if (isMigrationComplete()) {
                 // ── Phase 3: OS only ─────────────────────────────────────────
-                // Preserve active working/live; omit reindexWorking/reindexLive
-                // from the builder → they clear to Optional.empty().
-                final Optional<VersionedIndices> osExisting =
-                        versionedIndicesAPI.loadDefaultVersionedIndices();
-                final VersionedIndicesImpl.Builder osBuilder = VersionedIndicesImpl.builder();
-                osExisting.flatMap(VersionedIndices::working).ifPresent(osBuilder::working);
-                osExisting.flatMap(VersionedIndices::live).ifPresent(osBuilder::live);
-                versionedIndicesAPI.saveIndices(osBuilder.build());
+                // Preserve every active pointer; clear only the two reindex slots.
+                versionedIndicesAPI.saveIndices(
+                        rebuildOsStore(versionedIndicesAPI.loadDefaultVersionedIndices())
+                                .reindexWorking(Optional.empty())
+                                .reindexLive(Optional.empty())
+                                .build());
                 return;
             }
 
@@ -3052,13 +3782,11 @@ public class ContentletIndexAPIImpl implements ContentletIndexAPI {
             // not roll back the ES abort — OS is a shadow copy.
             if (isMigrationStarted()) {
                 try {
-                    final Optional<VersionedIndices> osExisting =
-                            versionedIndicesAPI.loadDefaultVersionedIndices();
-                    final VersionedIndicesImpl.Builder osBuilder = VersionedIndicesImpl.builder();
-                    osExisting.flatMap(VersionedIndices::working).ifPresent(osBuilder::working);
-                    osExisting.flatMap(VersionedIndices::live).ifPresent(osBuilder::live);
-                    // reindexWorking / reindexLive intentionally omitted → cleared
-                    versionedIndicesAPI.saveIndices(osBuilder.build());
+                    versionedIndicesAPI.saveIndices(
+                            rebuildOsStore(versionedIndicesAPI.loadDefaultVersionedIndices())
+                                    .reindexWorking(Optional.empty())
+                                    .reindexLive(Optional.empty())
+                                    .build());
                 } catch (Exception osEx) {
                     Logger.warn(this, "Could not clear OS reindex slots during abort", osEx);
                 }
@@ -3114,10 +3842,30 @@ public class ContentletIndexAPIImpl implements ContentletIndexAPI {
      *       does not roll back the ES update.</li>
      *   <li><strong>Phase 0</strong> — Only ES store is updated.</li>
      * </ul>
+     *
+     * @param indexName a content index name — a name <em>starting with</em> {@code working_} or
+     *                  {@code live_}, so cluster-stripped, as both callers hand it over
+     *                  ({@code ESIndexResource} normalizes with {@code removeClusterIdFromName}, and
+     *                  the maintenance JSP lists names from {@code getIndices()}, which already
+     *                  strips). A vendor tag is fine ({@code working_1.os}); a cluster prefix is not.
+     * @throws DotStateException if {@code indexName} is not a content index name — including the
+     *                           blank name that an absent store pointer degrades into
      */
     public void activateIndex(final String indexName) throws DotDataException {
         if (indexName == null) {
             throw new DotRuntimeException("Index cannot be null");
+        }
+        // A name that matches no content slot used to fall through every branch below, leaving the
+        // store untouched: in phases 0/1/2 that was a silent no-op, and in Phase 3 it saved an EMPTY
+        // VersionedIndices, so the caller got "At least one index must be specified" from deep inside
+        // the store — an error naming neither the input nor the real problem (issue #36360). The
+        // blank case is easy to hit because removeClusterIdFromName(null) yields "", so an absent
+        // pointer read from the store turns into an index literally named the empty string.
+        if (!IndexType.WORKING.is(indexName) && !IndexType.LIVE.is(indexName)) {
+            throw new DotStateException(String.format(
+                    "Cannot activate '%s': a content index name must start with '%s' or '%s'"
+                            + " (site-search indices are activated through SiteSearchAPI).",
+                    indexName, IndexType.WORKING.getPrefix(), IndexType.LIVE.getPrefix()));
         }
 
         // Audit log: runs regardless of phase so the activation is always traceable.
@@ -3136,28 +3884,7 @@ public class ContentletIndexAPIImpl implements ContentletIndexAPI {
             // ── Phase 3: OS only ─────────────────────────────────────────────
             // legacyIndiciesAPI must not be consulted — ES is decommissioned.
             // Failure is fatal: this is the primary store, not a shadow copy.
-            final String osPhysical = operationsOS.toPhysicalName(indexName);
-            final Optional<VersionedIndices> osExisting =
-                    versionedIndicesAPI.loadDefaultVersionedIndices();
-            final VersionedIndicesImpl.Builder osBuilder = VersionedIndicesImpl.builder();
-            if (IndexType.WORKING.is(indexName)) {
-                osBuilder.working(osPhysical);
-                osExisting.flatMap(VersionedIndices::live).ifPresent(osBuilder::live);
-                // Clear reindexWorking if it was the promoted index
-                osExisting.flatMap(VersionedIndices::reindexWorking)
-                        .filter(rw -> !rw.equals(osPhysical))
-                        .ifPresent(osBuilder::reindexWorking);
-                osExisting.flatMap(VersionedIndices::reindexLive).ifPresent(osBuilder::reindexLive);
-            } else if (IndexType.LIVE.is(indexName)) {
-                osBuilder.live(osPhysical);
-                osExisting.flatMap(VersionedIndices::working).ifPresent(osBuilder::working);
-                osExisting.flatMap(VersionedIndices::reindexWorking).ifPresent(osBuilder::reindexWorking);
-                // Clear reindexLive if it was the promoted index
-                osExisting.flatMap(VersionedIndices::reindexLive)
-                        .filter(rl -> !rl.equals(osPhysical))
-                        .ifPresent(osBuilder::reindexLive);
-            }
-            versionedIndicesAPI.saveIndices(osBuilder.build());
+            mirrorActivateToOsStore(indexName);
             return;
         }
 
@@ -3182,31 +3909,44 @@ public class ContentletIndexAPIImpl implements ContentletIndexAPI {
         // Failure is non-fatal: OS is a shadow copy during these phases.
         if (isMigrationStarted()) {
             try {
-                final String osPhysical = operationsOS.toPhysicalName(indexName);
-                final Optional<VersionedIndices> osExisting =
-                        versionedIndicesAPI.loadDefaultVersionedIndices();
-                final VersionedIndicesImpl.Builder osBuilder = VersionedIndicesImpl.builder();
-                if (IndexType.WORKING.is(indexName)) {
-                    osBuilder.working(osPhysical);
-                    osExisting.flatMap(VersionedIndices::live).ifPresent(osBuilder::live);
-                    osExisting.flatMap(VersionedIndices::reindexWorking)
-                            .filter(rw -> !rw.equals(osPhysical))
-                            .ifPresent(osBuilder::reindexWorking);
-                    osExisting.flatMap(VersionedIndices::reindexLive).ifPresent(osBuilder::reindexLive);
-                } else if (IndexType.LIVE.is(indexName)) {
-                    osBuilder.live(osPhysical);
-                    osExisting.flatMap(VersionedIndices::working).ifPresent(osBuilder::working);
-                    osExisting.flatMap(VersionedIndices::reindexWorking).ifPresent(osBuilder::reindexWorking);
-                    osExisting.flatMap(VersionedIndices::reindexLive)
-                            .filter(rl -> !rl.equals(osPhysical))
-                            .ifPresent(osBuilder::reindexLive);
-                }
-                versionedIndicesAPI.saveIndices(osBuilder.build());
+                mirrorActivateToOsStore(indexName);
             } catch (Exception e) {
                 Logger.warn(this, "Could not mirror index activation to OS store for index: "
                         + indexName, e);
             }
         }
+    }
+
+    /**
+     * Rebuilds the OS {@link VersionedIndices} store with {@code indexName} promoted into its
+     * matching active slot, and persists the result. Shared by the Phase 3 path (where this is the
+     * primary store) and the best-effort Phase 1/2 mirror — the two were byte-identical.
+     *
+     * <p>The reindex slot the promoted index was occupying is cleared, since it is now active
+     * rather than pending. Every other slot — including {@code siteSearch}, which this class does
+     * not own — is carried over by {@link #rebuildOsStore(Optional)}.</p>
+     *
+     * @param indexName a content index name; {@code activateIndex} has already rejected anything else
+     */
+    private void mirrorActivateToOsStore(final String indexName) throws DotDataException {
+        final String osPhysical = operationsOS.toPhysicalName(indexName);
+        final Optional<VersionedIndices> osExisting =
+                versionedIndicesAPI.loadDefaultVersionedIndices();
+        final VersionedIndicesImpl.Builder osBuilder = rebuildOsStore(osExisting);
+        if (IndexType.WORKING.is(indexName)) {
+            osBuilder.working(osPhysical);
+            if (osExisting.flatMap(VersionedIndices::reindexWorking)
+                    .filter(osPhysical::equals).isPresent()) {
+                osBuilder.reindexWorking(Optional.empty());
+            }
+        } else if (IndexType.LIVE.is(indexName)) {
+            osBuilder.live(osPhysical);
+            if (osExisting.flatMap(VersionedIndices::reindexLive)
+                    .filter(osPhysical::equals).isPresent()) {
+                osBuilder.reindexLive(Optional.empty());
+            }
+        }
+        versionedIndicesAPI.saveIndices(osBuilder.build());
     }
 
     /**
@@ -3263,7 +4003,10 @@ public class ContentletIndexAPIImpl implements ContentletIndexAPI {
      * Rebuilds the OS {@link VersionedIndices} store, keeping every slot except the one that
      * matches {@code indexName}, and persists the result.
      *
-     * <p>When the deactivated slot was the last populated one the rebuilt record is empty, and
+     * <p>Only the matching <em>content</em> slot is cleared — {@code siteSearch} is not a candidate,
+     * so deactivating a content index never takes the site-search pointer with it (issue #36360).</p>
+     *
+     * <p>When the cleared slot was the last populated one the rebuilt record is empty, and
      * {@link com.dotcms.content.index.VersionedIndicesAPI#saveIndices} rejects it by contract
      * ("At least one index must be specified"). Persisting it naively would either throw
      * (phase 3, primary store) or — worse — leave a dangling/stale store row that
@@ -3272,20 +4015,19 @@ public class ContentletIndexAPIImpl implements ContentletIndexAPI {
      * {@link #clearOsStorePointer(String)} (issue #35640).</p>
      */
     private void mirrorDeactivateToOsStore(final String indexName) throws DotDataException {
-        final Optional<VersionedIndices> osExisting =
-                versionedIndicesAPI.loadDefaultVersionedIndices();
-        final VersionedIndicesImpl.Builder osBuilder = VersionedIndicesImpl.builder();
-        if (!IndexType.WORKING.is(indexName)) {
-            osExisting.flatMap(VersionedIndices::working).ifPresent(osBuilder::working);
+        final VersionedIndicesImpl.Builder osBuilder =
+                rebuildOsStore(versionedIndicesAPI.loadDefaultVersionedIndices());
+        if (IndexType.WORKING.is(indexName)) {
+            osBuilder.working(Optional.empty());
         }
-        if (!IndexType.LIVE.is(indexName)) {
-            osExisting.flatMap(VersionedIndices::live).ifPresent(osBuilder::live);
+        if (IndexType.LIVE.is(indexName)) {
+            osBuilder.live(Optional.empty());
         }
-        if (!IndexType.REINDEX_WORKING.is(indexName)) {
-            osExisting.flatMap(VersionedIndices::reindexWorking).ifPresent(osBuilder::reindexWorking);
+        if (IndexType.REINDEX_WORKING.is(indexName)) {
+            osBuilder.reindexWorking(Optional.empty());
         }
-        if (!IndexType.REINDEX_LIVE.is(indexName)) {
-            osExisting.flatMap(VersionedIndices::reindexLive).ifPresent(osBuilder::reindexLive);
+        if (IndexType.REINDEX_LIVE.is(indexName)) {
+            osBuilder.reindexLive(Optional.empty());
         }
         final VersionedIndices osRebuilt = osBuilder.build();
         if (osRebuilt.hasAnyIndex()) {
@@ -3304,8 +4046,11 @@ public class ContentletIndexAPIImpl implements ContentletIndexAPI {
      */
     @Override
     public long getIndexDocumentCount(final String indexName) {
-        return router.readProvider().getIndexDocumentCount(
-                indexAPI.getNameWithClusterIDPrefix(indexName));
+        // Resolve the physical name through the read provider's own toPhysicalName so the OS read
+        // path (phases 2/3) receives the .os-tagged name. getNameWithClusterIDPrefix adds only the
+        // cluster prefix (no .os tag), so under OS reads the index was reported as not found.
+        final ContentletIndexOperations readProvider = router.readProvider();
+        return readProvider.getIndexDocumentCount(readProvider.toPhysicalName(indexName));
     }
 
     /**

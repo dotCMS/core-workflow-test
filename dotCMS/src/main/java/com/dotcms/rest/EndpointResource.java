@@ -60,11 +60,26 @@ public class EndpointResource {
 	private final PublishingEndPointAPI publisherEndPointAPI = APILocator.getPublisherEndPointAPI();
 
 	/**
-	 * Returns the endpoints for the current user
-	 * if it is admin returns all of them, otherwise returns the ones that the user has access to
+	 * Rejects users who cannot manage endpoints. Reading endpoints needs the same access as
+	 * creating, updating or deleting them: a CMS admin, or a user with the Configuration portlet.
 	 *
-	 * @throws JSONException
+	 * @param user the {@link User} making the request
+	 * @throws ForbiddenException if the user is neither an admin nor has the Configuration portlet
+	 * @throws DotDataException if the user's portlets cannot be loaded
+	 */
+	private static void checkReadAccess(final User user) throws DotDataException {
+		if (!user.isAdmin() && !APILocator.getLayoutAPI().doesUserHaveAccessToPortlet(
+				PortletID.CONFIGURATION.toString(), user)) {
+			throw new ForbiddenException(THE_USER_KEY + user.getUserId() +
+					" does not have permissions to read endpoints");
+		}
+	}
+
+	/**
+	 * Returns all endpoints. Only admins and users with the Configuration portlet may read them;
+	 * the auth key is never included.
 	 *
+	 * @throws ForbiddenException if the user cannot manage endpoints
 	 */
 	@Operation(summary = "Returns the endpoints",
 			responses = {
@@ -73,7 +88,13 @@ public class EndpointResource {
 							content = @Content(mediaType = "application/json",
 									schema = @Schema(implementation =
 											ResponseEntityEndpointsView.class)),
-							description = "Collection of environments.")
+							description = "Collection of environments."),
+					@ApiResponse(
+							responseCode = "403",
+							content = @Content(mediaType = "application/json",
+									schema = @Schema(implementation =
+											ForbiddenException.class)),
+							description = "If the user is not an admin and has no access to the Configuration portlet.")
 			})
 	@GET
 	@Produces("application/json")
@@ -89,19 +110,18 @@ public class EndpointResource {
 				.init();
 
 		final User user = initData.getUser();
-		final boolean isAdmin = user.isAdmin();
+		checkReadAccess(user);
 
-		Logger.debug(this, ()-> "Retrieving PublishingEndPoint for user: " + user.getUserId() + " isAdmin: " + isAdmin);
+		Logger.debug(this, ()-> "Retrieving PublishingEndPoint for user: " + user.getUserId());
 
 		return new ResponseEntityEndpointsView(this.publisherEndPointAPI.getAllEndPoints());
 	}
 
 	/**
-	 * Returns the endpoints for the current user
-	 * if it is admin returns all of them, otherwise returns the ones that the user has access to
+	 * Returns the sending endpoints of an environment. Only admins and users with the
+	 * Configuration portlet may read them; the auth key is never included.
 	 *
-	 * @throws JSONException
-	 *
+	 * @throws ForbiddenException if the user cannot manage endpoints
 	 */
 	@Operation(summary = "Returns the endpoints",
 			responses = {
@@ -110,7 +130,13 @@ public class EndpointResource {
 							content = @Content(mediaType = "application/json",
 									schema = @Schema(implementation =
 											ResponseEntityEndpointsView.class)),
-							description = "Collection of environments.")
+							description = "Collection of environments."),
+					@ApiResponse(
+							responseCode = "403",
+							content = @Content(mediaType = "application/json",
+									schema = @Schema(implementation =
+											ForbiddenException.class)),
+							description = "If the user is not an admin and has no access to the Configuration portlet.")
 			})
 	@GET
 	@Path("/environment/{environmentId}")
@@ -129,10 +155,10 @@ public class EndpointResource {
 				.init();
 
 		final User user = initData.getUser();
-		final boolean isAdmin = user.isAdmin();
+		checkReadAccess(user);
 
 		Logger.debug(this, ()-> "Retrieving PublishingEndPoint for user: " + user.getUserId()
-				+ " isAdmin: " + isAdmin + " environmentId: " + environmentId);
+				+ " environmentId: " + environmentId);
 
 		return new ResponseEntityEndpointsView(this.publisherEndPointAPI.findSendingEndPointsByEnvironment(environmentId));
 	}
@@ -147,11 +173,18 @@ public class EndpointResource {
 							content = @Content(mediaType = "application/json",
 									schema = @Schema(implementation =
 											ResponseEntityEndpointView.class)),
-							description = "Collection of environments.")
+							description = "Collection of environments."),
+					@ApiResponse(
+							responseCode = "403",
+							content = @Content(mediaType = "application/json",
+									schema = @Schema(implementation =
+											ForbiddenException.class)),
+							description = "If the user is not an admin and has no access to the Configuration portlet.")
 			})
 	@GET
 	@Path("/{endpointId}")
 	@Produces("application/json")
+	@NoCache
 	public ResponseEntityEndpointView getEndpoint(@Context HttpServletRequest request,
 												  @Context final HttpServletResponse response,
 									 			@PathParam("endpointId") String endpointId)
@@ -163,6 +196,7 @@ public class EndpointResource {
 				.requestAndResponse(request, response)
 				.rejectWhenNoUser(true)
 				.init();
+		checkReadAccess(initData.getUser());
 
 		Logger.debug(this, ()-> "Retrieving PublishingEndPoint for endpointId: " + endpointId);
 		final PublishingEndPoint publishingEndPoint = this.publisherEndPointAPI.findEndPointById(endpointId);
@@ -175,7 +209,9 @@ public class EndpointResource {
 
 	/**
 	 * Creates an endpoint and its permissions
-	 * If the permission can not be resolved will be just skipped and logged
+	 * If the permission can not be resolved will be just skipped and logged.
+	 * An endpoint whose validation leaves a warning (an AWS S3 connection check that failed) is
+	 * still saved, and the warning is returned in the response's {@code messages}.
 	 *
 	 * @param httpServletRequest
 	 * @throws Exception
@@ -187,7 +223,8 @@ public class EndpointResource {
 							content = @Content(mediaType = "application/json",
 									schema = @Schema(implementation =
 											ResponseEntityEndpointView.class)),
-							description = "If creation is successfully."),
+							description = "If creation is successfully. When an AWS S3 endpoint is saved but its "
+									+ "connection check fails, messages carries a short warning."),
 					@ApiResponse(
 							responseCode = "403",
 							content = @Content(mediaType = "application/json",
@@ -228,7 +265,7 @@ public class EndpointResource {
 
 			if (Objects.nonNull(existingServer)) {
 
-				Logger.info(getClass(), "Can't save endpoint. An endpoint with the given name " + endpointName + " already exists.");
+				Logger.debug(getClass(), () -> "Can't save endpoint. An endpoint with the given name " + endpointName + " already exists.");
 				throw new IllegalArgumentException("An endpoint with the given name " + endpointName + " already exists.");
 			}
 
@@ -252,7 +289,7 @@ public class EndpointResource {
 			//Save the endpoint.
 			publisherEndPointAPI.saveEndPoint(endpoint);
 
-			return new ResponseEntityEndpointView(endpoint);
+			return ResponseEntityEndpointView.withValidationWarning(endpoint);
 		}
 
 		throw new ForbiddenException(THE_USER_KEY + modUser.getUserId() +
@@ -273,7 +310,8 @@ public class EndpointResource {
 							content = @Content(mediaType = "application/json",
 									schema = @Schema(implementation =
 											ResponseEntityEndpointView.class)),
-							description = "If update is success."),
+							description = "If update is success. When an AWS S3 endpoint is saved but its "
+									+ "connection check fails, messages carries a short warning."),
 					@ApiResponse(
 							responseCode = "403",
 							content = @Content(mediaType = "application/json",
@@ -317,6 +355,17 @@ public class EndpointResource {
 				" does not have permissions to update an endpoint");
 	} // update.
 
+	/**
+	 * Validates and updates an endpoint. A warning left by validation is returned in the
+	 * response's {@code messages}; the endpoint is updated either way.
+	 *
+	 * @param httpServletRequest the current request
+	 * @param id                 the endpoint id
+	 * @param endpointForm       the new endpoint values
+	 * @param modUser            the {@link User} making the change
+	 * @return the updated endpoint
+	 * @throws PublishingEndPointValidationException if the endpoint's settings are refused
+	 */
 	private ResponseEntityEndpointView updateEndpoint(final HttpServletRequest httpServletRequest,
 														 final String id,
 														 final EndpointForm endpointForm,
@@ -329,7 +378,7 @@ public class EndpointResource {
 		if (Objects.nonNull(existingEndpoint)
 				&& !existingEndpoint.getId().equals(id)) {
 
-			Logger.info(getClass(), "Can't save EndPoint. An Endpoint with the given name: " + endpointName + " already exists. ");
+			Logger.debug(getClass(), () -> "Can't save EndPoint. An Endpoint with the given name: " + endpointName + " already exists. ");
 			throw new IllegalArgumentException("Can't save EndPoint. An Endpoint with the given name: " + endpointName + " already exists. ");
 		}
 
@@ -354,7 +403,7 @@ public class EndpointResource {
 		//Update the endpoint.
 		publishingEndPointAPI.updateEndPoint(endpoint);
 
-		return new ResponseEntityEndpointView(endpoint);
+		return ResponseEntityEndpointView.withValidationWarning(endpoint);
 	}
 
 	private static void updateSelectEnv(HttpServletRequest httpServletRequest, User modUser, Environment environment) {
@@ -443,7 +492,7 @@ public class EndpointResource {
 
 		if (Objects.isNull(publishingEndPoint)) {
 
-			Logger.info(getClass(), "Can't delete endpoint: " + id + ". An endpoint should exists. ");
+			Logger.debug(getClass(), () -> "Can't delete endpoint: " + id + ". An endpoint should exists. ");
 			throw new DoesNotExistException("Can't delete endpoint: " + id + ". An endpoint should exists. ");
 		}
 

@@ -94,6 +94,12 @@ public class LazyUserAPIWrapper implements UserAPI {
     }
 
     @Override
+    public long getCountUsersByName(final String filter, final List<Role> roles,
+                                    final UserAPI.FilteringParams filteringParams) throws DotDataException {
+        return getUserAPI().getCountUsersByName(filter, roles, filteringParams);
+    }
+
+    @Override
     public User createUser(String userId, String email) throws DotDataException, DuplicateUserException {
         return this.getUserAPI().createUser(userId, email);
     }
@@ -202,6 +208,15 @@ public class LazyUserAPIWrapper implements UserAPI {
     @Override
     public void updatePassword(User user, String newpass, User currentUser, boolean respectFrontEndRoles) throws DotSecurityException, DotDataException, DotInvalidPasswordException {
         this.getUserAPI().updatePassword(user, newpass, currentUser, respectFrontEndRoles);
+    }
+
+    /**
+     * Delegates to {@link UserAPI#invalidateLoginTokens(String)}, which gives the user a new login
+     * token id so the login tokens issued before now are rejected.
+     */
+    @Override
+    public String invalidateLoginTokens(final String userId) throws DotDataException {
+        return this.getUserAPI().invalidateLoginTokens(userId);
     }
 
     @Override

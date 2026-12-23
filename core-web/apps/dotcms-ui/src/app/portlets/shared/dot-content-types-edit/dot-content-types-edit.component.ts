@@ -1,5 +1,13 @@
 import { HttpErrorResponse } from '@angular/common/http';
-import { Component, DestroyRef, OnInit, inject, signal, viewChild } from '@angular/core';
+import {
+    Component,
+    DestroyRef,
+    OnInit,
+    inject,
+    signal,
+    viewChild,
+    ChangeDetectionStrategy
+} from '@angular/core';
 import { takeUntilDestroyed } from '@angular/core/rxjs-interop';
 import { ActivatedRoute, Router } from '@angular/router';
 
@@ -14,9 +22,11 @@ import {
     DotFieldService,
     DotHttpErrorManagerService,
     DotMessageService,
-    DotRouterService
+    DotRouterService,
+    DotSessionStorageService
 } from '@dotcms/data-access';
 import {
+    DotCMSBaseTypesContentTypes,
     DotCMSContentType,
     DotCMSContentTypeField,
     DotCMSContentTypeLayoutRow,
@@ -38,6 +48,7 @@ import { ContentTypesFormComponent } from './components/form';
 @Component({
     selector: 'dot-content-types-edit',
     templateUrl: './dot-content-types-edit.component.html',
+    changeDetection: ChangeDetectionStrategy.Eager,
     standalone: false
 })
 export class DotContentTypesEditComponent implements OnInit {
@@ -51,12 +62,20 @@ export class DotContentTypesEditComponent implements OnInit {
     private dotMessageService = inject(DotMessageService);
     router = inject(Router);
     readonly #globalStore = inject(GlobalStore);
+    readonly #dotSessionStorageService = inject(DotSessionStorageService);
 
     readonly $contentTypesForm = viewChild<ContentTypesFormComponent>('form');
     readonly $fieldsDropZone = viewChild<ContentTypeFieldsDropZoneComponent>('fieldsDropZone');
 
     contentTypeActions: MenuItem[];
     dialogCloseable = false;
+    /**
+     * Turns off PrimeNG's `p-dialog` `focusOnShow`. PrimeNG focuses the first focusable element in
+     * DOM order once the open transition ends (~150ms), which lands on the new-content-editor
+     * banner checkbox and overrode the form's own focus on the Name input. With this off, the form
+     * decides what gets focused: the Name input when creating, nothing when editing.
+     */
+    readonly dialogFocusOnShow = false;
     data: DotCMSContentType;
     dialogActions: DotDialogActions;
     layout: DotCMSContentTypeLayoutRow[];
@@ -81,6 +100,7 @@ export class DotContentTypesEditComponent implements OnInit {
                 const isFirstLoad = !this.data;
                 this.data = contentType;
                 this.layout = contentType.layout;
+                this.#rememberForContentDrive(contentType);
                 if (isFirstLoad) {
                     this.checkAndOpenFormDialog();
                 }
@@ -195,6 +215,29 @@ export class DotContentTypesEditComponent implements OnInit {
      */
     handleFormSubmit(value: DotCMSContentType): void {
         this.isEditMode() ? this.updateContentType(value) : this.createContentType(value);
+    }
+
+    /**
+     * Remembers the content type open in the editor so the next Content Drive visit in this tab
+     * starts filtered to it (#37903). Forms and system types are forgotten instead, since the
+     * Drive's Content Type filter doesn't offer them. A type still being created has nothing to
+     * remember yet; it is remembered once it reopens in edit mode after the first save.
+     *
+     * @param contentType the content type the editor received
+     */
+    #rememberForContentDrive(contentType: DotCMSContentType): void {
+        if (!contentType.id) {
+            return;
+        }
+
+        const isOfferedByDrive =
+            !contentType.system && contentType.baseType !== DotCMSBaseTypesContentTypes.FORM;
+
+        if (isOfferedByDrive) {
+            this.#dotSessionStorageService.setLastContentType(contentType.variable);
+        } else {
+            this.#dotSessionStorageService.removeLastContentType();
+        }
     }
 
     /**

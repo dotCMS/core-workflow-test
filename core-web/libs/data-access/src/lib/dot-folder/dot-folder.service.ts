@@ -6,12 +6,13 @@ import { Injectable, inject } from '@angular/core';
 import { map } from 'rxjs/operators';
 
 import {
-    DotFolder,
-    DotFolderEntity,
     DotCMSAPIResponse,
+    DotFolder,
+    DotFolderBean,
+    DotFolderEntity,
+    DotPagination,
     FolderSearchParams,
-    FolderSearchView,
-    DotPagination
+    FolderSearchView
 } from '@dotcms/dotcms-models';
 import { hasValidValue } from '@dotcms/utils';
 
@@ -40,6 +41,19 @@ export class DotFolderService {
     }
 
     /**
+     * Reads one folder by its identifier, as a Content Drive folder-dialog link names it (#37759).
+     * A lookup by id, never through the deprecated `byPath` endpoint (ADR-0020).
+     *
+     * @param {string} folderId - The folder identifier
+     * @returns {Observable<DotFolderBean>} Observable that emits the folder
+     */
+    getFolderById(folderId: string): Observable<DotFolderBean> {
+        return this.#http
+            .get<DotCMSAPIResponse<DotFolderBean>>(`/api/v1/folder/${encodeURIComponent(folderId)}`)
+            .pipe(map((response) => response.entity));
+    }
+
+    /**
      * Creates a new folder in the assets system
      *
      * @param {DotFolderEntity} body - The folder data to create
@@ -60,6 +74,24 @@ export class DotFolderService {
     saveFolder(body: DotFolderEntity): Observable<DotFolder> {
         return this.#http
             .put<DotCMSAPIResponse<DotFolder>>(`/api/v1/assets/folders`, body)
+            .pipe(map((response) => response.entity));
+    }
+
+    /**
+     * Permanently deletes a folder and everything inside it.
+     *
+     * Keyed on the path rather than the id, which is what the endpoint takes, and the trailing
+     * slash matters: without it the path resolves as an asset and the endpoint refuses it.
+     *
+     * Recursive and irreversible on the server (`FolderAPI.delete`), which is why callers confirm
+     * first. Enforces EDIT on the folder (`FolderAPIImpl:438`), so gate the affordance on that.
+     *
+     * @param {string} assetPath - Full path to the folder, e.g. `//demo.dotcms.com/old-projects/`
+     * @returns {Observable<boolean>} Observable that emits the server's acknowledgement
+     */
+    deleteFolder(assetPath: string): Observable<boolean> {
+        return this.#http
+            .post<DotCMSAPIResponse<boolean>>('/api/v1/assets/folders/_delete', { assetPath })
             .pipe(map((response) => response.entity));
     }
 
@@ -94,6 +126,12 @@ export class DotFolderService {
 
         if (hasValidValue(params.direction)) {
             httpParams = httpParams.set('direction', params.direction);
+        }
+
+        // Only sent when opting in: the backend defaults it to false and caps `per_page` when it is
+        // true, so an always-on `includePermissions=false` would be noise on every tree request.
+        if (params.includePermissions) {
+            httpParams = httpParams.set('includePermissions', 'true');
         }
 
         httpParams = httpParams.set('page', String(params.page ?? DEFAULT_FOLDER_SEARCH_PAGE));

@@ -12,7 +12,8 @@ import {
     input,
     OnDestroy,
     OnInit,
-    output
+    output,
+    untracked
 } from '@angular/core';
 import { takeUntilDestroyed, toSignal } from '@angular/core/rxjs-interop';
 import { NG_VALUE_ACCESSOR } from '@angular/forms';
@@ -21,22 +22,28 @@ import { ButtonModule } from 'primeng/button';
 import { DialogService, DynamicDialogRef } from 'primeng/dynamicdialog';
 import { TooltipModule } from 'primeng/tooltip';
 
-import { filter, map } from 'rxjs/operators';
+import { filter, map, take } from 'rxjs/operators';
 
 import {
-    DotAiService,
+    DotAiConfigService,
     DotMessageService,
+    DotSiteService,
     DotWorkflowActionsFireService
 } from '@dotcms/data-access';
 import {
+    ContentTypeBinaryField,
+    ContentTypeFileField,
+    ContentTypeImageField,
     DotCMSContentlet,
-    DotCMSContentTypeField,
     DotCMSTempFile,
     DotFileMetadata,
-    DotGeneratedAIImage
+    DotGeneratedAIImage,
+    DotSite
 } from '@dotcms/dotcms-models';
 import { isImageFile } from '@dotcms/image-editor';
 import {
+    ASSET_PICKER_LAUNCHER,
+    ASSET_PICKER_TITLE_KEYS,
     DotAIImagePromptComponent,
     DotBrowserSelectorComponent,
     DotDropZoneComponent,
@@ -47,6 +54,7 @@ import {
 } from '@dotcms/ui';
 import { getFileMetadata } from '@dotcms/utils';
 
+import { DotEditContentStore } from './../../../../store/edit-content.store';
 import {
     LegacyDialogImageEditorLauncher,
     LegacyDojoImageEditorLauncher
@@ -64,11 +72,8 @@ import { DotFileFieldUiMessageComponent } from './../dot-file-field-ui-message/d
 import { DotFormFileEditorComponent } from './../dot-form-file-editor/dot-form-file-editor.component';
 import { DotFormImportUrlComponent } from './../dot-form-import-url/dot-form-import-url.component';
 
-import {
-    INPUT_TYPE,
-    INPUT_TYPES,
-    UploadedFile
-} from '../../../../models/dot-edit-content-file.model';
+import { INPUT_TYPES, UploadedFile } from '../../../../models/dot-edit-content-file.model';
+import { DotFieldLoadingOverlayComponent } from '../../../dot-card-field/components/dot-field-loading-overlay/dot-field-loading-overlay.component';
 import { BaseControlValueAccessor } from '../../../shared/base-control-value-accesor';
 import { IMAGE_EDITOR_LAUNCHER } from '../../../shared/image-editor-launcher';
 
@@ -84,6 +89,7 @@ const SVG_MIME_TYPE = 'image/svg+xml';
         DotSpinnerComponent,
         DotFileFieldUiMessageComponent,
         DotFileFieldPreviewComponent,
+        DotFieldLoadingOverlayComponent,
         TooltipModule
     ],
     providers: [
@@ -101,6 +107,15 @@ const SVG_MIME_TYPE = 'image/svg+xml';
     ],
     templateUrl: './dot-file-field.component.html',
     styleUrls: ['./dot-file-field.component.scss'],
+    host: {
+        // No control here can carry `<label for>`: the file input is display:none and the rest are
+        // a dropzone and buttons. The widget is the named thing. No aria-required — ARIA defines it
+        // on radiogroup, not on a plain group.
+        role: 'group',
+        '[attr.aria-labelledby]': '$labelledBy() || null',
+        // Here, not on `dot-card-field`: the widget also renders outside the editor's fields.
+        '[attr.aria-busy]': '$isLoading() || null'
+    },
     changeDetection: ChangeDetectionStrategy.OnPush
 })
 export class DotFileFieldComponent
@@ -125,6 +140,13 @@ export class DotFileFieldComponent
      */
     readonly #imageEditorLauncher = inject(IMAGE_EDITOR_LAUNCHER, { optional: true });
     /**
+     * New AssetPicker launcher. Provided only by the Angular Edit Content hosts, which are the only
+     * ones the picker was built for. Injected as `{ optional: true }`: when absent — the field
+     * rendered as the legacy `dotcms-binary-field` custom element — "Select Existing File" opens
+     * {@link DotBrowserSelectorComponent} instead, exactly as it did before the picker existed.
+     */
+    readonly #assetPickerLauncher = inject(ASSET_PICKER_LAUNCHER, { optional: true });
+    /**
      * A readonly private field that holds an instance of the DialogService.
      * This service is injected using Angular's dependency injection mechanism.
      * It is used to manage dialog interactions within the component.
@@ -141,27 +163,51 @@ export class DotFileFieldComponent
      */
     readonly #destroyRef = inject(DestroyRef);
     /**
-     * A readonly private field that injects the `DotAiService` service.
+     * A readonly private field that injects the `DotAiConfigService` service.
      * This service is used to provide AI-related functionalities within the component.
      */
-    readonly #dotAiService = inject(DotAiService);
+    readonly #dotAiService = inject(DotAiConfigService);
     /**
      * Fetches the text content of files whose edit action opens the source-code
      * editor (SVGs), mirroring the store's editableAsText hydration.
      */
     readonly #http = inject(HttpClient);
+    /** Site the AssetPicker browses. Root-provided, so always available. */
+    readonly #siteService = inject(DotSiteService);
+    /**
+     * Supplies the locale when there is no contentlet yet (creating). Injected as `{ optional: true }`
+     * because only the Angular edit-content layout provides it — the legacy web-component host
+     * ({@link DotBinaryFieldCeBridgeComponent}) builds this same component without it.
+     */
+    readonly #editContentStore = inject(DotEditContentStore, { optional: true });
     /**
      * Reference to the dynamic dialog. It can be null if no dialog is currently open.
      *
      * @type {DynamicDialogRef | null}
      */
     #dialogRef: DynamicDialogRef | null = null;
+
+    /**
+     * True from the moment "Select Existing File" is clicked until the picker closes.
+     *
+     * `#dialogRef` cannot serve as this guard: it is shared with the other three dialogs this
+     * component opens and is never reset on close, so checking it would block the picker forever
+     * after any of them ran. See `showSelectExistingFileDialog`.
+     */
+    #assetPickerPending = false;
     /**
      * DotCMS Content Type Field
      *
      * @memberof DotEditContentFileFieldComponent
      */
-    $field = input.required<DotCMSContentTypeField>({ alias: 'field' });
+    /**
+     * The three field types this component serves. Narrowing the input here is what lets
+     * `field.fieldType` be passed straight to the store as an INPUT_TYPE, with no assertion:
+     * the arms pin it to exactly 'Binary' | 'File' | 'Image'.
+     */
+    $field = input.required<ContentTypeBinaryField | ContentTypeFileField | ContentTypeImageField>({
+        alias: 'field'
+    });
     /**
      * DotCMS Contentlet
      *
@@ -175,6 +221,15 @@ export class DotFileFieldComponent
      * @default false
      */
     $hasError = input.required<boolean>({ alias: 'hasError' });
+
+    /**
+     * The id of the field's label, when there is one.
+     *
+     * Empty by default on purpose: this component also compiles into the
+     * dotcms-binary-field-builder bundle the legacy Dojo editor loads, where no such label exists.
+     * An empty value leaves the attribute off rather than pointing at an id that is not on the page.
+     */
+    $labelledBy = input<string>('', { alias: 'labelledBy' });
     /**
      * When true, forces the drop zone and action buttons to stack vertically.
      * Use in narrow containers where side-by-side layout would clip the buttons.
@@ -271,6 +326,16 @@ export class DotFileFieldComponent
         initialValue: false
     });
 
+    /** Whether the stored asset is still loading. */
+    override readonly $isLoading = this.store.isLoading;
+
+    /** The overlay's message; neutral, since the field may turn out to be empty. */
+    protected readonly $loadingMessageKey = computed(() =>
+        this.$field()?.fieldType === INPUT_TYPES.Image
+            ? 'dot.edit.content.field.loading.image'
+            : 'dot.edit.content.field.loading.file'
+    );
+
     /**
      * Computed property that returns the tooltip text for the AI button.
      * If the AI plugin is not installed, it retrieves the tooltip message from the dotMessageService.
@@ -287,10 +352,44 @@ export class DotFileFieldComponent
         return '';
     });
 
+    /**
+     * Language of the content being edited. The stored asset is loaded in it, and the AssetPicker is
+     * limited to it.
+     *
+     * A translation copied from another language keeps the source contentlet, and its language,
+     * until the first save, so the editor's locale wins there. Otherwise the contentlet wins: after
+     * switching languages it arrives before the editor's locale is updated. New content has no
+     * contentlet and uses the editor's locale.
+     *
+     * @returns {string | undefined} the language id as a string, or `undefined` when neither source has one
+     */
+    readonly $contentLanguageId = computed(() => {
+        const localeId = this.#editContentStore?.currentLocale()?.id;
+        const contentletLanguageId = this.$contentlet()?.languageId;
+        const languageId = this.#editContentStore?.isCopyingLocale()
+            ? (localeId ?? contentletLanguageId)
+            : (contentletLanguageId ?? localeId);
+
+        return languageId ? String(languageId) : undefined;
+    });
+
+    readonly #contentletLanguageId = computed(() => this.$contentlet()?.languageId);
+
+    /**
+     * What decides which stored asset to load. The contentlet's language is part of it because the
+     * form is reused when switching between saved translations: if both reference the same asset,
+     * the value doesn't change. The editor's locale is left out, so changing it on new content
+     * doesn't bring a default value back over an asset the author just picked.
+     */
+    readonly #storedAsset = computed(() => ({
+        value: this.$value(),
+        contentletLanguageId: this.#contentletLanguageId()
+    }));
+
     constructor() {
         super();
         this.handleStoreValueChange(this.store.value);
-        this.handleValueChange(this.$value);
+        this.handleValueChange(this.#storedAsset);
         this.emitValueUpdated(this.store.value);
     }
 
@@ -332,7 +431,7 @@ export class DotFileFieldComponent
 
         this.store.initLoad({
             fieldVariable: field.variable,
-            inputType: field.fieldType as INPUT_TYPE,
+            inputType: field.fieldType,
             systemOptionsOverrides
         });
     }
@@ -464,7 +563,7 @@ export class DotFileFieldComponent
      * @memberof DotFileFieldComponent
      */
     onEditImage() {
-        if (this.$isDisabled() || !this.$canEditImage()) {
+        if (this.$isInteractionDisabled() || !this.$canEditImage()) {
             return;
         }
 
@@ -484,12 +583,20 @@ export class DotFileFieldComponent
         // unsaved draft that has no uploaded file yet fall back to the parent.
         const inode =
             uploaded?.source === 'contentlet' ? uploaded.file.inode : this.$contentlet()?.inode;
-        // For a standalone contentlet (e.g. AI-generated image) the image lives in
-        // its own field (titleImage), not in the parent binary field variable.
+        // A saved Binary field is hydrated with the PARENT contentlet, tagged with the
+        // field it was loaded for (`fieldVariable`, see FileFieldStore.setFileFromContentlet).
+        // That tag wins: the parent's `titleImage` names the item's title image, which on a
+        // type with several image fields is a different field than the one clicked.
+        // Without the tag the contentlet is a standalone asset (dotAsset / AI-generated
+        // image) whose binary lives in its own field, named by its `titleImage`.
         // The JSP uses this as fieldName to load /contentAsset/image/{inode}/{field}/.
+        const hydratedField =
+            uploaded?.source === 'contentlet' && typeof uploaded.file['fieldVariable'] === 'string'
+                ? (uploaded.file['fieldVariable'] as string)
+                : undefined;
         const editorVariable =
             uploaded?.source === 'contentlet'
-                ? String(uploaded.file['titleImage'] ?? variable)
+                ? (hydratedField ?? String(uploaded.file['titleImage'] ?? variable))
                 : variable;
 
         // Prefer the new Angular image editor when its launcher is provided (Angular
@@ -504,7 +611,7 @@ export class DotFileFieldComponent
             // exposes it on assetMetaData/fileAssetMetaData; an inline binary temp on metaData.
             const focalPoint = parseFocalPoint(
                 uploaded?.source === 'contentlet'
-                    ? focalPointFromContentlet(uploaded.file)
+                    ? focalPointFromContentlet(uploaded.file, hydratedField)
                     : focalPointFromMetadata(metadata)
             );
 
@@ -550,7 +657,7 @@ export class DotFileFieldComponent
      * @return {void}
      */
     handleFileDrop({ validity, file }: DropZoneFileEvent): void {
-        if (this.$isDisabled() || !file) {
+        if (this.$isInteractionDisabled() || !file) {
             return;
         }
 
@@ -574,7 +681,7 @@ export class DotFileFieldComponent
      * @return {void}
      */
     fileSelected(files: FileList | null) {
-        if (this.$isDisabled() || !files || files.length === 0) {
+        if (this.$isInteractionDisabled() || !files || files.length === 0) {
             return;
         }
 
@@ -604,6 +711,20 @@ export class DotFileFieldComponent
     }
 
     /**
+     * Opens the browser's file picker from the "Choose file" button; nothing while the field is
+     * disabled or loading.
+     *
+     * @param input The hidden file input the picker fills
+     */
+    chooseFile(input: HTMLInputElement): void {
+        if (this.$isInteractionDisabled()) {
+            return;
+        }
+
+        input.click();
+    }
+
+    /**
      * Shows the import from URL dialog.
      *
      * If the field is disabled, nothing happens.
@@ -616,7 +737,7 @@ export class DotFileFieldComponent
      * @return {void}
      */
     showImportUrlDialog() {
-        if (this.$isDisabled()) {
+        if (this.$isInteractionDisabled()) {
             return;
         }
 
@@ -663,7 +784,7 @@ export class DotFileFieldComponent
      * @private
      */
     showAIImagePromptDialog() {
-        if (this.$isDisabled()) {
+        if (this.$isInteractionDisabled()) {
             return;
         }
 
@@ -745,7 +866,7 @@ export class DotFileFieldComponent
      *
      */
     showFileEditorDialog(uploadedFile: UploadedFile | null = this.store.uploadedFile()) {
-        if (this.$isDisabled()) {
+        if (this.$isInteractionDisabled()) {
             return;
         }
 
@@ -787,66 +908,164 @@ export class DotFileFieldComponent
             });
     }
     /**
-     * Shows the select existing file dialog.
+     * Opens the AssetPicker to choose an asset that already exists in the system.
      *
-     * If the field is disabled, nothing happens.
-     * Opens the dialog with the `DotSelectExistingFileComponent` component
-     * and passes the field type and accepted files as data to the component.
+     * The picker is a compact Content Drive scoped to what this field can hold: an Image field
+     * narrows it to the dotAsset / File Asset base types and silently to images, a File field
+     * doesn't narrow it at all. It browses `api/v1/drive/search`, unlike the browser selector the
+     * block editor and custom fields still use.
      *
-     * When the dialog is closed, gets the uploaded file from the component
-     * and sets it as the preview file in the store.
+     * Nothing happens when the field is disabled, or when no site resolves — the picker would have
+     * nothing to browse.
+     *
+     * The site comes from `DotSiteService`, deliberately not from `GlobalStore`: this component also
+     * renders inside the legacy Dojo editor as the `dotcms-binary-field` custom element, which
+     * bootstraps without a router and without the app-shell providers. `GlobalStore` composes
+     * `withSystem`/`withBreadcrumbs`, so injecting it there threw NG0201 (`DotSystemConfigService`,
+     * then `Router`) and the whole Binary Field rendered blank. One HTTP call on an explicit click
+     * is a cheap price for a component that has to run in both hosts.
      *
      * @memberof DotEditContentFileFieldComponent
      */
     showSelectExistingFileDialog() {
-        if (this.$isDisabled()) {
+        if (this.$isInteractionDisabled() || this.#assetPickerPending) {
             return;
         }
 
-        const fieldType = this.$field().fieldType;
-        const title =
-            fieldType === INPUT_TYPES.Image
-                ? 'dot.file.field.dialog.select.existing.image.header'
-                : 'dot.file.field.dialog.select.existing.file.header';
-        const mimeTypes = fieldType === INPUT_TYPES.Image ? ['image'] : [];
+        // The site lookup is what makes opening asynchronous, so `#dialogRef` alone is not a
+        // sufficient guard — it is still null while the request is in flight, and a second click
+        // would sail past it and stack a second dialog whose `onClose` stays live but unreachable.
+        // It guards the legacy path too, which is synchronous but must not stack either.
+        this.#assetPickerPending = true;
 
-        const header = this.#dotMessageService.get(title);
+        // No launcher means a legacy host, which browses without a site — so it skips the lookup
+        // entirely rather than paying for a request it has no use for.
+        if (!this.#assetPickerLauncher) {
+            this.#releasePendingIfOpenThrows(() => this.#openLegacyBrowserSelector());
 
-        this.#dialogRef = this.#dialogService.open(DotBrowserSelectorComponent, {
-            header,
-            appendTo: 'body',
-            closeOnEscape: true,
-            closable: true,
-            dismissableMask: true,
-            draggable: false,
-            keepInViewport: false,
-            maskStyleClass: 'p-dialog-mask-dynamic',
-            resizable: false,
-            modal: true,
-            width: '90%',
-            style: { 'max-width': '1040px' },
-            contentStyle: { overflow: 'auto', 'min-height': '45rem' },
-            data: {
-                mimeTypes,
-                showLinks: false,
-                showDotAssets: true,
-                showPages: false,
-                showFiles: true,
-                showFolders: false,
-                showWorking: true,
-                showArchived: false,
-                sortByDesc: true
+            return;
+        }
+
+        this.#siteService
+            .getCurrentSite()
+            .pipe(take(1), takeUntilDestroyed(this.#destroyRef))
+            .subscribe({
+                next: (site) => {
+                    // Opening a picker that can't browse anything is worse than not opening it.
+                    if (site) {
+                        // Stays set until the dialog closes, so the open picker blocks a re-entry too.
+                        this.#releasePendingIfOpenThrows(() => this.#openAssetPicker(site));
+
+                        return;
+                    }
+
+                    this.#assetPickerPending = false;
+                },
+                // Nothing to browse and nothing to say beyond that — the picker simply doesn't open.
+                error: () => {
+                    this.#assetPickerPending = false;
+                }
+            });
+    }
+
+    /**
+     * Runs an open, releasing {@link #assetPickerPending} if it throws.
+     *
+     * Nothing else can release it in that case: the guard is cleared by the picker's `onClose`, and
+     * an open that threw never got as far as wiring one — so "Select Existing File" would stay dead
+     * for the rest of the session, with no toast and no log. The error is deliberately rethrown
+     * rather than swallowed; a button that silently does nothing is harder to diagnose than one that
+     * leaves a stack trace.
+     */
+    #releasePendingIfOpenThrows(open: () => void) {
+        try {
+            open();
+        } catch (error) {
+            this.#assetPickerPending = false;
+
+            throw error;
+        }
+    }
+
+    /** Opens the picker for a resolved site. Split out so the site lookup above stays readable. */
+    #openAssetPicker(site: DotSite) {
+        const mode = this.$field().fieldType === INPUT_TYPES.Image ? 'image' : 'file';
+
+        this.#trackPicker(
+            this.#assetPickerLauncher.open(
+                // The launcher borrows this field's own `DialogService` so the picker stays scoped
+                // to it — see `ASSET_PICKER_LAUNCHER`.
+                this.#dialogService,
+                // No explicit path: the picker reopens on the globally remembered folder.
+                {
+                    mode,
+                    site,
+                    title: this.#dotMessageService.get(ASSET_PICKER_TITLE_KEYS[mode]),
+                    languageId: this.$contentLanguageId()
+                }
+            )
+        );
+    }
+
+    /**
+     * Opens the pre-AssetPicker browser selector — what the legacy Dojo host has always shown for
+     * "Select Existing File". Synchronous, and it needs no `DotSite`.
+     */
+    #openLegacyBrowserSelector() {
+        const isImage = this.$field().fieldType === INPUT_TYPES.Image;
+
+        this.#trackPicker(
+            this.#dialogService.open(DotBrowserSelectorComponent, {
+                header: this.#dotMessageService.get(
+                    isImage
+                        ? 'dot.file.field.dialog.select.existing.image.header'
+                        : 'dot.file.field.dialog.select.existing.file.header'
+                ),
+                appendTo: 'body',
+                closeOnEscape: true,
+                closable: true,
+                dismissableMask: true,
+                draggable: false,
+                keepInViewport: false,
+                maskStyleClass: 'p-dialog-mask-dynamic',
+                resizable: false,
+                modal: true,
+                width: '90%',
+                style: { 'max-width': '1040px' },
+                contentStyle: { overflow: 'auto', 'min-height': '45rem' },
+                data: {
+                    // An Image field takes images only; a File field takes anything.
+                    mimeTypes: isImage ? ['image'] : [],
+                    showLinks: false,
+                    showDotAssets: true,
+                    showPages: false,
+                    showFiles: true,
+                    showFolders: false,
+                    showWorking: true,
+                    showArchived: false,
+                    sortByDesc: true
+                }
+            })
+        );
+    }
+
+    /**
+     * Holds the live ref and applies whatever the dialog closes with. Shared by both pickers: they
+     * close with the same hydrated contentlet, so everything downstream of here — preview,
+     * `fileName` auto-fill, the legacy binary-field contract — keeps working either way.
+     */
+    #trackPicker(ref: DynamicDialogRef) {
+        this.#dialogRef = ref;
+
+        // Not filtered on a truthy file: the guard has to be released on *every* close, cancel
+        // included, or the button is dead for the rest of the session.
+        ref.onClose.pipe(takeUntilDestroyed(this.#destroyRef)).subscribe((file) => {
+            this.#assetPickerPending = false;
+
+            if (file) {
+                this.store.setPreviewFile({ source: 'contentlet', file });
             }
         });
-
-        this.#dialogRef.onClose
-            .pipe(
-                filter((file) => !!file),
-                takeUntilDestroyed(this.#destroyRef)
-            )
-            .subscribe((file) => {
-                this.store.setPreviewFile({ source: 'contentlet', file });
-            });
     }
 
     /**
@@ -960,7 +1179,7 @@ export class DotFileFieldComponent
         this.onChange(value);
     });
 
-    readonly handleValueChange = signalMethod<string>((value) => {
+    readonly handleValueChange = signalMethod<{ value: string }>(({ value }) => {
         if (!value) {
             return;
         }
@@ -972,6 +1191,10 @@ export class DotFileFieldComponent
             return;
         }
 
-        this.store.getAssetData(value);
+        this.store.getAssetData({
+            identifier: value,
+            // Untracked: `#storedAsset` decides when to reload.
+            languageId: untracked(this.$contentLanguageId)
+        });
     });
 }

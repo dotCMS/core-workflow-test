@@ -5,18 +5,22 @@ import {
     mockProvider,
     Spectator,
     SpyObject
-} from '@openng/spectator/jest';
+} from '@openng/spectator/vitest';
 import { MockComponent } from 'ng-mocks';
 import { NEVER, of, Subject } from 'rxjs';
+import { vi } from 'vitest';
 
 import { provideHttpClient } from '@angular/common/http';
 import { provideHttpClientTesting } from '@angular/common/http/testing';
 import { fakeAsync, tick } from '@angular/core/testing';
+import { By } from '@angular/platform-browser';
 import { ActivatedRoute, Router } from '@angular/router';
 
 import { ConfirmationService, MessageService } from 'primeng/api';
+import { Button } from 'primeng/button';
 import { DialogService } from 'primeng/dynamicdialog';
 import { Tabs, TabsModule } from 'primeng/tabs';
+import { Tooltip } from 'primeng/tooltip';
 
 import {
     DotContentletService,
@@ -25,7 +29,6 @@ import {
     DotHttpErrorManagerService,
     DotLanguagesService,
     DotMessageService,
-    DotPropertiesService,
     DotSiteService,
     DotSystemConfigService,
     DotVersionableService,
@@ -34,6 +37,7 @@ import {
     DotWorkflowService
 } from '@dotcms/data-access';
 import {
+    ComponentStatus,
     DotCMSWorkflowAction,
     DotContentletCanLock,
     DotContentletDepths
@@ -42,6 +46,7 @@ import { DotWorkflowActionsComponent } from '@dotcms/ui';
 import {
     createFakeContentlet,
     createFakeLanguage,
+    DOT_SYSTEM_CONFIG_SERVICE_MOCK,
     MOCK_SINGLE_WORKFLOW_ACTIONS,
     mockWorkflowsActions
 } from '@dotcms/utils-testing';
@@ -49,17 +54,20 @@ import {
 import { DotEditContentSidebarActivitiesComponent } from './components/dot-edit-content-sidebar-activities/dot-edit-content-sidebar-activities.component';
 import { DotEditContentSidebarHistoryComponent } from './components/dot-edit-content-sidebar-history/dot-edit-content-sidebar-history.component';
 import { DotEditContentSidebarInformationComponent } from './components/dot-edit-content-sidebar-information/dot-edit-content-sidebar-information.component';
-import { DotEditContentSidebarLocalesComponent } from './components/dot-edit-content-sidebar-locales/dot-edit-content-sidebar-locales.component';
+import { DotEditContentSidebarLocalesSelectorComponent } from './components/dot-edit-content-sidebar-locales/dot-edit-content-sidebar-locales-selector/dot-edit-content-sidebar-locales-selector.component';
 import { DotEditContentSidebarSectionComponent } from './components/dot-edit-content-sidebar-section/dot-edit-content-sidebar-section.component';
 import { DotEditContentSidebarWorkflowComponent } from './components/dot-edit-content-sidebar-workflow/dot-edit-content-sidebar-workflow.component';
+import { DotEditContentSidebarWorkflowSelectorComponent } from './components/dot-edit-content-sidebar-workflow-selector/dot-edit-content-sidebar-workflow-selector.component';
 import { DotEditContentSidebarComponent } from './dot-edit-content-sidebar.component';
 
 import { Activity } from '../../models/dot-edit-content.model';
 import { DotEditContentService } from '../../services/dot-edit-content.service';
+import { EDIT_CONTENT_HOST } from '../../services/host/edit-content-host.model';
 import { DotEditContentStore } from '../../store/edit-content.store';
 import { MOCK_WORKFLOW_STATUS } from '../../utils/edit-content.mock';
 import * as utils from '../../utils/functions.util';
-import { CONTENT_TYPE_MOCK } from '../../utils/mocks';
+import { CONTENT_TYPE_MOCK, WORKFLOW_MOCKS } from '../../utils/mocks';
+import { ParsedWorkflowSchemes } from '../../utils/workflows.utils';
 
 describe('DotEditContentSidebarComponent', () => {
     let spectator: Spectator<DotEditContentSidebarComponent>;
@@ -88,7 +96,7 @@ describe('DotEditContentSidebarComponent', () => {
             mockProvider(DotHttpErrorManagerService),
             mockProvider(DotMessageService),
             mockProvider(Router, {
-                navigate: jest.fn().mockReturnValue(Promise.resolve(true)),
+                navigate: vi.fn().mockReturnValue(Promise.resolve(true)),
                 url: '/test-url',
                 events: of()
             }),
@@ -99,16 +107,13 @@ describe('DotEditContentSidebarComponent', () => {
             mockProvider(DotLanguagesService),
             mockProvider(DotVersionableService),
             mockProvider(DotSiteService),
-            mockProvider(DotSystemConfigService),
-            mockProvider(DotPropertiesService, {
-                getFeatureFlag: jest.fn().mockReturnValue(of(false))
-            }),
+            mockProvider(DotSystemConfigService, DOT_SYSTEM_CONFIG_SERVICE_MOCK),
             {
                 provide: DialogService,
                 useValue: {
-                    open: jest.fn().mockReturnValue({
+                    open: vi.fn().mockReturnValue({
                         onClose: new Subject<void>(),
-                        close: jest.fn()
+                        close: vi.fn()
                     })
                 }
             },
@@ -122,7 +127,8 @@ describe('DotEditContentSidebarComponent', () => {
                             userId: '123',
                             userName: 'John Doe'
                         }),
-                    isPortletInMenu: jest.fn().mockReturnValue(of(false))
+                    isPortletInMenu: vi.fn().mockReturnValue(of(false)),
+                    hasAccessToPortlet: vi.fn().mockReturnValue(of(false))
                 }
             },
             {
@@ -131,6 +137,16 @@ describe('DotEditContentSidebarComponent', () => {
                     get snapshot() {
                         return { params: { id: undefined, contentType: undefined } };
                     }
+                }
+            },
+            {
+                provide: EDIT_CONTENT_HOST,
+                useValue: {
+                    setContentTitle: vi.fn(),
+                    addBreadcrumb: vi.fn(),
+                    goToSavedContent: vi.fn(),
+                    leaveDeletedContent: vi.fn(),
+                    goToRestoredVersion: vi.fn()
                 }
             }
         ]
@@ -145,9 +161,9 @@ describe('DotEditContentSidebarComponent', () => {
         dotContentletService = spectator.inject(DotContentletService);
 
         // Mock the initial UI state
-        jest.spyOn(utils, 'getStoredUIState').mockReturnValue({
+        vi.spyOn(utils, 'getStoredUIState').mockReturnValue({
             view: 'form',
-            activeTab: 0,
+            lastTab: null,
             isSidebarOpen: true,
             activeSidebarTab: 0,
             isBetaMessageVisible: true,
@@ -195,6 +211,46 @@ describe('DotEditContentSidebarComponent', () => {
         spectator.detectChanges();
     });
 
+    describe('Read-only content (R4, #38724)', () => {
+        beforeEach(fakeAsync(() => {
+            const dotContentTypeService = spectator.inject(DotContentTypeService);
+            const workflowActionsService = spectator.inject(DotWorkflowsActionsService);
+            const dotWorkflowService = spectator.inject(DotWorkflowService);
+            const dotEditContentService = spectator.inject(DotEditContentService);
+
+            dotEditContentService.getContentById.mockReturnValue(
+                of(createFakeContentlet({ inode: '123', identifier: '123-456' }))
+            );
+            dotContentTypeService.getContentTypeWithRender.mockReturnValue(of(CONTENT_TYPE_MOCK));
+            // READ without EDIT: `_canlock` answers false and the EDITING action list is empty.
+            workflowActionsService.getByInode.mockReturnValue(of([]));
+            workflowActionsService.getWorkFlowActions.mockReturnValue(
+                of(MOCK_SINGLE_WORKFLOW_ACTIONS)
+            );
+            dotWorkflowService.getWorkflowStatus.mockReturnValue(of(MOCK_WORKFLOW_STATUS));
+            dotContentletService.canLock.mockReturnValue(
+                of({ locked: false, canLock: false } as DotContentletCanLock)
+            );
+
+            store.initializeExistingContent({ inode: '123', depth: DotContentletDepths.TWO });
+            tick();
+            spectator.detectChanges();
+        }));
+
+        it('should hide the lock button and the workflow actions', () => {
+            expect(store.isReadOnly()).toBe(true);
+            expect(spectator.query(byTestId('sidebar-lock-section'))).toBeNull();
+            expect(spectator.query(byTestId('sidebar-workflow-actions'))).toBeNull();
+        });
+
+        // Read-only content shows no workflow message at all (#38648, decision 6).
+        it('should show no workflow selector or placeholder', () => {
+            expect(store.workflowSelectionState()).toBe('none');
+            expect(spectator.query(byTestId('sidebar-workflow-selector'))).toBeNull();
+            expect(spectator.query(byTestId('sidebar-workflow-loading'))).toBeNull();
+        });
+    });
+
     describe('Initial Render', () => {
         it('should create the component', () => {
             expect(spectator.component).toBeTruthy();
@@ -213,19 +269,27 @@ describe('DotEditContentSidebarComponent', () => {
                 expect(informationComponent).toBeTruthy();
             });
 
+            // The card only renders once a scheme is current (AC-012, developer review 2026-12-01).
             it('should render DotEditContentSidebarWorkflowComponent', () => {
+                patchState(store as unknown as WritableStateSource<object>, {
+                    currentSchemeId: MOCK_WORKFLOW_STATUS.scheme.id
+                });
+                spectator.detectChanges();
                 const workflowComponent = spectator.query(DotEditContentSidebarWorkflowComponent);
                 expect(workflowComponent).toBeTruthy();
             });
 
-            it('should render DotEditContentSidebarLocalesComponent when locale data is available', () => {
+            it('should render DotEditContentSidebarLocalesSelectorComponent when locale data is available', () => {
                 const mockLocale = createFakeLanguage();
                 patchState(store as unknown as WritableStateSource<object>, {
+                    locales: [mockLocale],
                     systemDefaultLocale: mockLocale,
                     currentLocale: mockLocale
                 });
                 spectator.detectChanges();
-                const localesComponent = spectator.query(DotEditContentSidebarLocalesComponent);
+                const localesComponent = spectator.query(
+                    DotEditContentSidebarLocalesSelectorComponent
+                );
                 expect(localesComponent).toBeTruthy();
             });
 
@@ -269,6 +333,10 @@ describe('DotEditContentSidebarComponent', () => {
         });
 
         it('should render workflow section with data-testId when on info tab', () => {
+            patchState(store as unknown as WritableStateSource<object>, {
+                currentSchemeId: MOCK_WORKFLOW_STATUS.scheme.id
+            });
+            spectator.detectChanges();
             const workflowElement = spectator.query(byTestId('workflow'));
             expect(workflowElement).toBeTruthy();
         });
@@ -276,11 +344,12 @@ describe('DotEditContentSidebarComponent', () => {
         it('should render locales section with data-testId when on info tab and locale data is available', () => {
             const mockLocale = createFakeLanguage();
             patchState(store as unknown as WritableStateSource<object>, {
+                locales: [mockLocale],
                 systemDefaultLocale: mockLocale,
                 currentLocale: mockLocale
             });
             spectator.detectChanges();
-            const localesElement = spectator.query(byTestId('locales'));
+            const localesElement = spectator.query(byTestId('locales-selector'));
             expect(localesElement).toBeTruthy();
         });
     });
@@ -288,7 +357,7 @@ describe('DotEditContentSidebarComponent', () => {
     describe('Tabs', () => {
         it('should render the first tab as the Actions tab with the bolt icon', () => {
             const messageService = spectator.inject(DotMessageService);
-            const getSpy = jest.spyOn(messageService, 'get');
+            const getSpy = vi.spyOn(messageService, 'get');
 
             const tabView = spectator.query(byTestId('sidebar-tabs'));
             const tabs = tabView.querySelectorAll('[role="tab"]');
@@ -359,8 +428,10 @@ describe('DotEditContentSidebarComponent', () => {
             });
 
             it('should call store.lockContent when clicking the button on unlocked content', () => {
-                const lockSpy = jest.spyOn(store, 'lockContent').mockImplementation();
-                jest.spyOn(store, 'isContentLocked').mockReturnValue(false);
+                const lockSpy = vi
+                    .spyOn(store, 'lockContent')
+                    .mockImplementation(() => undefined as never);
+                vi.spyOn(store, 'isContentLocked').mockReturnValue(false);
                 spectator.detectChanges();
 
                 spectator.click(byTestId('sidebar-lock-button'));
@@ -369,8 +440,10 @@ describe('DotEditContentSidebarComponent', () => {
             });
 
             it('should call store.unlockContent when clicking the button on locked content', () => {
-                const unlockSpy = jest.spyOn(store, 'unlockContent').mockImplementation();
-                jest.spyOn(store, 'isContentLocked').mockReturnValue(true);
+                const unlockSpy = vi
+                    .spyOn(store, 'unlockContent')
+                    .mockImplementation(() => undefined as never);
+                vi.spyOn(store, 'isContentLocked').mockReturnValue(true);
                 spectator.detectChanges();
 
                 spectator.click(byTestId('sidebar-lock-button'));
@@ -381,7 +454,7 @@ describe('DotEditContentSidebarComponent', () => {
             it('should put the store in a loading state when the lock button is clicked', () => {
                 // Use a request that never resolves so the store stays in the loading
                 // state after the click; let the real lockContent method run (no spy).
-                jest.spyOn(store, 'isContentLocked').mockReturnValue(false);
+                vi.spyOn(store, 'isContentLocked').mockReturnValue(false);
                 dotContentletService.lockContent.mockReturnValue(NEVER);
                 spectator.detectChanges();
 
@@ -394,10 +467,12 @@ describe('DotEditContentSidebarComponent', () => {
 
             it('should confirm before releasing a lock held by another user', () => {
                 const confirmationService = spectator.inject(ConfirmationService, true);
-                const confirmSpy = jest.spyOn(confirmationService, 'confirm');
-                const unlockSpy = jest.spyOn(store, 'unlockContent').mockImplementation();
-                jest.spyOn(store, 'isLockedByAnotherUser').mockReturnValue(true);
-                jest.spyOn(store, 'lockedByName').mockReturnValue('Anna García');
+                const confirmSpy = vi.spyOn(confirmationService, 'confirm');
+                const unlockSpy = vi
+                    .spyOn(store, 'unlockContent')
+                    .mockImplementation(() => undefined as never);
+                vi.spyOn(store, 'isLockedByAnotherUser').mockReturnValue(true);
+                vi.spyOn(store, 'lockedByName').mockReturnValue('Anna García');
                 spectator.detectChanges();
 
                 spectator.click(byTestId('sidebar-lock-button'));
@@ -412,14 +487,170 @@ describe('DotEditContentSidebarComponent', () => {
             });
         });
 
+        // The lock notice lives above the lock button, in the Actions tab, instead of a banner
+        // in the editor's top bar (#38655). Driven through the real store: the lock section
+        // renders inside the tab panel's OnPush view, which only signals refresh.
+        describe('lock notice', () => {
+            const ANN = { userId: 'ann', firstName: 'Ann', lastName: 'Lee' };
+
+            /**
+             * Puts the loaded content in a lock state. `canLock` is what `_canlock` answers when
+             * the store re-checks it for the swapped contentlet (`null`: no answer yet).
+             */
+            const lockState = ({
+                lockedBy,
+                canLock,
+                contentletState = 'existing'
+            }: {
+                lockedBy?: { userId: string; firstName: string; lastName: string };
+                canLock: boolean | null;
+                contentletState?: 'existing' | 'copy' | 'new';
+            }) => {
+                dotContentletService.canLock.mockReturnValue(
+                    canLock === null
+                        ? NEVER
+                        : of({ canLock, locked: !!lockedBy } as DotContentletCanLock)
+                );
+                patchState(store as unknown as WritableStateSource<object>, {
+                    contentlet: {
+                        ...store.contentlet(),
+                        locked: !!lockedBy,
+                        lockedBy
+                    },
+                    initialContentletState: contentletState,
+                    // The re-check runs only when the inode changes; set its answer directly.
+                    canLock
+                });
+                spectator.detectChanges();
+                spectator.detectChanges();
+            };
+
+            const lockButton = () =>
+                spectator.query<HTMLButtonElement>(byTestId('sidebar-lock-button'));
+
+            /** The tooltip on the wrapper that explains a disabled button. */
+            const lockButtonTooltip = () =>
+                spectator.query('[data-testId="sidebar-lock-button-wrapper"]', { read: Tooltip });
+
+            beforeEach(() => {
+                spectator
+                    .inject(DotMessageService)
+                    .get.mockImplementation((key: string, ...args: string[]) =>
+                        key === 'edit.content.locked.by.user'
+                            ? `Content locked by <b>${args[0]}.</b>`
+                            : key
+                    );
+            });
+
+            it('shows the notice above an enabled Release Lock button when the user can release it', () => {
+                const confirmSpy = vi
+                    .spyOn(spectator.inject(ConfirmationService, true), 'confirm')
+                    .mockImplementation(() => undefined as never);
+                lockState({ lockedBy: ANN, canLock: true });
+
+                const notice = spectator.query(byTestId('sidebar-lock-notice'));
+                expect(notice).toExist();
+                // The icon is a Material Symbol (its name is the icon's text), so read the
+                // notice's text from its content, not the whole notice.
+                expect(
+                    spectator.query(
+                        '[data-testid="sidebar-lock-notice"] [data-testid="sidebar-notice-content"]'
+                    )
+                ).toHaveText('Content locked by Ann Lee.', true);
+                expect(
+                    spectator
+                        .query(
+                            '[data-testid="sidebar-lock-notice"] [data-testid="sidebar-notice-icon"]'
+                        )
+                        ?.textContent?.trim()
+                ).toBe('lock');
+                expect(
+                    notice!.compareDocumentPosition(lockButton()!) &
+                        Node.DOCUMENT_POSITION_FOLLOWING
+                ).toBeTruthy();
+                expect(lockButton()?.disabled).toBe(false);
+                expect(lockButtonTooltip()?.disabled).toBe(true);
+                // The label keys are not asserted: in this test bed the `dm` pipe does not reach
+                // the mocked DotMessageService. The Release-Lock path is the confirmation below.
+                spectator.click(lockButton()!);
+                expect(confirmSpy).toHaveBeenCalledTimes(1);
+            });
+
+            it('shows the notice above a disabled Release Lock button with a tooltip when the user cannot release it', () => {
+                const unlockSpy = vi
+                    .spyOn(store, 'unlockContent')
+                    .mockImplementation(() => undefined as never);
+                const confirmSpy = vi.spyOn(spectator.inject(ConfirmationService, true), 'confirm');
+                lockState({ lockedBy: ANN, canLock: false });
+
+                expect(spectator.query(byTestId('sidebar-lock-notice'))).toExist();
+                expect(lockButton()?.disabled).toBe(true);
+                expect(lockButtonTooltip()?.disabled).toBe(false);
+                expect(spectator.query(byTestId('sidebar-lock-button-wrapper'))).toHaveAttribute(
+                    'tabindex',
+                    '0'
+                );
+
+                // A disabled button sends no click; the handler refuses as well.
+                spectator.component.onLockAction();
+                expect(confirmSpy).not.toHaveBeenCalled();
+                expect(unlockSpy).not.toHaveBeenCalled();
+            });
+
+            it('renders no lock section until the release permission is known', () => {
+                lockState({ lockedBy: ANN, canLock: null });
+
+                expect(store.canLock()).toBe(null);
+                expect(spectator.query(byTestId('sidebar-lock-section'))).toBeNull();
+            });
+
+            it('shows no notice and an Unlock button when the user holds the lock', () => {
+                // The current user is '123' (DotCurrentUserService mock).
+                lockState({
+                    lockedBy: { userId: '123', firstName: 'John', lastName: 'Doe' },
+                    canLock: true
+                });
+
+                expect(spectator.query(byTestId('sidebar-lock-notice'))).toBeNull();
+                expect(lockButton()?.disabled).toBe(false);
+                expect(lockButtonTooltip()?.disabled).toBe(true);
+            });
+
+            it('shows no notice and a Make Editable button when nobody holds the lock', () => {
+                lockState({ canLock: true });
+
+                expect(spectator.query(byTestId('sidebar-lock-notice'))).toBeNull();
+                expect(lockButton()).toExist();
+                expect(lockButton()?.disabled).toBe(false);
+            });
+
+            it('shows no notice while copying a locale from content locked by another user', () => {
+                lockState({ lockedBy: ANN, canLock: true, contentletState: 'copy' });
+
+                expect(spectator.query(byTestId('sidebar-lock-notice'))).toBeNull();
+            });
+
+            it('renders no lock section for new content or a historical version', () => {
+                lockState({ lockedBy: ANN, canLock: true, contentletState: 'new' });
+                expect(spectator.query(byTestId('sidebar-lock-section'))).toBeNull();
+
+                lockState({ lockedBy: ANN, canLock: true });
+                patchState(store as unknown as WritableStateSource<object>, {
+                    isViewingHistoricalVersion: true
+                });
+                spectator.detectChanges();
+                expect(spectator.query(byTestId('sidebar-lock-section'))).toBeNull();
+            });
+        });
+
         describe('workflow actions', () => {
             it('should render the dot-workflow-actions component when there are actions', () => {
                 expect(store.showWorkflowActions()).toBe(true);
-                expect(spectator.query(byTestId('sidebar-workflow-actions'))).toBeTruthy();
+                expect(spectator.query(byTestId('sidebar-workflow-actions'))).toExist();
             });
 
             it('should emit workflowActionFired when the actions component fires an action', () => {
-                const emitSpy = jest.spyOn(spectator.component.workflowActionFired, 'emit');
+                const emitSpy = vi.spyOn(spectator.component.workflowActionFired, 'emit');
                 const actionsComponent = spectator.query(DotWorkflowActionsComponent);
                 const action = { id: 'action-1' } as DotCMSWorkflowAction;
 
@@ -429,15 +660,260 @@ describe('DotEditContentSidebarComponent', () => {
             });
         });
 
+        // The workflow area under the lock section follows the store's workflowSelectionState
+        // (#38648): the action buttons, a placeholder, nothing, or the selector.
+        describe('workflow selection', () => {
+            const writable = () => store as unknown as WritableStateSource<object>;
+            const selector = () => spectator.query(DotEditContentSidebarWorkflowSelectorComponent);
+            const UNASSIGNED_TYPE = { ...CONTENT_TYPE_MOCK, workflows: [] };
+            const { scheme, step } = WORKFLOW_MOCKS.EXISTING;
+            const SYSTEM = { ...scheme, id: 'system-id', name: 'System Workflow' };
+            const BLOGS = { ...scheme, id: 'blogs-id', name: 'Blogs' };
+            /** Two usable schemes, as parsed from the actions (only id and name matter here). */
+            const TWO_SCHEMES: ParsedWorkflowSchemes = {
+                [SYSTEM.id]: { scheme: SYSTEM, actions: [], firstStep: step },
+                [BLOGS.id]: { scheme: BLOGS, actions: [], firstStep: step }
+            };
+
+            beforeEach(() => {
+                dotWorkflowService.getSchemaContentType.mockReturnValue(
+                    of({ contentTypeSchemes: [], schemes: [] })
+                );
+                // The selector composes the no-actions message from its text.
+                spectator.inject(DotMessageService).get.mockImplementation((key: string) => key);
+            });
+
+            // Developer review 2026-12-01 (AC-010): switching, as the old pencil allowed.
+            describe('switching scheme', () => {
+                const SYSTEM_ACTION = {
+                    ...mockWorkflowsActions[0],
+                    schemeId: SYSTEM.id,
+                    hasResetActionlet: false
+                };
+                const onOneOfTwo = () => {
+                    patchState(writable(), {
+                        contentType: { ...CONTENT_TYPE_MOCK, workflows: [SYSTEM, BLOGS] },
+                        initialContentletState: 'reset',
+                        schemes: TWO_SCHEMES,
+                        currentSchemeId: SYSTEM.id,
+                        currentContentActions: { [SYSTEM.id]: [SYSTEM_ACTION] }
+                    });
+                    spectator.detectChanges();
+                };
+
+                it('should keep the select, with the current scheme, above the actions', () => {
+                    onOneOfTwo();
+
+                    expect(store.canSwitchWorkflow()).toBe(true);
+                    expect(spectator.query(byTestId('sidebar-workflow-actions'))).toExist();
+                    expect(selector()?.$state()).toBe('select');
+                    expect(selector()?.$selectedSchemeId()).toBe(SYSTEM.id);
+                    expect(selector()?.$selectOptions()).toEqual([
+                        { value: BLOGS.id, label: BLOGS.name },
+                        { value: SYSTEM.id, label: SYSTEM.name }
+                    ]);
+                });
+
+                it('should switch the scheme the select emits', () => {
+                    onOneOfTwo();
+                    const selectSpy = vi
+                        .spyOn(store, 'setSelectedWorkflow')
+                        .mockImplementation(() => undefined as never);
+
+                    selector()?.schemeSelected.emit(BLOGS.id);
+
+                    expect(selectSpy).toHaveBeenCalledWith(BLOGS.id);
+                });
+
+                // dotreviewer, round 2: a switch mid-save kept the new scheme after the
+                // response, while the content had moved into the fired action's scheme.
+                it.each([
+                    ['saving', { state: ComponentStatus.SAVING }],
+                    ['locking', { lockStatus: ComponentStatus.LOADING }],
+                    [
+                        'loading the actions',
+                        { actionsStatus: { status: ComponentStatus.LOADING, error: null } }
+                    ]
+                ])('should disable the select while %s, like the action buttons', (_, patch) => {
+                    onOneOfTwo();
+                    expect(selector()?.$disabled()).toBe(false);
+
+                    patchState(writable(), patch);
+                    spectator.detectChanges();
+
+                    expect(selector()?.$disabled()).toBe(true);
+                });
+
+                it('should not show the select on content already in a workflow step', () => {
+                    onOneOfTwo();
+                    patchState(writable(), { initialContentletState: 'existing' });
+                    spectator.detectChanges();
+
+                    expect(store.canSwitchWorkflow()).toBe(false);
+                    expect(spectator.query(byTestId('sidebar-workflow-actions'))).toExist();
+                    expect(selector()).toBeNull();
+                });
+            });
+
+            // Developer review 2026-12-01 (AC-012): no "Workflow -" while no scheme is current.
+            describe('the Workflow section', () => {
+                it('should be hidden while no scheme is current', () => {
+                    patchState(writable(), {
+                        contentType: UNASSIGNED_TYPE,
+                        currentSchemeId: null,
+                        currentContentActions: {}
+                    });
+                    spectator.detectChanges();
+
+                    expect(spectator.query(byTestId('workflow'))).toBeNull();
+                });
+
+                it('should show once a scheme is current', () => {
+                    expect(store.currentSchemeId()).not.toBeNull();
+                    expect(spectator.query(byTestId('workflow'))).toExist();
+                });
+            });
+
+            it('should show the action buttons and no selector in the ok state', () => {
+                expect(store.workflowSelectionState()).toBe('ok');
+                expect(spectator.query(byTestId('sidebar-workflow-actions'))).toExist();
+                expect(selector()).toBeNull();
+            });
+
+            it('should show the selector to assign schemes when the type has none', () => {
+                patchState(writable(), {
+                    contentType: UNASSIGNED_TYPE,
+                    currentSchemeId: null,
+                    currentContentActions: {}
+                });
+                spectator.detectChanges();
+
+                expect(store.workflowSelectionState()).toBe('assign');
+                expect(spectator.query(byTestId('sidebar-workflow-selector'))).toExist();
+                expect(selector()?.$state()).toBe('assign');
+                expect(selector()?.$contentTypeName()).toBe(UNASSIGNED_TYPE.name);
+                expect(spectator.query(byTestId('sidebar-workflow-actions'))).toBeNull();
+            });
+
+            it('should load the options when the selector asks for them', () => {
+                patchState(writable(), {
+                    contentType: UNASSIGNED_TYPE,
+                    currentSchemeId: null,
+                    currentContentActions: {}
+                });
+                spectator.detectChanges();
+                const loadSpy = vi
+                    .spyOn(store, 'loadWorkflowSchemeOptions')
+                    .mockImplementation(() => undefined as never);
+
+                selector()?.assignOptionsRequested.emit();
+
+                expect(loadSpy).toHaveBeenCalledTimes(1);
+            });
+
+            it('should show the selector in assign-denied after a 403', () => {
+                patchState(writable(), {
+                    contentType: UNASSIGNED_TYPE,
+                    currentSchemeId: null,
+                    currentContentActions: {},
+                    workflowAssign: {
+                        contentTypeId: UNASSIGNED_TYPE.id,
+                        options: [],
+                        optionsStatus: ComponentStatus.LOADED,
+                        status: ComponentStatus.IDLE,
+                        denied: true
+                    }
+                });
+                spectator.detectChanges();
+
+                expect(selector()?.$state()).toBe('assign-denied');
+                expect(selector()?.$assignRejected()).toBe(true);
+            });
+
+            it('should show a placeholder while the lock permission is unknown', () => {
+                patchState(writable(), { canLock: null, currentContentActions: {} });
+                spectator.detectChanges();
+
+                expect(store.workflowSelectionState()).toBe('loading');
+                expect(spectator.query(byTestId('sidebar-workflow-loading'))).toExist();
+                expect(selector()).toBeNull();
+                expect(spectator.query(byTestId('sidebar-workflow-actions'))).toBeNull();
+            });
+
+            it('should pass the schemes to pick from in the select state', () => {
+                patchState(writable(), {
+                    contentType: CONTENT_TYPE_MOCK,
+                    schemes: TWO_SCHEMES,
+                    currentSchemeId: null,
+                    currentContentActions: {}
+                });
+                spectator.detectChanges();
+
+                expect(selector()?.$state()).toBe('select');
+                expect(selector()?.$selectOptions()).toEqual([
+                    { value: BLOGS.id, label: BLOGS.name },
+                    { value: SYSTEM.id, label: SYSTEM.name }
+                ]);
+            });
+
+            it('should select the scheme the selector emits for this content', () => {
+                const selectSpy = vi
+                    .spyOn(store, 'setSelectedWorkflow')
+                    .mockImplementation(() => undefined as never);
+                patchState(writable(), {
+                    contentType: CONTENT_TYPE_MOCK,
+                    schemes: TWO_SCHEMES,
+                    currentSchemeId: null,
+                    currentContentActions: {}
+                });
+                spectator.detectChanges();
+
+                selector()?.schemeSelected.emit(BLOGS.id);
+
+                expect(selectSpy).toHaveBeenCalledTimes(1);
+                expect(selectSpy).toHaveBeenCalledWith(BLOGS.id);
+            });
+
+            it('should pass the portlet access in the no-actions state', () => {
+                patchState(writable(), {
+                    contentType: CONTENT_TYPE_MOCK,
+                    currentContentActions: {},
+                    canAccessWorkflowSchemes: true
+                });
+                spectator.detectChanges();
+
+                expect(selector()?.$state()).toBe('no-actions');
+                expect(selector()?.$canAccessWorkflowSchemes()).toBe(true);
+            });
+
+            it('should assign the schemes the selector emits', () => {
+                const assignSpy = vi
+                    .spyOn(store, 'assignWorkflowsToContentType')
+                    .mockImplementation(() => undefined as never);
+                patchState(writable(), {
+                    contentType: UNASSIGNED_TYPE,
+                    currentSchemeId: null,
+                    currentContentActions: {}
+                });
+                spectator.detectChanges();
+
+                selector()?.assign.emit(['scheme-1', 'scheme-2']);
+
+                expect(assignSpy).toHaveBeenCalledTimes(1);
+                expect(assignSpy).toHaveBeenCalledWith(['scheme-1', 'scheme-2']);
+            });
+        });
+
         describe('sections', () => {
-            it('should carry the expected persistence keys on the three sections', () => {
+            it('should carry the expected persistence keys on the three sections, in display order', () => {
                 const sections = spectator.queryAll(DotEditContentSidebarSectionComponent);
                 // The History tab also renders sidebar-sections (history.*); scope to the Actions ones.
                 const keys = sections
                     .map((section) => section.key())
                     .filter((key) => key.startsWith('actions.'));
 
-                expect(keys).toEqual(['actions.locales', 'actions.workflow', 'actions.details']);
+                // queryAll returns DOM order, so this also pins the section order in the tab.
+                expect(keys).toEqual(['actions.details', 'actions.locales', 'actions.workflow']);
             });
         });
     });
@@ -504,7 +980,7 @@ describe('DotEditContentSidebarComponent', () => {
                 expect(activitiesTabLink).toBeTruthy();
 
                 // Verify store update
-                const storeSpy = jest.spyOn(store, 'setActiveSidebarTab');
+                const storeSpy = vi.spyOn(store, 'setActiveSidebarTab');
                 spectator.click(activitiesTabLink);
                 tick();
 
@@ -533,7 +1009,7 @@ describe('DotEditContentSidebarComponent', () => {
                 expect(historyTabLink).toBeTruthy();
 
                 // Verify store update
-                const storeSpy = jest.spyOn(store, 'setActiveSidebarTab');
+                const storeSpy = vi.spyOn(store, 'setActiveSidebarTab');
                 spectator.click(historyTabLink);
                 tick();
 
@@ -553,12 +1029,12 @@ describe('DotEditContentSidebarComponent', () => {
                 tick();
                 spectator.detectChanges();
 
-                const storeSpy = jest.spyOn(store, 'loadVersions');
+                const storeSpy = vi.spyOn(store, 'loadVersions');
                 const component = spectator.component;
 
                 // Mock the identifier signal to return a test value
                 Object.defineProperty(component, '$identifier', {
-                    value: jest.fn().mockReturnValue('test-identifier'),
+                    value: vi.fn().mockReturnValue('test-identifier'),
                     writable: true
                 });
 
@@ -576,12 +1052,12 @@ describe('DotEditContentSidebarComponent', () => {
                 tick();
                 spectator.detectChanges();
 
-                const storeSpy = jest.spyOn(store, 'loadPushPublishHistory');
+                const storeSpy = vi.spyOn(store, 'loadPushPublishHistory');
                 const component = spectator.component;
 
                 // Mock the identifier signal to return a test value
                 Object.defineProperty(component, '$identifier', {
-                    value: jest.fn().mockReturnValue('test-identifier'),
+                    value: vi.fn().mockReturnValue('test-identifier'),
                     writable: true
                 });
 
@@ -597,12 +1073,12 @@ describe('DotEditContentSidebarComponent', () => {
                 tick();
                 spectator.detectChanges();
 
-                const storeSpy = jest.spyOn(store, 'deletePushPublishHistory');
+                const storeSpy = vi.spyOn(store, 'deletePushPublishHistory');
                 const component = spectator.component;
 
                 // Mock the identifier signal to return a test value
                 Object.defineProperty(component, '$identifier', {
-                    value: jest.fn().mockReturnValue('test-identifier'),
+                    value: vi.fn().mockReturnValue('test-identifier'),
                     writable: true
                 });
 
@@ -626,19 +1102,19 @@ describe('DotEditContentSidebarComponent', () => {
             it('should call setActiveSidebarTab with index 0 when first tab is selected', fakeAsync(() => {
                 store.setActiveSidebarTab(1);
                 tick();
-                const storeSpy = jest.spyOn(store, 'setActiveSidebarTab');
+                const storeSpy = vi.spyOn(store, 'setActiveSidebarTab');
                 spectator.component.onActiveIndexChange(0);
                 expect(storeSpy).toHaveBeenCalledWith(0);
             }));
 
             it('should call setActiveSidebarTab with index 1 when history tab is selected', fakeAsync(() => {
-                const storeSpy = jest.spyOn(store, 'setActiveSidebarTab');
+                const storeSpy = vi.spyOn(store, 'setActiveSidebarTab');
                 spectator.component.onActiveIndexChange(1);
                 expect(storeSpy).toHaveBeenCalledWith(1);
             }));
 
             it('should call setActiveSidebarTab with the exact index from the event', fakeAsync(() => {
-                const storeSpy = jest.spyOn(store, 'setActiveSidebarTab');
+                const storeSpy = vi.spyOn(store, 'setActiveSidebarTab');
                 spectator.component.onActiveIndexChange(2);
                 expect(storeSpy).toHaveBeenCalledWith(2);
             }));
@@ -646,10 +1122,10 @@ describe('DotEditContentSidebarComponent', () => {
 
         describe('Event Handlers - Success', () => {
             it('should call store.addComment when onCommentSubmitted is called with a comment', fakeAsync(() => {
-                const storeSpy = jest.spyOn(store, 'addComment');
+                const storeSpy = vi.spyOn(store, 'addComment');
                 const component = spectator.component;
                 Object.defineProperty(component, '$identifier', {
-                    value: jest.fn().mockReturnValue('test-identifier'),
+                    value: vi.fn().mockReturnValue('test-identifier'),
                     writable: true
                 });
                 component.onCommentSubmitted('My comment');
@@ -660,7 +1136,9 @@ describe('DotEditContentSidebarComponent', () => {
             }));
 
             it('should call store.fireWorkflowAction when fireResetWorkflowAction (reset path) is invoked', fakeAsync(() => {
-                const storeSpy = jest.spyOn(store, 'fireWorkflowAction').mockImplementation();
+                const storeSpy = vi
+                    .spyOn(store, 'fireWorkflowAction')
+                    .mockImplementation(() => undefined as never);
 
                 spectator.component.fireResetWorkflowAction('reset-action-id');
 
@@ -672,10 +1150,10 @@ describe('DotEditContentSidebarComponent', () => {
 
         describe('Event Handlers - Failure and Edge Cases', () => {
             it('should NOT call loadVersions when onVersionsPageChange is called and identifier is undefined', fakeAsync(() => {
-                const storeSpy = jest.spyOn(store, 'loadVersions');
+                const storeSpy = vi.spyOn(store, 'loadVersions');
                 const component = spectator.component;
                 Object.defineProperty(component, '$identifier', {
-                    value: jest.fn().mockReturnValue(undefined),
+                    value: vi.fn().mockReturnValue(undefined),
                     writable: true
                 });
                 component.onVersionsPageChange(1);
@@ -683,10 +1161,10 @@ describe('DotEditContentSidebarComponent', () => {
             }));
 
             it('should NOT call loadVersions when onVersionsPageChange is called and identifier is empty string', fakeAsync(() => {
-                const storeSpy = jest.spyOn(store, 'loadVersions');
+                const storeSpy = vi.spyOn(store, 'loadVersions');
                 const component = spectator.component;
                 Object.defineProperty(component, '$identifier', {
-                    value: jest.fn().mockReturnValue(''),
+                    value: vi.fn().mockReturnValue(''),
                     writable: true
                 });
                 component.onVersionsPageChange(1);
@@ -694,10 +1172,10 @@ describe('DotEditContentSidebarComponent', () => {
             }));
 
             it('should NOT call loadPushPublishHistory when onPushPublishPageChange is called and identifier is undefined', fakeAsync(() => {
-                const storeSpy = jest.spyOn(store, 'loadPushPublishHistory');
+                const storeSpy = vi.spyOn(store, 'loadPushPublishHistory');
                 const component = spectator.component;
                 Object.defineProperty(component, '$identifier', {
-                    value: jest.fn().mockReturnValue(undefined),
+                    value: vi.fn().mockReturnValue(undefined),
                     writable: true
                 });
                 component.onPushPublishPageChange(2);
@@ -705,10 +1183,10 @@ describe('DotEditContentSidebarComponent', () => {
             }));
 
             it('should NOT call deletePushPublishHistory when onDeletePushPublishHistory is called and identifier is undefined', fakeAsync(() => {
-                const storeSpy = jest.spyOn(store, 'deletePushPublishHistory');
+                const storeSpy = vi.spyOn(store, 'deletePushPublishHistory');
                 const component = spectator.component;
                 Object.defineProperty(component, '$identifier', {
-                    value: jest.fn().mockReturnValue(undefined),
+                    value: vi.fn().mockReturnValue(undefined),
                     writable: true
                 });
                 component.onDeletePushPublishHistory();
@@ -716,10 +1194,10 @@ describe('DotEditContentSidebarComponent', () => {
             }));
 
             it('should NOT call deletePushPublishHistory when onDeletePushPublishHistory is called and identifier is null', fakeAsync(() => {
-                const storeSpy = jest.spyOn(store, 'deletePushPublishHistory');
+                const storeSpy = vi.spyOn(store, 'deletePushPublishHistory');
                 const component = spectator.component;
                 Object.defineProperty(component, '$identifier', {
-                    value: jest.fn().mockReturnValue(null),
+                    value: vi.fn().mockReturnValue(null),
                     writable: true
                 });
                 component.onDeletePushPublishHistory();
@@ -727,10 +1205,10 @@ describe('DotEditContentSidebarComponent', () => {
             }));
 
             it('should still call addComment when onCommentSubmitted is called even if identifier is undefined', fakeAsync(() => {
-                const storeSpy = jest.spyOn(store, 'addComment');
+                const storeSpy = vi.spyOn(store, 'addComment');
                 const component = spectator.component;
                 Object.defineProperty(component, '$identifier', {
-                    value: jest.fn().mockReturnValue(undefined),
+                    value: vi.fn().mockReturnValue(undefined),
                     writable: true
                 });
                 component.onCommentSubmitted('Comment with no identifier');
@@ -795,7 +1273,7 @@ describe('DotEditContentSidebarComponent', () => {
                 dotContentletService.getContentletByInode.mockReturnValue(
                     of(mockHistoricalContentlet)
                 );
-                const exitSpy = jest.spyOn(store, 'exitHistoricalView');
+                const exitSpy = vi.spyOn(store, 'exitHistoricalView');
 
                 store.loadVersionContent('historical-inode');
                 tick();
@@ -809,7 +1287,7 @@ describe('DotEditContentSidebarComponent', () => {
                 dotContentletService.getContentletByInode.mockReturnValue(
                     of(mockHistoricalContentlet)
                 );
-                const restoreSpy = jest.spyOn(store, 'restoreCurrentHistoricalVersion');
+                const restoreSpy = vi.spyOn(store, 'restoreCurrentHistoricalVersion');
 
                 store.loadVersionContent('historical-inode');
                 tick();
@@ -817,6 +1295,25 @@ describe('DotEditContentSidebarComponent', () => {
 
                 spectator.click(byTestId('restore-historical-version-button'));
                 expect(restoreSpy).toHaveBeenCalled();
+            }));
+
+            it('should draw the Close and Restore buttons with the default corners, not as pills', fakeAsync(() => {
+                dotContentletService.getContentletByInode.mockReturnValue(
+                    of(mockHistoricalContentlet)
+                );
+                store.loadVersionContent('historical-inode');
+                tick();
+                spectator.detectChanges();
+
+                ['close-historical-version-button', 'restore-historical-version-button'].forEach(
+                    (testId) => {
+                        const button: Button = spectator.debugElement.query(
+                            By.css(`[data-testid="${testId}"]`)
+                        ).componentInstance;
+                        expect(button).toBeInstanceOf(Button);
+                        expect(button.rounded).toBeFalsy();
+                    }
+                );
             }));
 
             it('should hide the banner after exitHistoricalView is called', fakeAsync(() => {
@@ -867,7 +1364,7 @@ describe('DotEditContentSidebarComponent', () => {
                 tick();
                 spectator.detectChanges();
 
-                const exitSpy = jest.spyOn(store, 'exitCompareView');
+                const exitSpy = vi.spyOn(store, 'exitCompareView');
                 spectator.click(byTestId('close-compare-button'));
                 expect(exitSpy).toHaveBeenCalled();
             }));
@@ -879,9 +1376,25 @@ describe('DotEditContentSidebarComponent', () => {
                 tick();
                 spectator.detectChanges();
 
-                const restoreSpy = jest.spyOn(store, 'restoreCurrentHistoricalVersion');
+                const restoreSpy = vi.spyOn(store, 'restoreCurrentHistoricalVersion');
                 spectator.click(byTestId('restore-compare-version-button'));
                 expect(restoreSpy).toHaveBeenCalled();
+            }));
+
+            it('should draw the Close and Restore buttons with the default corners, not as pills', fakeAsync(() => {
+                patchState(store as unknown as WritableStateSource<object>, {
+                    compareContentlet: mockCompareContentlet
+                });
+                tick();
+                spectator.detectChanges();
+
+                ['close-compare-button', 'restore-compare-version-button'].forEach((testId) => {
+                    const button: Button = spectator.debugElement.query(
+                        By.css(`[data-testid="${testId}"]`)
+                    ).componentInstance;
+                    expect(button).toBeInstanceOf(Button);
+                    expect(button.rounded).toBeFalsy();
+                });
             }));
 
             it('should hide the banner after exitCompareView is called', fakeAsync(() => {

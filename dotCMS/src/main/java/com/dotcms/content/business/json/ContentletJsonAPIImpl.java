@@ -175,13 +175,13 @@ public class ContentletJsonAPIImpl implements ContentletJsonAPI {
         final List<Field> fields = contentlet.getContentType().fields();
         for (final Field field : fields) {
             if (isNotMappable(field)) {
-                Logger.debug(ContentletJsonAPIImpl.class, String.format("Field `%s` is getting skipped.", field.name()));
+                Logger.debug(ContentletJsonAPIImpl.class, () -> String.format("Field `%s` is getting skipped.", field.name()));
                 continue;
             }
 
             final String variable = field.variable();
             if(null == variable){
-                Logger.debug(ContentletJsonAPIImpl.class, String.format("Field `%s` lacks variable unique name.", field.name()));
+                Logger.debug(ContentletJsonAPIImpl.class, () -> String.format("Field `%s` lacks variable unique name.", field.name()));
                 continue;
             }
             final Object value = contentlet.get(field.variable());
@@ -189,7 +189,7 @@ public class ContentletJsonAPIImpl implements ContentletJsonAPI {
                 final Optional<FieldValue<?>> fieldValue = hydrateThenGetFieldValue(value, field, contentlet);
                 if (fieldValue.isEmpty()) {
                     Logger.debug(ContentletJsonAPIImpl.class,
-                            String.format("Unable to set field `%s` with the given value %s.",
+                            () -> String.format("Unable to set field `%s` with the given value %s.",
                                     field.name(), value));
                 } else {
                     builder.putFields(variable, fieldValue.get());
@@ -211,7 +211,7 @@ public class ContentletJsonAPIImpl implements ContentletJsonAPI {
                 if(fieldDefaultValue.isPresent()){
                     builder.putFields(variable, fieldDefaultValue.get().build());
                 } else {
-                    Logger.debug(ContentletJsonAPIImpl.class, String.format("Unable to set field `%s` as it wasn't set on the source contentlet", field.name()));
+                    Logger.debug(ContentletJsonAPIImpl.class, () -> String.format("Unable to set field `%s` as it wasn't set on the source contentlet", field.name()));
                 }
             }
         }
@@ -448,9 +448,13 @@ public class ContentletJsonAPIImpl implements ContentletJsonAPI {
             return null;
         }
         if(field instanceof KeyValueField){
-            //KeyValues are stored as List to preserve the order of their elements so some additional logic is required here
+            // KeyValues are stored in contentlet_as_json as a JSON array (List<Entry<?>>) to
+            // preserve insertion order — JSON object key order is not guaranteed by spec.
+            // On the read path, convert back to OrderedKeyValueMap: a LinkedHashMap subclass
+            // whose @JsonSerialize annotation prevents the REST ObjectMapper from re-sorting
+            // keys alphabetically (SerializationFeature.ORDER_MAP_ENTRIES_BY_KEYS).
             List<com.dotcms.content.model.type.keyvalue.Entry<?>> asList = (List<com.dotcms.content.model.type.keyvalue.Entry<?>>)value;
-            return KeyValueField.asMap(asList);
+            return KeyValueField.asMap(asList);   // returns OrderedKeyValueMap
         }
         //We store Dates as Instants in our json so a bit of extra conversion is required for backwards compatibility
         return value instanceof Instant ? Date.from((Instant)value) : value;

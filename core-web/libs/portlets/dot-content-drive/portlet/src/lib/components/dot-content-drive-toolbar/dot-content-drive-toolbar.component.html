@@ -1,68 +1,152 @@
-<p-toolbar class="h-full justify-start gap-1 border-none! px-3">
+<p-toolbar class="h-full justify-start gap-1 border-x-0! border-t-0! px-3">
     <div
-        class="grid w-full grid-cols-[min-content_1fr] grid-rows-[auto_auto] items-center gap-y-4 py-3 transition-all duration-300 ease-in-out"
-        [class.gap-x-1]="!$treeExpanded()"
-        [class.gap-x-0]="$treeExpanded()">
-        <dot-content-drive-tree-toggler data-testid="tree-toggler" [style]="$togglerStyles()" />
+        class="grid w-full grid-cols-[min-content_1fr] grid-rows-[auto_auto] items-center gap-x-1 gap-y-4 py-3 transition-all duration-300 ease-in-out">
+        <!-- Stays put whether the tree is open or closed, the way UVE keeps its palette and
+             quick-edit toggles in the toolbar. -->
+        <dot-content-drive-tree-toggler data-testid="tree-toggler" />
 
         <div
-            class="col-start-2 row-start-1 grid w-full grid-cols-[repeat(2,minmax(4.5rem,14rem))_1fr] items-center gap-1">
+            class="col-start-2 row-start-1 grid w-full grid-cols-[repeat(2,minmax(4.5rem,14rem))_auto_1fr] items-center gap-1">
             <dot-content-drive-search-input data-testid="search-input" class="col-span-2" />
 
-            <div class="col-start-3 flex items-center gap-2 justify-self-end">
-                @if ($displayButton()) {
-                    <p-button
-                        animate.enter="toolbar-enter"
-                        animate.leave="toolbar-leave"
-                        [label]="'content-drive.upload' | dm"
-                        icon="pi pi-upload"
-                        [outlined]="true"
-                        data-testid="upload-asset-button"
-                        (click)="$upload.emit()" />
+            <!-- Table or grid (#37930), right beside the search, as in the design. `allowEmpty` off:
+                 one of the two views is always showing, so clicking the active one does nothing. -->
+            <p-selectbutton
+                class="col-start-3 ml-2"
+                [options]="viewOptions"
+                optionValue="value"
+                optionLabel="value"
+                [allowEmpty]="false"
+                [ngModel]="$viewType()"
+                (ngModelChange)="onViewTypeChange($event)"
+                data-testid="view-switcher">
+                <ng-template #item let-option>
+                    <i
+                        class="material-symbols-outlined text-[1.25rem]! leading-none"
+                        aria-hidden="true"
+                        [pTooltip]="option.label | dm"
+                        tooltipPosition="bottom">
+                        {{ option.icon }}
+                    </i>
+                    <span
+                        class="sr-only"
+                        [attr.data-testid]="'view-switcher-option-' + option.value">
+                        {{ option.label | dm }}
+                    </span>
+                </ng-template>
+            </p-selectbutton>
 
-                    <p-button
+            <div class="col-start-4 flex items-center gap-2 justify-self-end">
+                <!-- One Export button for both modes (#37900), first in the row: with nothing
+                     selected it exports the listing (filter mode), with a selection it exports the
+                     selection. It decides for itself whether to show, so it renders nothing when
+                     there is nothing it can export. Its mode follows the buttons beside it, so it
+                     leaves and comes back with them rather than changing ahead of them (#38089). -->
+                @if ($exportMode(); as mode) {
+                    <dot-content-drive-export-button
                         animate.enter="toolbar-enter"
                         animate.leave="toolbar-leave"
-                        [label]="'content-drive.add-new' | dm"
-                        icon="pi pi-chevron-down"
-                        iconPos="right"
-                        data-testid="add-new-button"
-                        (click)="menu.toggle($event)"
-                        #button />
+                        [mode]="mode"
+                        data-testid="export-button" />
+                }
+
+                @if ($displayButton()) {
+                    <!-- Upload is always offered (#37896): it also holds Import CSV, which places
+                         rows by its CSV rather than in this folder. Which upload types it lists is
+                         decided by the shell from CAN_ADD_CHILDREN.
+
+                         Add New still creates children in the browsed folder, and the server
+                         refuses without CAN_ADD_CHILDREN on it, so it is offered disabled with the
+                         reason. Its tooltip sits on a wrapper: a disabled button computes
+                         `pointer-events: none` (measured), so a tooltip bound on it would never
+                         fire. -->
+                    <dot-upload-button
+                        animate.enter="toolbar-enter"
+                        animate.leave="toolbar-leave"
+                        [defaultBaseType]="$uploadBaseType()"
+                        data-testid="upload-asset-button"
+                        (upload)="$upload.emit($event)" />
+
+                    <span
+                        [pTooltip]="$addChildrenTooltip() | dm"
+                        data-testid="add-new-tooltip"
+                        class="inline-flex">
+                        <p-button
+                            animate.enter="toolbar-enter"
+                            animate.leave="toolbar-leave"
+                            [label]="$addNewLabel()"
+                            [icon]="$addNewIcon()"
+                            iconPos="right"
+                            [loading]="$addNewLoading()"
+                            [disabled]="$addNewDisabled()"
+                            data-testid="add-new-button"
+                            (click)="onAddNew($event, menu)"
+                            #button />
+                    </span>
                 }
 
                 @if ($displayActions()) {
+                    <!-- Workflow actions come right after Export and remain visible for any
+                         selection; the Action Center is offered alongside them, not instead, from
+                         the first selected contentlet. -->
                     <dot-content-drive-workflow-actions
                         animate.enter="toolbar-enter"
                         animate.leave="toolbar-leave"
                         data-testid="workflow-actions" />
+
+                    @if ($displayActionCenter()) {
+                        <!-- Refused outright during a run: the dialog would open with every row
+                             disabled and then close itself when the run settled. -->
+                        <p-button
+                            animate.enter="toolbar-enter"
+                            animate.leave="toolbar-leave"
+                            [label]="'content-drive.action-center.header' | dm"
+                            [disabled]="$hasRunInFlight()"
+                            [pTooltip]="$actionCenterTooltip() | dm"
+                            data-testid="action-center-button"
+                            (click)="onOpenActionCenter()" />
+                    }
                 }
             </div>
         </div>
 
         <div class="col-start-2 row-start-2 flex w-full flex-wrap items-center gap-2">
-            <dot-content-drive-content-type-filter data-testid="content-type-filter" />
-            <dot-content-drive-workflow-filter data-testid="workflow-filter" />
-            <dot-content-drive-language-field data-testid="language-field" />
+            <!-- The chip row and its "Clear all" are the shared bar now. Chips are projected rather
+                 than named by a registry, which is what lets the two portlet-local ones — Workflow
+                 and the field filters — sit in the same row as the shared ones. -->
+            <dot-filter-bar>
+                <dot-content-type-filter-chip
+                    [baseTypeLabels]="BASE_TYPE_LABELS"
+                    data-testid="content-type-filter" />
+                <dot-content-drive-workflow-filter data-testid="workflow-filter" />
+                <!-- Sits beside the workflow filter: both ask where content is in its lifecycle. It
+                     goes after rather than before, because the workflow filter derives its scheme
+                     list from the content-type selection and the two must stay adjacent.
 
-            @for (field of $activeFieldFilters(); track field.variable) {
-                <dot-content-drive-field-filter
-                    animate.enter="field-filter-enter"
-                    animate.leave="field-filter-leave"
-                    [field]="field" />
-            }
+                     No `allowedOptions`: Content Drive pins no version state, so all three
+                     conditions apply here (FR-014d). -->
+                <dot-status-filter data-testid="status-filter" />
+                <!-- The seeded locale is passed so the chip can withhold its X while that is the
+                     only selection: clearing it would re-seed the same value through
+                     `withFilterDefaults` and only cost the editor their page. -->
+                <dot-language-filter-chip
+                    [defaultLanguageId]="$defaultLanguageId()"
+                    data-testid="language-field" />
 
-            <dot-content-drive-field-filter-menu data-testid="field-filter-menu" />
+                @for (field of $activeFieldFilters(); track field.variable) {
+                    <dot-field-filter
+                        animate.enter="field-filter-enter"
+                        animate.leave="field-filter-leave"
+                        [field]="field" />
+                }
 
-            @if ($hasFilters()) {
-                <p-button
-                    [label]="'content-drive.filters.clear-all' | dm"
-                    [text]="true"
-                    [rounded]="true"
-                    size="small"
-                    (click)="onClearAll()"
-                    data-testid="clear-all-filters" />
-            }
+                <!-- The menu reports a failed field fetch rather than handling it: it is shared with
+                     the picker now, and `DotHttpErrorManagerService` cannot be injected inside
+                     `@dotcms/ui`. This surface still announces it the way it always did. -->
+                <dot-field-filter-menu
+                    data-testid="field-filter-menu"
+                    (error)="onFieldFilterError($event)" />
+            </dot-filter-bar>
         </div>
     </div>
 </p-toolbar>

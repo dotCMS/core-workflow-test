@@ -1,7 +1,8 @@
 /* eslint-disable @typescript-eslint/no-empty-function */
 /* eslint-disable @typescript-eslint/no-explicit-any */
 
-import { createComponentFactory, Spectator } from '@openng/spectator/jest';
+import { createComponentFactory, Spectator } from '@openng/spectator/vitest';
+import { vi } from 'vitest';
 
 import { provideHttpClient } from '@angular/common/http';
 import { provideHttpClientTesting } from '@angular/common/http/testing';
@@ -9,6 +10,8 @@ import { Component, DebugElement } from '@angular/core';
 import { By } from '@angular/platform-browser';
 import { BrowserAnimationsModule } from '@angular/platform-browser/animations';
 import { RouterTestingModule } from '@angular/router/testing';
+
+import { ZIndexUtils } from 'primeng/utils';
 
 import { DotIframeService, DotRouterService, DotUiColorsService } from '@dotcms/data-access';
 import { LoggerService, LoginService, StringUtils } from '@dotcms/dotcms-js';
@@ -29,7 +32,7 @@ import { IframeOverlayService } from '../_common/iframe/service/iframe-overlay.s
 class TestHostComponent {
     url: string;
     header: string;
-    onBeforeClose = jest.fn();
+    onBeforeClose = vi.fn();
 }
 
 @Component({
@@ -42,13 +45,13 @@ class TestHostComponent {
 class TestHost2Component {
     url: string;
     header: string;
-    onBeforeClose = jest.fn();
+    onBeforeClose = vi.fn();
 }
 
 const fakeEvent = () => ({
     target: {
         contentWindow: {
-            focus: jest.fn()
+            focus: vi.fn()
         }
     }
 });
@@ -160,28 +163,79 @@ describe('DotIframeDialogComponent', () => {
                     dotIframeDe?.triggerEventHandler('charge', { ...mockEvent });
                     expect(mockEvent.target.contentWindow.focus).toHaveBeenCalledTimes(1);
                 });
+
+                /**
+                 * A side panel opened from inside the dialog sits above it (the Workflow Tasks
+                 * detail's Edit Content, #38303). The detail reloads behind the panel after each
+                 * save; pulling the keyboard into its iframe then sent the next Escape there, where
+                 * it closed the dialog instead of the panel.
+                 */
+                describe('with a layer above the dialog', () => {
+                    let layer: HTMLElement;
+
+                    beforeEach(() => {
+                        layer = document.createElement('div');
+                        ZIndexUtils.set('modal', layer, 5000);
+                    });
+
+                    // Shared global stack: leaving the entry behind would leak into later tests.
+                    afterEach(() => ZIndexUtils.clear(layer));
+
+                    it('keeps the focus out of the iframe when it loads', () => {
+                        const mockEvent = fakeEvent();
+
+                        dotIframeDe?.triggerEventHandler('charge', { ...mockEvent });
+
+                        expect(mockEvent.target.contentWindow.focus).not.toHaveBeenCalled();
+                    });
+
+                    it('hands an Escape from inside the iframe to the page and stays open', () => {
+                        const heard = vi.fn();
+                        document.addEventListener('keydown', heard);
+
+                        dotIframeDe?.triggerEventHandler('keyWasDown', { key: 'Escape' });
+                        document.removeEventListener('keydown', heard);
+
+                        expect(component.show).toBe(true);
+                        expect(heard).toHaveBeenCalledTimes(1);
+                        expect((heard.mock.calls[0][0] as KeyboardEvent).key).toBe('Escape');
+                    });
+                });
             });
 
             describe('events', () => {
                 let dialogDeEvents: DebugElement;
 
                 beforeEach(() => {
-                    jest.spyOn(component.beforeClose, 'emit');
-                    jest.spyOn(component.shutdown, 'emit');
-                    jest.spyOn(component.custom, 'emit');
-                    jest.spyOn(component.keyWasDown, 'emit');
-                    jest.spyOn(component.charge, 'emit');
+                    vi.spyOn(component.beforeClose, 'emit');
+                    vi.spyOn(component.shutdown, 'emit');
+                    vi.spyOn(component.custom, 'emit');
+                    vi.spyOn(component.keyWasDown, 'emit');
+                    vi.spyOn(component.charge, 'emit');
                     dialogDeEvents = de?.query(By.css('p-dialog')) ?? null;
                     if (
                         dialogDeEvents?.componentInstance &&
                         typeof (dialogDeEvents.componentInstance as { close?: () => void })
                             .close === 'function'
                     ) {
-                        jest.spyOn(
+                        vi.spyOn(
                             dialogDeEvents.componentInstance as { close: () => void },
                             'close'
                         );
                     }
+                });
+
+                // Emitted once PrimeNG has stacked the dialog, so a panel opened after it goes
+                // above it (#38303, stack review L7-6).
+                it('should emit shown when the dialog has shown', () => {
+                    const shown = vi.fn();
+                    (
+                        component as unknown as { shown?: { subscribe: (fn: () => void) => void } }
+                    ).shown?.subscribe(shown);
+
+                    dialogDeEvents?.triggerEventHandler('onShow', {});
+
+                    expect(shown).toHaveBeenCalledTimes(1);
                 });
 
                 describe('dot-iframe', () => {
@@ -203,9 +257,14 @@ describe('DotIframeDialogComponent', () => {
                         });
                     });
 
-                    it('should call close method on dot-dialog on dot-iframe escape key', () => {
+                    it('should run the same close/teardown as the X button on Escape key', () => {
                         dotIframeDe?.triggerEventHandler('keyWasDown', { key: 'Escape' });
                         expect(component.keyWasDown.emit).toHaveBeenCalledTimes(1);
+                        // Escape must funnel through onDialogHide() exactly like the X button
+                        expect(component.url).toBe(null);
+                        expect(component.show).toBe(false);
+                        expect(component.header).toBe('');
+                        expect(component.shutdown.emit).toHaveBeenCalledTimes(1);
                     });
                 });
 
@@ -252,7 +311,7 @@ describe('DotIframeDialogComponent', () => {
             component = de?.componentInstance ?? null;
             hostComponent.url = 'hello/world';
             spectator.detectChanges();
-            jest.spyOn(component.beforeClose, 'emit');
+            vi.spyOn(component.beforeClose, 'emit');
         });
 
         it('should emit beforeClose when a observer is set', () => {

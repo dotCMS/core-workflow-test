@@ -39,6 +39,7 @@ import org.apache.velocity.Template;
 import org.apache.velocity.VelocityContext;
 import org.apache.velocity.app.VelocityEngine;
 import org.apache.velocity.context.Context;
+import org.apache.velocity.util.introspection.SecureIntrospectorImpl;
 
 import javax.servlet.http.Cookie;
 import javax.servlet.http.HttpServletRequest;
@@ -72,6 +73,7 @@ import java.util.Enumeration;
 import java.util.GregorianCalendar;
 import java.util.HashMap;
 import java.util.List;
+import java.util.Locale;
 import java.util.Map;
 import java.util.NoSuchElementException;
 import java.util.Optional;
@@ -439,6 +441,18 @@ public class UtilMethods {
 
     public static final boolean isSet(Float x) {
         return (x != null);
+    }
+
+    /**
+     * Returns a copy of a date, for a value that is put in a Velocity context but belongs to a task or a content
+     * item, such as a workflow context's {@code $modDate}. Velocity that runs with nothing editable, such as a field's
+     * value, can call {@code setTime} on a date it is handed, so the context must not hold the object's own date.
+     *
+     * @param date the date, may be {@code null}
+     * @return a copy of the date, or {@code null}
+     */
+    public static Date detached(final Date date) {
+        return date == null ? null : (Date) date.clone();
     }
 
     public static boolean isSet(Object x) {
@@ -1244,35 +1258,71 @@ public class UtilMethods {
         html.append("");
 
         try {
-        	System.setProperty("sun.net.client.defaultReadTimeout","20000");
-    		System.setProperty("sun.net.client.defaultConnectTimeout","10000");
-			 java.net.URL pointer = new java.net.URL(URI);
+			 final java.net.URL pointer = new java.net.URL(URI);
 
-			 java.net.URLConnection conn = pointer.openConnection();
-			 conn.setUseCaches(false);
-			 conn.setConnectTimeout(10000);
-			 if(conn instanceof java.net.HttpURLConnection){
-				 java.net.HttpURLConnection myConn = (java.net.HttpURLConnection)conn;
-				 myConn.setRequestMethod("POST");
-				 if(myConn.getResponseCode() != HttpServletResponse.SC_OK){
-					 return null;
+			 // Security: $UtilMethods.getURL is reachable from the Velocity template context by any
+			 // design-layer (template/container) user. Restrict to http(s) so it cannot read local
+			 // files (file:, jar:, …), and refuse non-routable targets so it cannot SSRF to
+			 // loopback / link-local (cloud metadata) / private hosts. See dotCMS/private-issues#668.
+			 final String scheme = pointer.getProtocol() == null ? "" : pointer.getProtocol().toLowerCase();
+			 if (!"http".equals(scheme) && !"https".equals(scheme)) {
+				 SecurityLogger.logInfo(UtilMethods.class,
+						 "Blocked getURL: disallowed scheme '" + scheme + "' for " + URI);
+				 return html;
+			 }
+			 // Reject if ANY resolved address is non-routable — checking every A/AAAA record (not
+			 // just the first) closes the multi-record bypass. isNonRoutable covers what
+			 // CircuitBreakerUrl's IPUtils default blacklist misses: all of 127/8 loopback, 0.0.0.0,
+			 // the whole 169.254/16 link-local range (incl. the ECS creds endpoint 169.254.170.2),
+			 // IPv6 (::1, fe80::/10, fd00::/7 ULA), and IPv4 CGNAT 100.64/10. See private-issues#668.
+			 try {
+				 for (final InetAddress target : InetAddress.getAllByName(pointer.getHost())) {
+					 if (isNonRoutable(target)) {
+						 SecurityLogger.logInfo(UtilMethods.class,
+								 "Blocked getURL: internal/non-routable host '" + pointer.getHost() + "' for " + URI);
+						 return html;
+					 }
 				 }
+			 } catch (java.net.UnknownHostException uhe) {
+				 return html;
 			 }
 
-			 BufferedReader in = new BufferedReader(new InputStreamReader(conn.getInputStream()));
-			 String inputLine;
-
-			 while ((inputLine = in.readLine()) != null) {
-				 html.append(inputLine + "\n");
+			 // Reuse the shared, hardened HTTP client ($import uses the same path): circuit breaker,
+			 // timeout, IPUtils private-subnet gate, and redirects disabled so a 3xx cannot bounce to
+			 // an internal host after the check above.
+			 final String body = com.dotcms.http.CircuitBreakerUrl.builder()
+					 .setUrl(URI)
+					 .setTimeout(Config.getIntProperty("URL_CONNECTION_TIMEOUT", 10000))
+					 .setAllowRedirects(false)
+					 .build()
+					 .doString();
+			 if (UtilMethods.isSet(body)) {
+				 html.append(body);
 			 }
-
-			 in.close();
 		 } catch (Exception e) {
-			 Logger.debug(UtilMethods.class, "Browser class failed to get page: " + URI + " - " + e, e);
+			 Logger.debug(UtilMethods.class, e, () -> "Browser class failed to get page: " + URI + " - " + e);
 			 Logger.warn(UtilMethods.class, "Browser class failed to get page: " + URI + " - " + e);
 		 }
 
         return html;
+    }
+
+    /**
+     * SSRF guard for user-supplied URLs: an address is non-routable (must never be reachable
+     * via getURL) if it is loopback / any-local / link-local / site-local / multicast per the
+     * JDK predicates, or — cases those predicates miss — an IPv6 unique-local address
+     * (fd00::/7) or an IPv4 carrier-grade-NAT address (100.64.0.0/10, RFC 6598).
+     */
+    private static boolean isNonRoutable(final InetAddress addr) {
+        if (addr.isLoopbackAddress() || addr.isAnyLocalAddress() || addr.isLinkLocalAddress()
+                || addr.isSiteLocalAddress() || addr.isMulticastAddress()) {
+            return true;
+        }
+        final byte[] b = addr.getAddress();
+        if (b.length == 16 && (b[0] & 0xFE) == 0xFC) {
+            return true; // IPv6 unique-local fc00::/7 (fd00::/8)
+        }
+        return b.length == 4 && (b[0] & 0xFF) == 100 && (b[1] & 0xC0) == 0x40; // IPv4 CGNAT 100.64/10
     }
 
     public static String capitalize(String s) {
@@ -1441,22 +1491,53 @@ public class UtilMethods {
 
 
 
-    public static String cleanFileSystemPathURI(String path) {
-        if (path.indexOf("..") != -1 && path.indexOf("WEB-INF") != -1 && path.indexOf("META-INF") != -1 && path.indexOf("!") != -1
-                && path.indexOf(":") != -1 && path.indexOf(";") != -1 && path.indexOf(";") != -1 && path.indexOf("&") != -1
-                && path.indexOf("?") != -1 && path.indexOf("$") != -1 && path.indexOf("*") != -1 && path.indexOf("\"") != -1
-                && path.indexOf("/") != -1 && path.indexOf("[") != -1 && path.indexOf("]") != -1 && path.indexOf("=") != -1
-                && path.indexOf("|") != -1 && path.indexOf(",") != -1) {
+    private static final String FILE_SYSTEM_PATH_DISALLOWED_CHARS = "\\!:;&?$*\"[]=|,%<>~";
+
+    /**
+     * Validates a path or file name relative to the web application root.
+     *
+     * @param path The path to validate.
+     *
+     * @return The same path, or {@code null} if it is not set, has a parent-directory segment
+     * ({@code ..}) or a {@code WEB-INF} or {@code META-INF} segment, or contains any of
+     * {@code \ ! : ; & ? $ * " [ ] = | , % < > ~} or control characters.
+     */
+    public static String cleanFileSystemPathURI(final String path) {
+        if (path == null || path.isEmpty()) {
             return null;
-
-        } else {
-            return path;
-
         }
-
+        for (final String segment : path.split("/")) {
+            if (isProtectedPathSegment(segment)) {
+                return null;
+            }
+        }
+        for (int i = 0; i < path.length(); i++) {
+            final char character = path.charAt(i);
+            if (Character.isISOControl(character) || FILE_SYSTEM_PATH_DISALLOWED_CHARS.indexOf(character) != -1) {
+                return null;
+            }
+        }
+        return path;
     }
 
 
+
+    /**
+     * Tells whether one segment of a path is a parent-directory reference or names the
+     * {@code WEB-INF} or {@code META-INF} folder. Trailing dots and spaces are ignored, as some
+     * file systems drop them, and the comparison ignores case.
+     *
+     * @param segment a single path segment, without separators
+     *
+     * @return {@code true} if the segment must not be used in a path
+     */
+    private static boolean isProtectedPathSegment(final String segment) {
+        if ("..".equals(segment)) {
+            return true;
+        }
+        final String name = segment.replaceAll("[. ]+$", "").toUpperCase(Locale.ROOT);
+        return "WEB-INF".equals(name) || "META-INF".equals(name);
+    }
 
     public static String validateFileName(String fileName) throws IllegalArgumentException{
 
@@ -1540,7 +1621,7 @@ public class UtilMethods {
             else
                 return null;
         } catch (Exception e) {
-            Logger.debug(UtilMethods.class, "Error evaluating velocity code: " + vtl, e);
+            Logger.debug(UtilMethods.class, e, () -> "Error evaluating velocity code: " + vtl);
             return "Syntax Error: " + UtilMethods.htmlLineBreak(e.getMessage());
         }
     }
@@ -2324,7 +2405,7 @@ public class UtilMethods {
         cal2.set(GregorianCalendar.MINUTE, 0);
         cal2.set(GregorianCalendar.SECOND, 0);
         cal2.set(GregorianCalendar.MILLISECOND, 0);
-        Logger.debug(UtilMethods.class, "cal1:" + cal1.getTime().toString() + " - cal2:" + cal2.getTime().toString());
+        Logger.debug(UtilMethods.class, () -> "cal1:" + cal1.getTime().toString() + " - cal2:" + cal2.getTime().toString());
         return cal1.compareTo(cal2);
     }
 
@@ -2588,12 +2669,25 @@ public class UtilMethods {
     }
 
     /**
-     * This methods receives an object and builds a map based on the object
-     * simple properties (integers, longs, strings, floats, doubles, dates,
-     * chars, booleans) of the object
+     * Tells whether a template may not read a property, by the same rule the Velocity introspector applies to its
+     * getter.
      *
-     * @param obj
-     * @return
+     * @param obj the object the property belongs to
+     * @param desc the property
+     * @return {@code true} if a template may not read the property
+     */
+    private static boolean isTemplateRestricted(final Object obj, final PropertyDescriptor desc) {
+        return desc.getReadMethod() != null && SecureIntrospectorImpl.isCompanyKeyAccessor(obj.getClass(),
+                desc.getReadMethod().getName());
+    }
+
+    /**
+     * Builds a map of an object's simple properties (integers, longs, strings, floats, doubles, dates, chars and
+     * booleans). Templates call it, so it leaves out the properties a template may not read, such as the company
+     * key.
+     *
+     * @param obj the object to read
+     * @return the object's simple properties, by name
      */
     public static Map<String, Object> toMap(Object obj) {
 
@@ -2609,7 +2703,8 @@ public class UtilMethods {
                                 || propertyType.equals(long.class) || propertyType.equals(String.class) || propertyType.equals(Float.class)
                                 || propertyType.equals(float.class) || propertyType.equals(Double.class) || propertyType.equals(double.class)
                                 || propertyType.equals(Character.class) || propertyType.equals(char.class) || propertyType.equals(Date.class)
-                                || propertyType.equals(boolean.class) || propertyType.equals(Boolean.class))) {
+                                || propertyType.equals(boolean.class) || propertyType.equals(Boolean.class))
+                        && !isTemplateRestricted(obj, desc)) {
                     try {
                         map.put(desc.getName(), PropertyUtils.getSimpleProperty(obj, desc.getName()));
                     } catch (Exception e) {
@@ -3516,10 +3611,24 @@ public class UtilMethods {
         }
     }
 
+    /**
+     * Builds a map of the elements of a list, keyed by what the named method returns for each element. Templates call
+     * it, so a method a template may not call, such as the one that returns the company key, is refused.
+     *
+     * @param arli the elements to put in the map
+     * @param methodToInvoke the name of the method, with no parameters, whose result keys each element
+     * @param T the type the method must return
+     * @return the elements, keyed by the method's result
+     * @throws IllegalArgumentException if a template may not call the method
+     * @throws Exception if the method cannot be found or called, or returns another type
+     */
     @SuppressWarnings("unchecked")
     public static <T, E> HashMap<T, E> convertListToHashMap(List<E> arli, String methodToInvoke, Class T) throws Exception {
         HashMap<T, E> hashi = new HashMap<>();
         for (E e : arli) {
+            if (SecureIntrospectorImpl.isCompanyKeyAccessor(e.getClass(), methodToInvoke)) {
+                throw new IllegalArgumentException("The method '" + methodToInvoke + "' cannot be called from a template");
+            }
             Method m = e.getClass().getMethod(methodToInvoke);
             if (m.getReturnType() != T) {
                 throw new ClassCastException();

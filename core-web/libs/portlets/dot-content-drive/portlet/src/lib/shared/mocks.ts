@@ -1,3 +1,5 @@
+import { computed, Signal } from '@angular/core';
+
 import {
     DotCMSBaseTypesContentTypes,
     DotCMSContentType,
@@ -6,6 +8,8 @@ import {
     StructureTypeView
 } from '@dotcms/dotcms-models';
 import { createFakeContentType } from '@dotcms/utils-testing';
+
+import { DotContentDriveFilters, DotContentTypeCheck } from './models';
 
 export const MOCK_ITEMS: DotContentDriveItem[] = [
     { identifier: '123', title: 'Test Content 1', inode: 'inode-123' } as DotContentDriveItem,
@@ -32,178 +36,26 @@ export const MOCK_SITES: DotSite[] = [
     {
         aliases: 'demo.com,www.demo.com',
         archived: false,
-        categoryId: 'cat-demo',
-        contentTypeId: 'ct-host',
-        default: true,
-        dotAsset: false,
-        fileAsset: false,
-        folder: '/',
-        form: false,
-        host: 'demo.com',
-        hostThumbnail: null,
         hostname: 'demo.com',
-        htmlpage: true,
-        identifier: 'site-001',
-        indexPolicyDependencies: '',
-        inode: 'inode-001',
-        keyValue: false,
-        languageId: 1,
-        languageVariable: false,
-        live: true,
-        locked: false,
-        lowIndexPriority: false,
-        modDate: 1710000000000,
-        modUser: 'admin',
-        name: 'Demo Site',
-        new: false,
-        owner: 'admin',
-        parent: false,
-        permissionId: 'perm-001',
-        permissionType: 'INDIVIDUAL',
-        persona: false,
-        sortOrder: 0,
-        structureInode: '',
-        systemHost: false,
-        tagStorage: 'SCHEMA',
-        title: 'Demo Site',
-        titleImage: null,
-        type: 'host',
-        vanityUrl: false,
-        variantId: 'variant-001',
-        versionId: 'version-001',
-        working: true
+        identifier: 'site-001'
     },
     {
         aliases: 'marketing.example.com',
         archived: false,
-        categoryId: 'cat-mkt',
-        contentTypeId: 'ct-host',
-        default: false,
-        dotAsset: false,
-        fileAsset: false,
-        folder: '/',
-        form: false,
-        host: 'marketing.example.com',
-        hostThumbnail: null,
         hostname: 'marketing.example.com',
-        htmlpage: true,
-        identifier: 'site-002',
-        indexPolicyDependencies: '',
-        inode: 'inode-002',
-        keyValue: false,
-        languageId: 1,
-        languageVariable: false,
-        live: true,
-        locked: false,
-        lowIndexPriority: false,
-        modDate: 1711000000000,
-        modUser: 'editor',
-        name: 'Marketing Site',
-        new: false,
-        owner: 'marketing',
-        parent: false,
-        permissionId: 'perm-002',
-        permissionType: 'INDIVIDUAL',
-        persona: false,
-        sortOrder: 1,
-        structureInode: '',
-        systemHost: false,
-        tagStorage: 'SCHEMA',
-        title: 'Marketing Site',
-        titleImage: null,
-        type: 'host',
-        vanityUrl: true,
-        variantId: 'variant-002',
-        versionId: 'version-002',
-        working: true
+        identifier: 'site-002'
     },
     {
         aliases: '',
         archived: true,
-        categoryId: 'cat-archive',
-        contentTypeId: 'ct-host',
-        default: false,
-        dotAsset: false,
-        fileAsset: false,
-        folder: '/',
-        form: false,
-        host: 'archive.example.com',
-        hostThumbnail: null,
         hostname: 'archive.example.com',
-        htmlpage: false,
-        identifier: 'site-003',
-        indexPolicyDependencies: '',
-        inode: 'inode-003',
-        keyValue: false,
-        languageId: 1,
-        languageVariable: false,
-        live: false,
-        locked: false,
-        lowIndexPriority: true,
-        modDate: 1700000000000,
-        modUser: 'archiver',
-        name: 'Archived Site',
-        new: false,
-        owner: 'ops',
-        parent: false,
-        permissionId: 'perm-003',
-        permissionType: 'INDIVIDUAL',
-        persona: false,
-        sortOrder: 2,
-        structureInode: '',
-        systemHost: false,
-        tagStorage: 'SCHEMA',
-        title: 'Archived Site',
-        titleImage: null,
-        type: 'host',
-        vanityUrl: false,
-        variantId: 'variant-003',
-        versionId: 'version-003',
-        working: false
+        identifier: 'site-003'
     },
     {
         aliases: '',
         archived: false,
-        categoryId: '',
-        contentTypeId: '',
-        default: false,
-        dotAsset: false,
-        fileAsset: false,
-        folder: '/',
-        form: false,
-        host: 'SYSTEM_HOST',
-        hostThumbnail: null,
         hostname: 'SYSTEM_HOST',
-        htmlpage: false,
-        identifier: 'SYSTEM_HOST',
-        indexPolicyDependencies: '',
-        inode: 'SYSTEM_HOST',
-        keyValue: false,
-        languageId: 1,
-        languageVariable: false,
-        live: true,
-        locked: false,
-        lowIndexPriority: false,
-        modDate: 0,
-        modUser: '',
-        name: 'System Host',
-        new: false,
-        owner: '',
-        parent: false,
-        permissionId: '',
-        permissionType: 'INDIVIDUAL',
-        persona: false,
-        sortOrder: 99,
-        structureInode: '',
-        systemHost: true,
-        tagStorage: 'SCHEMA',
-        title: 'System Host',
-        titleImage: null,
-        type: 'HOST',
-        vanityUrl: false,
-        variantId: '',
-        versionId: '',
-        working: true
+        identifier: 'SYSTEM_HOST'
     }
 ];
 
@@ -251,3 +103,33 @@ export const MOCK_BASE_TYPES: StructureTypeView[] = [
     { name: 'FORM', label: 'FORM', types: null },
     { name: 'FileAsset', label: 'FileAsset', types: null }
 ];
+
+/**
+ * The store's single-content-type signals, derived from a spec's own filters and answers the way
+ * the store derives them, for a component spec that mocks the store (#38089).
+ *
+ * @param filters The spec's filters signal.
+ * @param checks The spec's answers for each content type.
+ * @returns `$singleContentType` and `$singleContentTypeCheck`, to spread into the store mock.
+ */
+export function mockSingleContentTypeSignals(
+    filters: Signal<DotContentDriveFilters>,
+    checks: Signal<Record<string, DotContentTypeCheck>>
+) {
+    const $singleContentType = computed(() => {
+        const contentTypes = filters().contentType;
+
+        return Array.isArray(contentTypes) && contentTypes.length === 1
+            ? contentTypes[0]
+            : undefined;
+    });
+
+    return {
+        $singleContentType,
+        $singleContentTypeCheck: computed(() => {
+            const variable = $singleContentType();
+
+            return variable ? checks()[variable] : undefined;
+        })
+    };
+}

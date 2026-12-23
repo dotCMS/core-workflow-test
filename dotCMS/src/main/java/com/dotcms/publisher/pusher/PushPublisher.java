@@ -47,7 +47,6 @@ import com.dotcms.publishing.output.BundleOutput;
 import com.dotcms.publishing.output.TarGzipBundleOutput;
 import com.dotcms.repackage.org.apache.commons.httpclient.HttpStatus;
 import com.dotcms.rest.ResourceResponse;
-import com.dotcms.rest.RestClientBuilder;
 import com.dotcms.system.event.local.business.LocalSystemEventsAPI;
 import com.dotcms.system.event.local.type.pushpublish.AllPushPublishEndpointsFailureEvent;
 import com.dotcms.system.event.local.type.pushpublish.AllPushPublishEndpointsSuccessEvent;
@@ -175,8 +174,6 @@ public class PushPublisher extends Publisher {
 			//Updating audit table
 			currentStatusHistory = pubAuditAPI.getPublishAuditStatus(this.config.getId()).getStatusPojo();
 			Map<String, Map<String, EndpointDetail>> endpointsMap = currentStatusHistory.getEndpointsMap();
-			// If not empty, don't overwrite publish history already set via the PublisherQueueJob
-			boolean isHistoryEmpty = endpointsMap.isEmpty();
 			currentStatusHistory.setPublishStart(new Date());
 			PushPublishLogger.log(this.getClass(), "Status Update: Sending to all environments");
 			pubAuditAPI.updatePublishAuditStatus(this.config.getId(), PublishAuditStatus.Status.SENDING_TO_ENDPOINTS, currentStatusHistory);
@@ -201,9 +198,10 @@ public class PushPublisher extends Publisher {
 								endpoints.add(ep);
 							} else {
 								EndpointDetail epDetail = endpointsDetail.get(ep.getId());
-								// If re-trying a bundle or just re-attempting to install a bundle,
+								// An endpoint with no entry never received the bundle, so it is sent
+								// to. If re-trying a bundle or just re-attempting to install a bundle,
 								// send it only to those end-points whose status IS NOT success
-								if (DeliveryStrategy.ALL_ENDPOINTS.equals(this.config.getDeliveryStrategy())
+								if (null == epDetail || DeliveryStrategy.ALL_ENDPOINTS.equals(this.config.getDeliveryStrategy())
 										|| (DeliveryStrategy.FAILED_ENDPOINTS.equals(this.config.getDeliveryStrategy())
 										&& PublishAuditStatus.Status.SUCCESS.getCode() != epDetail.getStatus()
 										&& Status.SUCCESS_WITH_WARNINGS.getCode() != epDetail.getStatus()
@@ -306,7 +304,11 @@ public class PushPublisher extends Publisher {
 						ThreadContext.remove(ENDPOINT_NAME);
 						ThreadContext.remove(BUNDLE_ID);
 					}
-					if (isHistoryEmpty || failedEnvironment) {
+					// Record the result when this endpoint has no entry yet, when it failed, or when the
+					// entry is a failure from an earlier attempt that this run replaces. Any other
+					// existing entry is left alone so a result merged by the PublisherQueueJob is not
+					// overwritten (issue #34434).
+					if (failedEnvironment || !currentStatusHistory.hasEndpointWithoutFailure(environment.getId(), endpoint.getId())) {
 						currentStatusHistory.addOrUpdateEndpoint(environment.getId(), endpoint.getId(), detail);
 					}
 				}
@@ -581,13 +583,14 @@ public class PushPublisher extends Publisher {
 	}
 
 	/**
-	 * Returns an instance of the REST {@link Client} used to access Push Publishing end-points and
-	 * retrieve their information.
+	 * Returns an instance of the REST {@link Client} used to send bundles to Push Publishing
+	 * end-points. Built by {@link PushPublishClientFactory}, so connection attempts are bounded by
+	 * the configured connect timeout instead of waiting for the operating system to give up.
 	 *
 	 * @return The REST {@link Client}.
 	 */
 	private Client getRestClient() {
-		return RestClientBuilder.newClient();
+		return PushPublishClientFactory.newClient();
 	}
 
 	/**

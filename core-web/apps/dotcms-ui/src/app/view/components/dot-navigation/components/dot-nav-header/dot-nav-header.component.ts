@@ -1,15 +1,17 @@
-import { Component, input, inject, output } from '@angular/core';
+import { Component, input, inject, output, ChangeDetectionStrategy } from '@angular/core';
 import { toSignal } from '@angular/core/rxjs-interop';
 
 import { ButtonModule } from 'primeng/button';
 
-import { DotNavLogoService } from '../../../../../api/services/dot-nav-logo/dot-nav-logo.service';
+import { DotNavLogoService } from '@dotcms/data-access';
+import { DotMessagePipe } from '@dotcms/ui';
 
 @Component({
     selector: 'dot-nav-header',
     styleUrls: ['./dot-nav-header.component.scss'],
     templateUrl: 'dot-nav-header.component.html',
-    imports: [ButtonModule]
+    changeDetection: ChangeDetectionStrategy.Eager,
+    imports: [ButtonModule, DotMessagePipe]
 })
 export class DotNavHeaderComponent {
     /**
