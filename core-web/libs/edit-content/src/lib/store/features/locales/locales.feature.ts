@@ -12,11 +12,10 @@ import { forkJoin, of, pipe } from 'rxjs';
 
 import { HttpErrorResponse } from '@angular/common/http';
 import { computed, effect, inject, untracked } from '@angular/core';
-import { Router } from '@angular/router';
 
 import { DialogService } from 'primeng/dynamicdialog';
 
-import { filter, map, switchMap, take } from 'rxjs/operators';
+import { filter, map, switchMap, take, tap } from 'rxjs/operators';
 
 import {
     DotContentletService,
@@ -25,37 +24,37 @@ import {
     DotMessageService,
     DotWorkflowsActionsService
 } from '@dotcms/data-access';
-import {
-    ComponentStatus,
-    DotCMSContentlet,
-    DotContentletDepth,
-    DotContentletDepths,
-    DotLanguage
-} from '@dotcms/dotcms-models';
+import { ComponentStatus, DotCMSContentlet, DotLanguage } from '@dotcms/dotcms-models';
 import {
     BINARY_OPTION,
     BinaryOptionDialogData,
     DotBinaryOptionSelectorComponent
 } from '@dotcms/ui';
 
+import { DotContentletState } from '../../../models/dot-edit-content.model';
 import { DotEditContentService } from '../../../services/dot-edit-content.service';
+import { EDIT_CONTENT_HOST } from '../../../services/host/edit-content-host.model';
 import {
     prepareContentletForCopy,
     sortLocalesTranslatedFirst
 } from '../../../utils/functions.util';
-import { parseCurrentActions, parseWorkflows } from '../../../utils/workflows.utils';
+import {
+    getRememberedWorkflowScheme,
+    parseCurrentActions,
+    parseWorkflowsWithDefault
+} from '../../../utils/workflows.utils';
 import { EditContentState } from '../../edit-content.store';
+
+/**
+ * Editor states with no saved version in the language on screen: new content, or a new translation
+ * copied from another language. The URL keeps naming that language as pending.
+ */
+const UNSAVED_CONTENT_STATES: readonly DotContentletState[] = ['new', 'copy'];
 
 export function withLocales() {
     return signalStoreFeature(
         {
-            state: type<EditContentState>(),
-            methods: type<{
-                initializeExistingContent: (params: {
-                    inode: string;
-                    depth: DotContentletDepth;
-                }) => void;
-            }>()
+            state: type<EditContentState>()
         },
         withComputed((store) => ({
             /**
@@ -79,7 +78,7 @@ export function withLocales() {
                 dotHttpErrorManagerService = inject(DotHttpErrorManagerService),
                 dotMessageService = inject(DotMessageService),
                 dialogService = inject(DialogService),
-                router = inject(Router),
+                host = inject(EDIT_CONTENT_HOST),
                 workflowActionService = inject(DotWorkflowsActionsService)
             ) => ({
                 /**
@@ -91,7 +90,7 @@ export function withLocales() {
                     pipe(
                         switchMap((contentlet) => {
                             patchState(store, {
-                                localesStatus: { status: ComponentStatus.LOADING, error: '' }
+                                localesStatus: { status: ComponentStatus.LOADING, error: null }
                             });
 
                             return forkJoin({
@@ -110,7 +109,7 @@ export function withLocales() {
                                             currentIdentifier: contentlet?.identifier,
                                             localesStatus: {
                                                 status: ComponentStatus.LOADED,
-                                                error: ''
+                                                error: null
                                             }
                                         });
                                     },
@@ -138,7 +137,7 @@ export function withLocales() {
                     pipe(
                         switchMap(() => {
                             patchState(store, {
-                                localesStatus: { status: ComponentStatus.LOADING, error: '' }
+                                localesStatus: { status: ComponentStatus.LOADING, error: null }
                             });
 
                             return dotLanguagesService.get().pipe(
@@ -148,14 +147,21 @@ export function withLocales() {
                                         const defaultLocale = locales.find(
                                             (locale) => locale.defaultLanguage
                                         );
+                                        // An opener may ask the new content to start in another
+                                        // language (#37759); a language the system does not know
+                                        // falls back to the default.
+                                        const { languageId } = host.resolveIdentity();
+                                        const startingLocale =
+                                            locales.find((locale) => locale.id === languageId) ??
+                                            defaultLocale;
 
                                         patchState(store, {
                                             locales,
                                             systemDefaultLocale: defaultLocale,
-                                            currentLocale: defaultLocale,
+                                            currentLocale: startingLocale,
                                             localesStatus: {
                                                 status: ComponentStatus.LOADED,
-                                                error: ''
+                                                error: null
                                             }
                                         });
                                     },
@@ -175,26 +181,17 @@ export function withLocales() {
                 ),
 
                 /**
-                 * Clears the pending locale and proceeds with the switch.
-                 * Called by the layout after the user confirms discarding unsaved changes.
-                 */
-                confirmPendingLocaleSwitch: () => {
-                    const inode = store.pendingLocaleInode();
-                    if (!inode) return;
-                    patchState(store, { pendingLocaleInode: null });
-                    store.initializeExistingContent({ inode, depth: DotContentletDepths.TWO });
-                },
-
-                /**
-                 * Clears the pending locale without switching.
-                 * Called by the layout when the user chooses to keep editing.
-                 */
-                cancelPendingLocaleSwitch: () => {
-                    patchState(store, { pendingLocaleInode: null });
-                },
-
-                /**
-                 * Switches the locale and updates the state accordingly.
+                 * Switches the editor to another language of the content.
+                 *
+                 * A language the content has is loaded by the host (`reloadContent`), which also
+                 * names it in the URL. A language the content lacks asks the author whether to copy
+                 * the current version or start from scratch; on confirm the form becomes the new,
+                 * unsaved translation and the host names its language in the URL right away
+                 * (`reportUrlLanguage`, pending). Dismissing the dialog keeps what is on screen and
+                 * points the URL back at its language, which matters when the dialog was offered for
+                 * a language the URL named (a refresh or a shared link). That language is still
+                 * pending when it has no saved version yet: new content, or a new translation
+                 * (#38655).
                  *
                  * @param {DotLanguage} locale - The locale to switch to.
                  */
@@ -203,7 +200,7 @@ export function withLocales() {
                         switchMap((locale: DotLanguage) => {
                             /**
                              * Checks if the locale is translated. If it is, retrieves the content
-                             * by its identifier and locale id and navigates to the content page by inode.
+                             * by its identifier and locale id and reloads the editor for that inode.
                              */
                             if (locale.translated) {
                                 return dotEditContentService
@@ -216,22 +213,13 @@ export function withLocales() {
                                             next: (contentlet) => {
                                                 patchState(store, { isManualTranslation: false });
 
-                                                if (store.isDialogMode()) {
-                                                    // Signal the layout to handle the dirty-content
-                                                    // check before reloading. The layout watches
-                                                    // pendingLocaleInode and calls confirm/cancel.
-                                                    patchState(store, {
-                                                        pendingLocaleInode: contentlet.inode
-                                                    });
-                                                } else {
-                                                    router.navigate(
-                                                        ['/content', contentlet.inode],
-                                                        {
-                                                            replaceUrl: true,
-                                                            queryParamsHandling: 'preserve'
-                                                        }
-                                                    );
-                                                }
+                                                // The host reloads the editor: a route change in
+                                                // full-screen (guard handles the dirty check) or an
+                                                // in-place reload in the dialog (layout handles it).
+                                                host.reloadContent(
+                                                    contentlet.inode,
+                                                    contentlet.languageId
+                                                );
                                             },
                                             error: (error: HttpErrorResponse) => {
                                                 dotHttpErrorManagerService.handle(error);
@@ -296,6 +284,19 @@ export function withLocales() {
                                 ref.onClose
                                     .pipe(
                                         take(1),
+                                        // Dismissed: the editor stays on what it shows, so the URL
+                                        // names that language again, still pending when it has no
+                                        // saved version (new content, or a new translation).
+                                        tap((value) => {
+                                            if (!value) {
+                                                host.reportUrlLanguage?.(
+                                                    currentLocale.id,
+                                                    UNSAVED_CONTENT_STATES.includes(
+                                                        store.initialContentletState()
+                                                    )
+                                                );
+                                            }
+                                        }),
                                         filter((value) => value),
                                         switchMap((copyType) => {
                                             return workflowActionService
@@ -304,16 +305,25 @@ export function withLocales() {
                                         })
                                     )
                                     .subscribe(({ copyType, schemes }) => {
-                                        // Convert the schemes to an object with the schemeId as the key
-                                        const parsedSchemes = parseWorkflows(schemes);
-                                        const schemeIds = Object.keys(parsedSchemes);
-                                        // If we have only one scheme, we set it as the default one
-                                        const defaultSchemeId =
-                                            schemeIds.length === 1 ? schemeIds[0] : null;
-                                        // Parse the actions as an object with the schemeId as the key
-                                        const parsedCurrentActions = parseCurrentActions(
-                                            parsedSchemes[defaultSchemeId]?.actions || []
+                                        const contentTypeId = store.contentType()?.id;
+                                        const {
+                                            schemes: parsedSchemes,
+                                            defaultSchemeId,
+                                            defaultScheme
+                                        } = parseWorkflowsWithDefault(
+                                            schemes,
+                                            contentTypeId
+                                                ? getRememberedWorkflowScheme(contentTypeId)
+                                                : null
                                         );
+                                        const parsedCurrentActions = parseCurrentActions(
+                                            defaultScheme?.actions ?? []
+                                        );
+                                        // Remember the version we came from: the new translation has
+                                        // no inode yet, so related-content navigation uses this as
+                                        // the trail origin (see openRelated in the relationship field).
+                                        const translationSourceInode =
+                                            store.contentlet()?.inode ?? null;
                                         patchState(store, {
                                             currentLocale: locale,
                                             schemes: parsedSchemes,
@@ -325,7 +335,9 @@ export function withLocales() {
                                             initialContentletState: 'copy',
                                             isManualTranslation: copyType === 'manual',
                                             error: null,
-                                            formValues: null,
+                                            // A new translation starts on the first tab (#38858).
+                                            activeTab: 0,
+                                            translationSourceInode,
                                             contentlet:
                                                 copyType === 'populate'
                                                     ? prepareContentletForCopy(
@@ -334,6 +346,10 @@ export function withLocales() {
                                                       )
                                                     : null
                                         });
+
+                                        // The URL names the new translation's language now, not on
+                                        // its first save, so a refresh reopens it.
+                                        host.reportUrlLanguage?.(locale.id, true);
                                     });
 
                                 return of(null);

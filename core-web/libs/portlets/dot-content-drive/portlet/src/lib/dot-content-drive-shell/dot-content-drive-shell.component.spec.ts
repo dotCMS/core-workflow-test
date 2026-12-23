@@ -1,58 +1,110 @@
-import { beforeEach, describe, expect, it } from '@jest/globals';
-import { createComponentFactory, mockProvider, Spectator, SpyObject } from '@openng/spectator/jest';
-import { of, throwError } from 'rxjs';
+import {
+    byTestId,
+    createComponentFactory,
+    mockProvider,
+    Spectator,
+    SpyObject
+} from '@openng/spectator/vitest';
+import { MockComponent } from 'ng-mocks';
+import { NEVER, of, Subject, throwError } from 'rxjs';
+import { Mock, Mocked, beforeEach, describe, expect, it, vi } from 'vitest';
 
 import { Location } from '@angular/common';
-import { provideHttpClient } from '@angular/common/http';
-import { signal, WritableSignal } from '@angular/core';
+import { HttpErrorResponse, provideHttpClient } from '@angular/common/http';
+import { provideHttpClientTesting } from '@angular/common/http/testing';
+import { isSignal, Signal, signal, WritableSignal } from '@angular/core';
 import { By } from '@angular/platform-browser';
-import { ActivatedRoute, Router } from '@angular/router';
+import {
+    ActivatedRoute,
+    DefaultUrlSerializer,
+    Event as RouterEvent,
+    NavigationEnd,
+    Router
+} from '@angular/router';
 
 import { MessageService } from 'primeng/api';
 import { Dialog } from 'primeng/dialog';
+import { DialogService } from 'primeng/dynamicdialog';
+import { Popover } from 'primeng/popover';
+import { ZIndexUtils } from 'primeng/utils';
 
 import {
     AddToBundleService,
+    DOT_CONTENT_EDITOR,
+    DotAlertConfirmService,
+    DotContentChangeKind,
+    DotContentChangeService,
+    DotContentEditor,
     DotContentSearchService,
     DotContentTypeService,
     DotCurrentUserService,
+    DotFolderService,
     DotHttpErrorManagerService,
+    DotLanguagesService,
+    DotMessageService,
+    DotPropertiesService,
+    DotRouterService,
     DotSiteService,
+    DotFolderBulkDeleteRefusalKind,
     DotSystemConfigService,
+    DotUploadFileService,
     DotWorkflowActionsFireService,
     DotWorkflowEventHandlerService,
     DotWorkflowsActionsService,
-    DotRouterService,
-    DotLanguagesService,
-    DotFolderService,
-    DotUploadFileService,
-    DotLocalstorageService,
-    DotMessageService
+    PushPublishService,
+    DotWorkflowService
 } from '@dotcms/data-access';
 import { LoggerService, StringUtils } from '@dotcms/dotcms-js';
 import {
+    DotCMSBaseTypesContentTypes,
     DotCMSContentlet,
+    DotCMSContentTypeField,
     DotContentDriveFolder,
-    DotContentDriveItem
+    DotContentDriveItem,
+    DotContentDriveActionableFolder,
+    PERMISSIONS_TYPE
 } from '@dotcms/dotcms-models';
 import {
-    DotFolderListViewComponent,
+    DOT_EDIT_CONTENT_MODE,
+    DotEditContentOpenerService,
+    DotEditContentOpenOptions,
+    DotEditContentRequest,
+    DotPanelUrlStateService,
+    DotSourceEditorRequest
+} from '@dotcms/edit-content';
+import {
     DotFolderTreeNodeData,
     DotFolderTreeNodeItem,
     DotContentDriveMoveItems
 } from '@dotcms/portlets/content-drive/ui';
+import { DotUVEPaletteListTypes } from '@dotcms/portlets/dot-ema/ui';
 import { GlobalStore } from '@dotcms/store';
+import {
+    DotFolderListViewComponent,
+    DotUploadTypeSelectorComponent,
+    STATUS_TOAST_KEY,
+    DotJspIframeDialogComponent,
+    DotSidePanelConfig,
+    DotSidePanelRef,
+    DotSidePanelService
+} from '@dotcms/ui';
+import { DOT_SYSTEM_CONFIG_SERVICE_MOCK, mockLocales } from '@dotcms/utils-testing';
 
 import { DotContentDriveShellComponent } from './dot-content-drive-shell.component';
 
+import { DotContentDriveGridCardComponent } from '../components/dot-content-drive-grid-card/dot-content-drive-grid-card.component';
 import {
+    ACTION_CENTER_DIALOG_CONTENT_STYLE,
+    ACTION_CENTER_DIALOG_CLASS,
+    CONTENT_TYPE_SELECTOR_DIALOG_CLASS,
+    IMPORT_DIALOG_CLASS,
     DEFAULT_PAGE,
     DEFAULT_PAGINATION,
     DIALOG_TYPE,
-    HIDE_MESSAGE_BANNER_LOCALSTORAGE_KEY,
-    WARNING_MESSAGE_LIFE,
-    SUCCESS_MESSAGE_LIFE,
     ERROR_MESSAGE_LIFE,
+    SYSTEM_HOST,
+    SYSTEM_FOLDER_ID,
+    SYSTEM_HOST_PATH,
     MOVE_TO_FOLDER_WORKFLOW_ACTION_ID
 } from '../shared/constants';
 import {
@@ -64,145 +116,520 @@ import {
 } from '../shared/mocks';
 import {
     DotContentDriveDialog,
+    DotContentDriveActionExecution,
+    DotContentDriveActionExecutionResult,
+    DotContentDriveDialogDrillDown,
+    DotContentDriveFilters,
     DotContentDriveSortOrder,
     DotContentDriveStatus
 } from '../shared/models';
 import { DotContentDriveNavigationService } from '../shared/services';
+import { provideContentDriveFieldFilterHost } from '../store/content-drive-field-filter-host';
+import { provideContentDriveFilterFacade } from '../store/content-drive-filter-facade';
 import { DotContentDriveStore } from '../store/dot-content-drive.store';
+
+/**
+ * The side panels open through a fake `DotSidePanelService`, so their content is never rendered.
+ * The real loaders start an `import()` nothing here waits for, which can still be loading when the
+ * file ends and then fails the run; these hand over a stand-in instead. Each still returns a
+ * promise, which is how `sourcePanel()` tells the lazily loaded panel apart.
+ */
+vi.mock('@dotcms/edit-content', async () => {
+    class SidePanelContentStub {}
+
+    return {
+        ...(await vi.importActual<typeof import('@dotcms/edit-content')>('@dotcms/edit-content')),
+        loadDotEditContentSidePanel: () => Promise.resolve(SidePanelContentStub),
+        loadDotSourceEditorSidePanel: () => Promise.resolve(SidePanelContentStub)
+    };
+});
+
+// Backs the navigation service mock's readonly `$editPanelRequest`: the one request for either
+// editor (#38303). Typed (not cast) so tests get a compile-checked payload; reset in the shared
+// beforeEach for isolation.
+const editPanelRequestSignal: WritableSignal<DotEditContentRequest | null> = signal(null);
+/**
+ * The address bar, as the Location double below keeps it: the last URL written, as the browser
+ * does. Reset per test.
+ */
+let currentUrl = '';
+/** The router's events, which the shell follows to write its address after a navigation. */
+const routerEvents = new Subject<RouterEvent>();
+/** The panel params, which the opener and `DotPanelUrlStateService` own, never the shell (#38303). */
+const PANEL_PARAM_KEYS = ['editContent', 'editContentLang', 'createContent', 'editCode'];
+// Backs the mock's `$forceLegacyEditor`: "switch to the old editor" forces the legacy editor, and the
+// panel reopens in it (#38303).
+const forceLegacyEditorSignal = signal(false);
+/**
+ * The Edit Permissions dialog the shell opens through `DialogService` (#37759, FR-030). `onClose`
+ * is a subject so a test can close it the way PrimeNG does.
+ */
+let permissionsDialogClose$ = new Subject<unknown>();
+const permissionsDialogRef = {
+    get onClose() {
+        return permissionsDialogClose$.asObservable();
+    },
+    close: vi.fn(() => permissionsDialogClose$.next(undefined))
+};
+const dialogServiceOpen = vi.fn(() => permissionsDialogRef);
+/** The dialogs open through the shell's `DialogService`, as PrimeNG keeps them. */
+const dialogRefMap = new Map<unknown, unknown>();
+
+// Backs the mock's `siteSwitchCount`: the store bumps it when the user switches site (#38089).
+const siteSwitchCountSignal: WritableSignal<number> = signal(0);
+// Backs the mock's `missingFolder`: the folder the server said does not exist (#38089, FR-008b).
+const missingFolderSignal: WritableSignal<{ path: string; count: number } | null> = signal(null);
+
+// Backs the mock's `sourceEditor`: the file the Edit Code panel shows.
+const sourceEditorSignal: WritableSignal<DotSourceEditorRequest | null> = signal(null);
+// Reset per test rather than re-created, so the store mock never captures a stale one.
+/** Nothing refused by default; the refusal tests set it. */
+const folderDeleteRefusalSignal: WritableSignal<DotFolderBulkDeleteRefusalKind | undefined> =
+    signal(undefined);
+/** Why a folder duplication never became a run, as the store holds it (#37062). */
+const folderDuplicateRefusalSignal: WritableSignal<string | undefined> = signal(undefined);
+// How many folders one duplicate or delete may carry; `null` is no ceiling advertised.
+const folderDuplicateMaxPathsSignal: WritableSignal<number | null> = signal(null);
+const folderDeleteMaxPathsSignal: WritableSignal<number | null> = signal(null);
+const canAddChildrenSignal: WritableSignal<boolean> = signal(true);
+// The site-level answer the drop guard falls back to at the root.
+const siteCanAddChildrenSignal: WritableSignal<boolean | undefined> = signal(undefined);
+const systemHostCanReadSignal = signal(true);
+const allSiteContentSelectedSignal = signal(false);
+// The listing on show (#37930). Module-level and reset per test, like the signals above.
+const viewTypeSignal: WritableSignal<'list' | 'card'> = signal('list');
+
+/** A side panel the shell opened, as the fake {@link DotSidePanelService} records it. */
+interface OpenedPanel {
+    component: unknown;
+    config: DotSidePanelConfig;
+    ref: { closed: Subject<void>; close: Mock; requestClose: Mock };
+}
+
+/** Stands in for the root side-panel outlet: records each panel opened, renders none. */
+const createSidePanelsFake = () => {
+    const opened: OpenedPanel[] = [];
+
+    return {
+        opened,
+        // Wide by default: no panel collapses the main navigation or the tree.
+        collapsesNavigation: vi.fn().mockReturnValue(false),
+        open: vi.fn((component: unknown, config: DotSidePanelConfig) => {
+            const closed = new Subject<void>();
+            const ref = {
+                closed,
+                close: vi.fn(() => {
+                    closed.next();
+                    closed.complete();
+                }),
+                requestClose: vi.fn()
+            };
+            opened.push({ component, config, ref });
+
+            return ref;
+        })
+    };
+};
+
+// Re-created before each test and read through a factory, so each test gets its own.
+let sidePanels: ReturnType<typeof createSidePanelsFake>;
+
+/** Content the shell opened through the opener, as the fake {@link DotEditContentOpenerService} records it. */
+interface OpenedContent {
+    request: DotEditContentRequest | Signal<DotEditContentRequest>;
+    options: DotEditContentOpenOptions;
+    ref: DotSidePanelRef;
+}
+
+/**
+ * Stands in for the opener: records each open and hands back a real panel ref, so `closed` and
+ * `isClosed` behave as the outlet's would. Like the real opener, it reports `closed` from the ref.
+ * `requestClose` is a spy that does nothing, as a guard holding the panel open would.
+ */
+const createOpenerFake = () => {
+    const opened: OpenedContent[] = [];
+
+    return {
+        opened,
+        open: vi.fn(
+            (
+                request: DotEditContentRequest | Signal<DotEditContentRequest>,
+                options: DotEditContentOpenOptions
+            ) => {
+                const ref = new DotSidePanelRef(() => undefined);
+                vi.spyOn(ref, 'requestClose').mockImplementation(() => undefined);
+                ref.closed.subscribe(() => options.closed?.());
+                opened.push({ request, options, ref });
+
+                return ref;
+            }
+        )
+    };
+};
+
+// Re-created before each test, like `sidePanels`.
+let opener: ReturnType<typeof createOpenerFake>;
+
+/** Reads a URL's query params the way the router does, whatever their encoding or order. */
+const paramsOf = (url: string): Record<string, string> =>
+    new DefaultUrlSerializer().parse(url).queryParams as Record<string, string>;
+
+/**
+ * Every URL the shell wrote, with `go` or `replaceState`, oldest first, and whether it pushed.
+ *
+ * @param location The Location double.
+ */
+const urlWrites = (location: SpyObject<Location>): { url: string; push: boolean }[] => {
+    const calls = (write: Mock, push: boolean) =>
+        write.mock.calls.map((call, index) => ({
+            url: call[0] as string,
+            push,
+            order: write.mock.invocationCallOrder[index]
+        }));
+
+    return [
+        ...calls(location.go as unknown as Mock, true),
+        ...calls(location.replaceState as unknown as Mock, false)
+    ]
+        .sort((a, b) => a.order - b.order)
+        .map(({ url, push }) => ({ url, push }));
+};
+
+/** The params of the last URL the shell wrote, with `go` or `replaceState`. */
+const lastWrittenParams = (location: SpyObject<Location>): Record<string, string> => {
+    const last = urlWrites(location).at(-1);
+
+    expect(last, 'the shell wrote the URL').toBeDefined();
+
+    return paramsOf(last?.url ?? '');
+};
 
 describe('DotContentDriveShellComponent', () => {
     let spectator: Spectator<DotContentDriveShellComponent>;
-    let store: jest.Mocked<InstanceType<typeof DotContentDriveStore>>;
-    let router: SpyObject<Router>;
+    let store: Mocked<InstanceType<typeof DotContentDriveStore>>;
     let location: SpyObject<Location>;
-    let localStorageService: SpyObject<DotLocalstorageService>;
     let messageService: SpyObject<MessageService>;
     let uploadService: SpyObject<DotUploadFileService>;
     let navigationService: SpyObject<DotContentDriveNavigationService>;
-    let filtersSignal: ReturnType<typeof signal>;
+    let filtersSignal: WritableSignal<DotContentDriveFilters>;
     let statusSignal: ReturnType<typeof signal<DotContentDriveStatus>>;
     // Reactive so the shell's syncDialogEffect reacts (mirrors the real SignalStore signal).
     let dialogSignal: WritableSignal<DotContentDriveDialog | undefined>;
+    let pageLeaveRequestSubject: Subject<void>;
+    let routerService: SpyObject<DotRouterService>;
+    let selectedItemsSignal: WritableSignal<DotContentDriveItem[]>;
+    // Header override published by a dialog body that has drilled into a sub-screen.
+    let dialogDrillDownSignal: WritableSignal<DotContentDriveDialogDrillDown | undefined>;
+    // Result of a finished workflow action, which the shell turns into a toast.
+    let actionExecutionResultSignal: WritableSignal<
+        DotContentDriveActionExecutionResult | undefined
+    >;
+    // Reactive so the shell's $extraColumns computed recomputes when the fields change.
+    let showInListFieldsSignal: WritableSignal<DotCMSContentTypeField[]>;
+
+    // The run the toolbar surface speaks for, driven from here so the shell's status-toast effect
+    // can be exercised. Only unmarked runs reach it; the store's own computed does that filtering.
+    const toolbarRunSignal = signal<DotContentDriveActionExecution | undefined>(undefined);
+    const toolbarRunCountSignal = signal(0);
 
     const createComponent = createComponentFactory({
         component: DotContentDriveShellComponent,
         providers: [
             GlobalStore,
             mockProvider(DotSiteService, {
-                getCurrentSite: jest.fn().mockReturnValue(of(MOCK_SITES[0]))
+                getCurrentSite: vi.fn().mockReturnValue(of(MOCK_SITES[0])),
+                // Names the site new content was saved to (#38089, FR-018).
+                getSiteById: vi.fn((siteId: string) =>
+                    of(MOCK_SITES.find((site) => site.identifier === siteId) ?? MOCK_SITES[0])
+                )
             }),
             mockProvider(DotContentSearchService, {
-                get: jest.fn().mockReturnValue(of(MOCK_SEARCH_RESPONSE))
+                get: vi.fn().mockReturnValue(of(MOCK_SEARCH_RESPONSE))
             }),
             mockProvider(ActivatedRoute, MOCK_ROUTE),
-            mockProvider(DotSystemConfigService),
+            mockProvider(Router, { events: routerEvents }),
+            mockProvider(DotSystemConfigService, DOT_SYSTEM_CONFIG_SERVICE_MOCK),
+            // The folder context menu confirms folder deletes through this.
+            mockProvider(DotAlertConfirmService, { confirm: vi.fn() }),
             mockProvider(DotContentTypeService, {
-                getAllContentTypes: jest.fn().mockReturnValue(of(MOCK_BASE_TYPES)),
-                getContentTypes: jest.fn().mockImplementation(() => of([]))
+                // The toolbar asks which base types the New menu offers as soon as it opens.
+                getAvailableBaseTypes: vi
+                    .fn()
+                    .mockReturnValue(of(['CONTENT', 'WIDGET', 'HTMLPAGE'])),
+                getAllContentTypes: vi.fn().mockReturnValue(of(MOCK_BASE_TYPES)),
+                getContentTypes: vi.fn().mockImplementation(() => of([]))
             }),
             mockProvider(DotLanguagesService, {
-                get: jest.fn().mockReturnValue(of())
+                get: vi.fn().mockReturnValue(of())
             }),
             mockProvider(DotFolderService, {
-                getFolders: jest.fn().mockReturnValue(of([]))
+                getFolders: vi.fn().mockReturnValue(of([])),
+                getFolderById: vi.fn().mockReturnValue(of({ path: '/news/' }))
             }),
             mockProvider(DotUploadFileService, {
-                uploadFileByBaseType: jest.fn().mockReturnValue(of({}))
+                uploadFileByBaseType: vi.fn().mockReturnValue(of({})),
+                uploadFilesByBaseType: vi.fn().mockReturnValue(
+                    of({
+                        kind: 'accepted',
+                        handle: { jobId: 'job-1', statusUrl: '/api/v1/jobs/job-1/status' }
+                    })
+                )
             }),
             provideHttpClient(),
+            // The panel is behind `@defer`; once it resolves, it mounts the real editor chain,
+            // which can make HTTP calls no test here mocks explicitly (e.g. languages). Without
+            // this, an unmocked call attempts a real network fetch and fails the test.
+            provideHttpClientTesting(),
+            // The store composes withFlags, which fetches feature flags on init; stub it.
+            mockProvider(DotPropertiesService, {
+                getFeatureFlags: vi.fn().mockReturnValue(of({}))
+            }),
             mockProvider(DotMessageService, {
-                get: jest.fn().mockImplementation((key: string) => key)
+                get: vi.fn().mockImplementation((key: string) => key)
             }),
             mockProvider(DotContentDriveNavigationService, {
-                editContent: jest.fn()
+                editContent: vi.fn(),
+                createContent: vi.fn(),
+                closeEditPanel: vi.fn(),
+                openEditByIdentifier: vi.fn(),
+                $editPanelRequest: editPanelRequestSignal,
+                $forceLegacyEditor: forceLegacyEditorSignal
             }),
+            // Edit Code registers its panel here; the Edit Content panel does so through the opener.
+            mockProvider(DotPanelUrlStateService, { register: vi.fn(), clear: vi.fn() }),
             LoggerService,
             StringUtils,
+            mockProvider(PushPublishService, {
+                // The store resolves this on init, and both the Action Center's Push Publish row and
+                // the folder context menu's Push Publish item gate on the result. An empty answer
+                // disables them, which is all the shell's own tests need.
+                getEnvironments: vi.fn().mockReturnValue(of([]))
+            }),
             mockProvider(AddToBundleService, {
-                getBundles: jest.fn().mockReturnValue(of([])),
-                addToBundle: jest.fn().mockReturnValue(of({}))
+                getBundles: vi.fn().mockReturnValue(of([])),
+                addToBundle: vi.fn().mockReturnValue(of({}))
             }),
             mockProvider(DotCurrentUserService, {
-                getCurrentUser: jest.fn().mockReturnValue(of({}))
+                getCurrentUser: vi.fn().mockReturnValue(of({}))
             }),
-            mockProvider(DotHttpErrorManagerService)
+            mockProvider(DotHttpErrorManagerService),
+            { provide: DotSidePanelService, useFactory: () => sidePanels },
+            { provide: DotEditContentOpenerService, useFactory: () => opener }
         ],
-        componentProviders: [DotContentDriveStore],
+        componentProviders: [
+            // The shell provides it for the store, which loads the workflow filter's schemes.
+            mockProvider(DotWorkflowService, { getSteps: vi.fn(() => of([])) }),
+            DotContentDriveStore,
+            mockProvider(DialogService, {
+                open: dialogServiceOpen,
+                dialogComponentRefMap: dialogRefMap
+            }),
+            provideContentDriveFilterFacade(),
+            // The toolbar renders for real here, "More" overflow included, so its own seam has to
+            // be provided the same way the shell provides it in production.
+            provideContentDriveFieldFilterHost()
+        ],
+        overrideComponents: [
+            [
+                DotContentDriveShellComponent,
+                {
+                    // The card has its own spec. Rendering real cards here pushed this file past
+                    // Node's heap limit.
+                    remove: { imports: [DotContentDriveGridCardComponent] },
+                    add: { imports: [MockComponent(DotContentDriveGridCardComponent)] }
+                }
+            ]
+        ],
         detectChanges: false
     });
 
     beforeEach(() => {
+        sidePanels = createSidePanelsFake();
+        opener = createOpenerFake();
+        canAddChildrenSignal.set(true);
+        siteCanAddChildrenSignal.set(undefined);
+        systemHostCanReadSignal.set(true);
+        allSiteContentSelectedSignal.set(false);
+        viewTypeSignal.set('list');
         filtersSignal = signal({});
         statusSignal = signal(DotContentDriveStatus.LOADING);
         dialogSignal = signal<DotContentDriveDialog | undefined>(undefined);
+        selectedItemsSignal = signal<DotContentDriveItem[]>([]);
+        pageLeaveRequestSubject = new Subject<void>();
+        dialogDrillDownSignal = signal<DotContentDriveDialogDrillDown | undefined>(undefined);
+        folderDeleteRefusalSignal.set(undefined);
+        folderDuplicateRefusalSignal.set(undefined);
+        folderDuplicateMaxPathsSignal.set(null);
+        folderDeleteMaxPathsSignal.set(null);
+        actionExecutionResultSignal = signal<DotContentDriveActionExecutionResult | undefined>(
+            undefined
+        );
+        showInListFieldsSignal = signal<DotCMSContentTypeField[]>([]);
+        editPanelRequestSignal.set(null);
+        currentUrl = '';
+        forceLegacyEditorSignal.set(false);
+        sourceEditorSignal.set(null);
+        permissionsDialogClose$ = new Subject<unknown>();
+        dialogServiceOpen.mockClear();
+        permissionsDialogRef.close.mockClear();
+        dialogRefMap.clear();
+        siteSwitchCountSignal.set(0);
+        missingFolderSignal.set(null);
+
+        const currentSiteMock = vi.fn().mockReturnValue(MOCK_SITES[0]);
+        const systemHostSelectedMock = vi.fn().mockReturnValue(false);
 
         spectator = createComponent({
             providers: [
                 mockProvider(DotContentDriveStore, {
-                    initContentDrive: jest.fn(),
-                    currentSite: jest.fn().mockReturnValue(MOCK_SITES[0]),
+                    initContentDrive: vi.fn(),
+                    folderDeleteRefusal: folderDeleteRefusalSignal,
+                    clearFolderDeleteRefusal: vi.fn(),
+                    folderDuplicateRefusal: folderDuplicateRefusalSignal,
+                    folderDuplicateMaxPaths: folderDuplicateMaxPathsSignal,
+                    folderDeleteMaxPaths: folderDeleteMaxPathsSignal,
+                    clearFolderDuplicateRefusal: vi.fn(),
+                    // No advertised ceiling by default, which is the case that leaves the refusing
+                    // to the server. The gate's own tests set one.
+                    uploadCeilings: vi.fn().mockReturnValue(null),
+                    // Read by the toolbar (rendered for real here) and the drop zone: both gate
+                    // their creation affordances on it.
+                    $canAddChildren: canAddChildrenSignal,
+                    // Read by the folder menu the shell renders, to gate Duplicate.
+                    $canDuplicateHere: canAddChildrenSignal,
+                    siteCanAddChildren: siteCanAddChildrenSignal,
+                    // The sidebar this shell renders reads it to decide whether to offer the
+                    // System Host entry at all.
+                    systemHostCanRead: systemHostCanReadSignal,
+                    currentSite: currentSiteMock,
                     // Tree collapsed at start to render the toggle button on toolbar
-                    isTreeExpanded: jest.fn().mockReturnValue(false),
-                    removeFilter: jest.fn(),
-                    getFilterValue: jest.fn(),
-                    $request: jest.fn(),
-                    items: jest.fn().mockReturnValue(MOCK_ITEMS),
-                    pagination: jest.fn().mockReturnValue(DEFAULT_PAGINATION),
-                    setIsTreeExpanded: jest.fn(),
-                    path: jest.fn().mockReturnValue('/test/path'),
+                    isTreeExpanded: vi.fn().mockReturnValue(false),
+                    removeFilter: vi.fn(),
+                    getFilterValue: vi.fn((key: string) => filtersSignal()[key]),
+                    $request: vi.fn(),
+                    items: vi.fn().mockReturnValue(MOCK_ITEMS),
+                    pagination: vi.fn().mockReturnValue(DEFAULT_PAGINATION),
+                    setIsTreeExpanded: vi.fn(),
+                    isTreeVisuallyExpanded: vi.fn().mockReturnValue(false),
+                    isTreeForceCollapsed: vi.fn().mockReturnValue(false),
+                    setTreeForceCollapsed: vi.fn(),
+                    path: vi.fn().mockReturnValue('/test/path'),
                     filters: filtersSignal,
+                    clearFilters: vi.fn(),
                     status: statusSignal,
-                    sort: jest
+                    sort: vi
                         .fn()
                         .mockReturnValue({ field: 'modDate', order: DotContentDriveSortOrder.ASC }),
-                    pages: jest.fn().mockReturnValue([DEFAULT_PAGE]),
-                    setItems: jest.fn(),
-                    setStatus: jest.fn(),
-                    setPagination: jest.fn(),
-                    setSort: jest.fn(),
-                    selectedItems: jest.fn().mockReturnValue([]),
-                    setSelectedItems: jest.fn(),
-                    patchFilters: jest.fn(),
-                    contextMenu: jest.fn().mockReturnValue(null),
+                    pages: vi.fn().mockReturnValue([DEFAULT_PAGE]),
+                    setItems: vi.fn(),
+                    setStatus: vi.fn(),
+                    startExternalRun: vi.fn().mockReturnValue('run-1'),
+                    trackUploadJob: vi.fn(),
+                    activeRunCount: signal(0),
+                    toolbarRun: toolbarRunSignal,
+                    toolbarRunCount: toolbarRunCountSignal,
+                    // The Action Center and the toolbar lock only on runs that are not
+                    // backgrounded, and both render inside the shell.
+                    blockingRunCount: signal(0),
+                    toolbarBlockingRunCount: toolbarRunCountSignal,
+                    busyRows: signal<string[]>([]),
+                    allBusyRows: signal<string[]>([]),
+                    endExternalRun: vi.fn(),
+                    setPagination: vi.fn(),
+                    setSort: vi.fn(),
+                    selectedItems: selectedItemsSignal,
+                    setSelectedItems: vi.fn(),
+                    // Read by the Action Center, which the shell renders for real inside the dialog.
+                    currentUserIsAdmin: vi.fn().mockReturnValue(false),
+                    // Resolved on portlet init; `false` disables Push Publish everywhere it
+                    // is gated, which is all the shell's own tests need.
+                    hasPushPublishEnvironments: vi.fn().mockReturnValue(false),
+                    patchFilters: vi.fn(),
+                    contextMenu: vi.fn().mockReturnValue(null),
                     dialog: dialogSignal,
-                    setDialog: jest.fn(),
-                    loadFolders: jest.fn(),
-                    loadChildFolders: jest.fn(),
-                    updateFolders: jest.fn(),
-                    folders: jest.fn(),
-                    selectedNode: jest.fn(),
-                    setSelectedNode: jest.fn(),
-                    sidebarLoading: jest.fn(),
-                    closeDialog: jest.fn(),
-                    patchContextMenu: jest.fn(),
-                    resetContextMenu: jest.fn(),
-                    setDragItems: jest.fn(),
-                    cleanDragItems: jest.fn(),
-                    dragItems: jest.fn().mockReturnValue({ folders: [], contentlets: [] }),
-                    loadItems: jest.fn(),
-                    setPath: jest.fn(),
-                    setShowAddToBundle: jest.fn(),
-                    userSearchableFields: jest.fn().mockReturnValue([]),
-                    userSearchableActive: jest.fn().mockReturnValue([]),
-                    setUserSearchableFields: jest.fn(),
-                    addUserSearchableField: jest.fn(),
-                    clearUserSearchableFilters: jest.fn()
+                    dialogDrillDown: dialogDrillDownSignal,
+                    // Read by the toolbar, which the shell renders for real.
+                    actionExecution: signal(undefined),
+                    // Read by the Locale chip inside that toolbar: the store resolves the languages
+                    // once and seeds the environment default into the `languageId` filter.
+                    languages: signal(mockLocales),
+                    defaultLanguageId: vi.fn().mockReturnValue(1),
+                    actionExecutionResult: actionExecutionResultSignal,
+                    clearActionExecutionResult: vi.fn(),
+                    setDialog: vi.fn(),
+                    setDialogDrillDown: vi.fn(),
+                    clearDialogDrillDown: vi.fn(),
+                    loadFolders: vi.fn(),
+                    loadChildFolders: vi.fn(),
+                    updateFolders: vi.fn(),
+                    folders: vi.fn(),
+                    selectedNode: vi.fn(),
+                    setSelectedNode: vi.fn(),
+                    // The shell renders the sidebar, which asks the store which entry is selected.
+                    $allSiteContentSelected: allSiteContentSelectedSignal,
+                    $systemHostSelected: systemHostSelectedMock,
+                    // Mirrors the store's own computed rather than hardcoding an answer, so these
+                    // tests keep driving the destination through the signals they already control:
+                    // System Host when that is selected, the current site otherwise.
+                    $newContentHostId: vi.fn(() =>
+                        systemHostSelectedMock() ? 'SYSTEM_HOST' : currentSiteMock()?.identifier
+                    ),
+                    selectAllSiteContent: vi.fn(),
+                    selectSystemHost: vi.fn(),
+                    sidebarLoading: vi.fn(),
+                    closeDialog: vi.fn(),
+                    sourceEditor: sourceEditorSignal,
+                    closeSourceEditor: vi.fn(),
+                    patchContextMenu: vi.fn(),
+                    resetContextMenu: vi.fn(),
+                    setDragItems: vi.fn(),
+                    cleanDragItems: vi.fn(),
+                    dragItems: vi.fn().mockReturnValue({ folders: [], contentlets: [] }),
+                    loadItems: vi.fn(),
+                    reloadContentDrive: vi.fn(),
+                    updateItemLock: vi.fn(),
+                    setPath: vi.fn(),
+                    setShowAddToBundle: vi.fn(),
+                    userSearchableFields: vi.fn().mockReturnValue([]),
+                    userSearchableActive: vi.fn().mockReturnValue([]),
+                    showInListFields: showInListFieldsSignal,
+                    setUserSearchableFields: vi.fn(),
+                    setShowInListFields: vi.fn(),
+                    addUserSearchableField: vi.fn(),
+                    clearUserSearchableFilters: vi.fn(),
+                    viewType: viewTypeSignal,
+                    setViewType: vi.fn(),
+                    siteSwitchCount: siteSwitchCountSignal,
+                    missingFolder: missingFolderSignal,
+                    contentTypeChecks: signal({}),
+                    workflowSchemes: signal([]),
+                    workflowSchemesStatus: signal('loaded')
                 }),
-                mockProvider(Router, {
-                    createUrlTree: jest.fn(
-                        (_commands: unknown[], opts: { queryParams?: Record<string, string> }) => ({
-                            toString: () =>
-                                '?' + new URLSearchParams(opts?.queryParams ?? {}).toString()
-                        })
-                    )
-                }),
+                // Keeps the URL the last write left, as the browser does, so a write that keeps
+                // params the shell does not own can be told from one that drops them.
                 mockProvider(Location, {
-                    go: jest.fn()
+                    go: vi.fn((url: string) => (currentUrl = url)),
+                    replaceState: vi.fn((url: string) => (currentUrl = url)),
+                    path: vi.fn(() => currentUrl),
+                    // Return a real subscription so the shell's popstate listener can be captured
+                    // and torn down without throwing on destroy.
+                    subscribe: vi.fn().mockReturnValue({ unsubscribe: vi.fn() })
                 }),
                 mockProvider(DotContentTypeService, {
-                    getAllContentTypes: jest.fn().mockReturnValue(of(MOCK_BASE_TYPES)),
-                    getContentTypes: jest.fn().mockReturnValue(of(MOCK_BASE_TYPES)),
-                    getContentTypesWithPagination: jest.fn().mockReturnValue(
+                    // The toolbar asks which base types the New menu offers as soon as it opens.
+                    getAvailableBaseTypes: vi
+                        .fn()
+                        .mockReturnValue(of(['CONTENT', 'WIDGET', 'HTMLPAGE'])),
+                    getAllContentTypes: vi.fn().mockReturnValue(of(MOCK_BASE_TYPES)),
+                    getContentTypes: vi.fn().mockReturnValue(of(MOCK_BASE_TYPES)),
+                    // The Import dialog's content type picker loads its first page on open.
+                    getWritableContentTypes: vi.fn().mockReturnValue(
+                        of({
+                            contentTypes: [],
+                            pagination: { currentPage: 1, perPage: 40, totalEntries: 0 }
+                        })
+                    ),
+                    getContentTypesWithPagination: vi.fn().mockReturnValue(
                         of({
                             contentTypes: MOCK_BASE_TYPES,
                             pagination: {
@@ -213,9 +640,13 @@ describe('DotContentDriveShellComponent', () => {
                         })
                     )
                 }),
-                mockProvider(DotWorkflowsActionsService),
+                // The Action Center child looks up bulk actions on init, which happens as soon as a
+                // selection is present in these tests.
+                mockProvider(DotWorkflowsActionsService, {
+                    getBulkActions: vi.fn().mockReturnValue(of({ schemes: [] }))
+                }),
                 mockProvider(DotWorkflowActionsFireService, {
-                    bulkFire: jest
+                    bulkFire: vi
                         .fn()
                         .mockReturnValue(of({ successCount: 1, skippedCount: 0, fails: [] }))
                 }),
@@ -224,24 +655,252 @@ describe('DotContentDriveShellComponent', () => {
                     messageObserver: of({}),
                     clearObserver: of({})
                 }),
-                mockProvider(DotRouterService, { goToEditPage: jest.fn() }),
-                mockProvider(DotLocalstorageService, {
-                    getItem: jest.fn().mockReturnValue(undefined),
-                    setItem: jest.fn()
+                mockProvider(DotRouterService, {
+                    goToEditPage: vi.fn(),
+                    forbidRouteDeactivation: vi.fn(),
+                    allowRouteDeactivation: vi.fn(),
+                    pageLeaveRequest$: pageLeaveRequestSubject
                 })
             ]
         });
         store = spectator.inject(DotContentDriveStore, true);
-        router = spectator.inject(Router);
         location = spectator.inject(Location);
-        localStorageService = spectator.inject(DotLocalstorageService);
         messageService = spectator.inject(MessageService);
+
+        // Module-level, so whatever the last test left here is what the next one starts with. The
+        // shell raises the status toast off these, which made an unrelated test see a message it
+        // never asked for.
+        toolbarRunSignal.set(undefined);
+        toolbarRunCountSignal.set(0);
         uploadService = spectator.inject(DotUploadFileService);
+        routerService = spectator.inject(DotRouterService);
         navigationService = spectator.inject(DotContentDriveNavigationService);
     });
 
     afterEach(() => {
-        jest.clearAllMocks();
+        vi.clearAllMocks();
+    });
+
+    // US5 and US6 (issue #32591). Both claims are made in one batch, so the shell holds a single
+    // withdrawal rather than one per combination.
+    describe('keyboard shortcuts', () => {
+        const press = (init: KeyboardEventInit): KeyboardEvent => {
+            const event = new KeyboardEvent('keydown', {
+                bubbles: true,
+                cancelable: true,
+                ...init
+            });
+            document.dispatchEvent(event);
+
+            return event;
+        };
+
+        const pressEscape = () => press({ key: 'Escape' });
+        const pressModB = () => press({ key: 'b', metaKey: true });
+
+        beforeEach(() => {
+            // `ZIndexUtils` is a module-level singleton shared by the whole file, and a dialog torn
+            // down by an earlier test leaves its entry behind: this suite reads 1102 with nothing
+            // visible. Pinned to an empty stack so each test states its own overlay state.
+            vi.spyOn(ZIndexUtils, 'getCurrent').mockReturnValue(0);
+            spectator.detectChanges();
+        });
+
+        afterEach(() => vi.restoreAllMocks());
+
+        describe('Escape', () => {
+            it('should clear the selection and leave the filters alone', () => {
+                selectedItemsSignal.set([MOCK_ITEMS[0], MOCK_ITEMS[1]]);
+                filtersSignal.set({ contentType: 'Blog' });
+                spectator.detectChanges();
+
+                pressEscape();
+
+                expect(store.setSelectedItems).toHaveBeenCalledWith([]);
+                expect(store.clearFilters).not.toHaveBeenCalled();
+            });
+
+            // Escape clears the selection and nothing else. It is a high-frequency "back out" key,
+            // and an active filter set is expensive to rebuild by hand, so a stray press must not be
+            // able to destroy one. Clearing filters stays on the toolbar's "Clear all" control, which
+            // is visible, labelled, and only offered when there is something to clear.
+            it('should never clear filters, even with an active filter and no selection', () => {
+                filtersSignal.set({ contentType: 'Blog' });
+                spectator.detectChanges();
+
+                pressEscape();
+
+                expect(store.clearFilters).not.toHaveBeenCalled();
+                expect(store.setSelectedItems).not.toHaveBeenCalled();
+            });
+
+            it('should do nothing with neither a selection nor an active filter', () => {
+                pressEscape();
+
+                expect(store.clearFilters).not.toHaveBeenCalled();
+                expect(store.setSelectedItems).not.toHaveBeenCalled();
+            });
+
+            it('should leave the browser default alone when it has nothing to do', () => {
+                const event = pressEscape();
+
+                expect(event.defaultPrevented).toBe(false);
+            });
+
+            // Declining rather than swallowing matters here: with a filter set but no selection there
+            // is nothing for the shell to do, so the key has to stay available to whatever else may
+            // claim it.
+            it('should leave the browser default alone when only a filter is active', () => {
+                filtersSignal.set({ contentType: 'Blog' });
+                spectator.detectChanges();
+
+                const event = pressEscape();
+
+                expect(event.defaultPrevented).toBe(false);
+            });
+
+            // Review finding: the shell's own p-dialogs close through PrimeNG's separate document
+            // listener, which never consults `defaultPrevented`. Without declining here, Escape to
+            // dismiss a dialog would also wipe the filters or the selection it was operating on.
+            it('should do nothing while an overlay is above the listing', () => {
+                vi.spyOn(ZIndexUtils, 'getCurrent').mockReturnValue(1101);
+                selectedItemsSignal.set([MOCK_ITEMS[0]]);
+                filtersSignal.set({ contentType: 'Blog' });
+                spectator.detectChanges();
+
+                pressEscape();
+
+                expect(store.setSelectedItems).not.toHaveBeenCalled();
+                expect(store.clearFilters).not.toHaveBeenCalled();
+            });
+
+            // Deliberately not asserting `defaultPrevented` here. With a dialog open PrimeNG's own
+            // Escape handler runs and prevents the default itself, which is the outcome we want but
+            // makes the flag unable to tell "the shell declined" from "the shell swallowed it". What
+            // matters is that the shell does not act, which the test above covers; that declining
+            // falls through to the next claimant is covered in the registry's own spec.
+            it('should resume clearing once the overlay closes', () => {
+                const stack = vi.spyOn(ZIndexUtils, 'getCurrent').mockReturnValue(1101);
+                selectedItemsSignal.set([MOCK_ITEMS[0]]);
+                spectator.detectChanges();
+
+                pressEscape();
+
+                stack.mockReturnValue(0);
+                pressEscape();
+
+                expect(store.setSelectedItems).toHaveBeenCalledWith([]);
+            });
+
+            it('should not change the browsed folder', () => {
+                filtersSignal.set({ contentType: 'Blog' });
+                spectator.detectChanges();
+
+                pressEscape();
+
+                expect(store.setPath).not.toHaveBeenCalled();
+            });
+        });
+
+        describe('tree toggle', () => {
+            it('should expand a collapsed tree', () => {
+                store.isTreeExpanded.mockReturnValue(false);
+
+                pressModB();
+
+                expect(store.setIsTreeExpanded).toHaveBeenCalledWith(true);
+            });
+
+            it('should collapse an expanded tree', () => {
+                store.isTreeExpanded.mockReturnValue(true);
+
+                pressModB();
+
+                expect(store.setIsTreeExpanded).toHaveBeenCalledWith(false);
+            });
+
+            // A rich text surface handling the same combination is closer to the event target, runs
+            // first and marks the event handled. The shell must not act on it a second time.
+            it('should ignore a combination a nested handler already consumed', () => {
+                const event = new KeyboardEvent('keydown', {
+                    key: 'b',
+                    metaKey: true,
+                    bubbles: true,
+                    cancelable: true
+                });
+                event.preventDefault();
+                document.dispatchEvent(event);
+
+                expect(store.setIsTreeExpanded).not.toHaveBeenCalled();
+            });
+
+            // Review finding: the same reasoning as Escape. A dialog covers the tree, so toggling it
+            // rearranges a layout the user cannot see and they meet it changed once the dialog
+            // closes. Declining also leaves the combination to whatever is on top, which may want
+            // it — a rich text surface inside a dialog reads Cmd+B as bold.
+            it('should do nothing while an overlay is above the listing', () => {
+                vi.spyOn(ZIndexUtils, 'getCurrent').mockReturnValue(1101);
+                store.isTreeExpanded.mockReturnValue(true);
+
+                pressModB();
+
+                expect(store.setIsTreeExpanded).not.toHaveBeenCalled();
+            });
+
+            it('should resume toggling once the overlay closes', () => {
+                const stack = vi.spyOn(ZIndexUtils, 'getCurrent').mockReturnValue(1101);
+                store.isTreeExpanded.mockReturnValue(true);
+
+                pressModB();
+
+                stack.mockReturnValue(0);
+                pressModB();
+
+                expect(store.setIsTreeExpanded).toHaveBeenCalledWith(false);
+            });
+
+            it('should leave the browser default alone when it declines', () => {
+                vi.spyOn(ZIndexUtils, 'getCurrent').mockReturnValue(1101);
+
+                const event = pressModB();
+
+                expect(event.defaultPrevented).toBe(false);
+            });
+        });
+
+        // The listing is rendered for real here, so this is the only test that exercises the whole
+        // round trip: row keydown -> range -> selectionChange -> store. The component-level tests
+        // stop at the emission.
+        it('should report a keyboard-extended range to the store', () => {
+            // The shared harness starts in LOADING, which renders skeletons instead of rows. This is
+            // the only test in this file that needs real rows on screen.
+            statusSignal.set(DotContentDriveStatus.LOADED);
+            spectator.detectChanges();
+
+            const rows = spectator.queryAll<HTMLTableRowElement>(byTestId('item-row'));
+
+            expect(rows.length).toBeGreaterThan(1);
+
+            rows[0].focus();
+            rows[0].dispatchEvent(
+                new KeyboardEvent('keydown', { code: 'ArrowDown', shiftKey: true, bubbles: true })
+            );
+            spectator.detectChanges();
+
+            expect(store.setSelectedItems).toHaveBeenCalledWith([MOCK_ITEMS[0], MOCK_ITEMS[1]]);
+        });
+
+        it('should release both claims when the shell is destroyed', () => {
+            filtersSignal.set({ contentType: 'Blog' });
+            spectator.detectChanges();
+
+            spectator.fixture.destroy();
+            pressModB();
+            pressEscape();
+
+            expect(store.setIsTreeExpanded).not.toHaveBeenCalled();
+            expect(store.clearFilters).not.toHaveBeenCalled();
+        });
     });
 
     describe('Query Params Update Effect', () => {
@@ -252,18 +911,272 @@ describe('DotContentDriveShellComponent', () => {
             filtersSignal.set({ contentType: ['Blog'], baseType: ['1', '2', '3'] });
             spectator.detectChanges();
 
-            expect(router.createUrlTree).toHaveBeenCalledWith([], {
-                queryParams: {
-                    isTreeExpanded: 'false',
-                    path: '/another/path',
-                    filters: 'contentType:Blog;baseType:1,2,3'
-                },
-                queryParamsHandling: 'merge'
+            expect(lastWrittenParams(location)).toEqual({
+                isTreeExpanded: 'false',
+                // Always written (#37930), so a copied link keeps the view.
+                viewType: 'list',
+                path: '/another/path',
+                filters: 'contentType:Blog;baseType:1,2,3'
             });
 
-            expect(location.go).toHaveBeenCalledWith(
-                expect.stringContaining('filters=contentType%3ABlog%3BbaseType%3A1%2C2%2C3')
+            // A filter write REPLACES rather than pushes. Only a folder dialog opening and a folder
+            // move push, so Back always leaves the portlet instead of walking back through filters.
+            expect(location.go).not.toHaveBeenCalled();
+        });
+
+        /**
+         * The URL holds params the shell does not own: the panel params the opener writes through
+         * `DotPanelUrlStateService`, and the menu's `mId`. The router never saw a URL written with
+         * `Location`, so a URL built from the router's would drop them; the shell reads the address
+         * bar instead and changes only its own keys (#38303, FR-044).
+         */
+        describe('params the shell does not own', () => {
+            const OPEN_PANEL_URL =
+                '/content-drive?mId=a1b2&path=%2Ftest%2Fpath&isTreeExpanded=false&viewType=list' +
+                '&editContent=4b1d7c1e-8a2f-4c3b-9d5e-6f7a8b9c0d1e&editContentLang=2';
+
+            it('keeps the open panel and the menu param when a filter changes', () => {
+                store.isTreeExpanded.mockReturnValue(false);
+                store.path.mockReturnValue('/test/path');
+                currentUrl = OPEN_PANEL_URL;
+
+                filtersSignal.set({ contentType: ['Blog'] });
+                spectator.detectChanges();
+
+                expect(location.replaceState).toHaveBeenCalled();
+                expect(location.go).not.toHaveBeenCalled();
+                expect(lastWrittenParams(location)).toEqual({
+                    mId: 'a1b2',
+                    path: '/test/path',
+                    isTreeExpanded: 'false',
+                    viewType: 'list',
+                    filters: 'contentType:Blog',
+                    editContent: '4b1d7c1e-8a2f-4c3b-9d5e-6f7a8b9c0d1e',
+                    editContentLang: '2'
+                });
+            });
+
+            it('keeps them when the author moves to another folder', () => {
+                store.isTreeExpanded.mockReturnValue(false);
+                store.path.mockReturnValue('/test/path');
+                currentUrl = OPEN_PANEL_URL;
+                filtersSignal.set({ sharedAssets: 'true' });
+                spectator.detectChanges();
+
+                store.path.mockReturnValue('/other/');
+                filtersSignal.set({ sharedAssets: 'true' });
+                spectator.detectChanges();
+
+                expect(lastWrittenParams(location)).toEqual(
+                    expect.objectContaining({
+                        mId: 'a1b2',
+                        path: '/other/',
+                        editContent: '4b1d7c1e-8a2f-4c3b-9d5e-6f7a8b9c0d1e',
+                        editContentLang: '2'
+                    })
+                );
+            });
+
+            it('keeps the path the address bar names', () => {
+                store.isTreeExpanded.mockReturnValue(false);
+                store.path.mockReturnValue('/test/path');
+                currentUrl = OPEN_PANEL_URL;
+
+                filtersSignal.set({ contentType: ['Blog'] });
+                spectator.detectChanges();
+
+                expect(urlWrites(location).at(-1)?.url.startsWith('/content-drive?')).toBe(true);
+            });
+        });
+
+        // The search scope rides the generic filter machinery rather than a mechanism of its own,
+        // which is what makes it survive reload, Back/Forward and a shared link for free. These pin
+        // that it actually reaches the address, and that the default never does.
+        it('should carry a non-default search scope into the address', () => {
+            store.isTreeExpanded.mockReturnValue(false);
+            store.path.mockReturnValue('/');
+            filtersSignal.set({ title: 'pricing', searchScope: 'TITLE' });
+            spectator.detectChanges();
+
+            expect(lastWrittenParams(location)['filters']).toContain('searchScope:TITLE');
+        });
+
+        it('should keep the default search scope out of the address', () => {
+            store.isTreeExpanded.mockReturnValue(false);
+            store.path.mockReturnValue('/');
+            // The store removes the key rather than storing the default, so the address stays as
+            // clean as it would have been had the control never been touched.
+            filtersSignal.set({ title: 'pricing' });
+            spectator.detectChanges();
+
+            expect(urlWrites(location).some(({ url }) => url.includes('searchScope'))).toBe(false);
+        });
+
+        it('pushes a history entry when the user navigates to a different folder', () => {
+            // Folder navigation is a real user action, so Back must step back up the tree. Only the
+            // automatic filter seed is denied an entry.
+            store.isTreeExpanded.mockReturnValue(false);
+            store.path.mockReturnValue('/first');
+            // `path` is a plain vi.fn, so it is not a tracked dependency. Each phase re-sets the
+            // real `filters` signal (a fresh object reference) to drive the effect, which then reads
+            // the current path.
+            filtersSignal.set({ sharedAssets: 'true' });
+            spectator.detectChanges();
+            spectator.detectChanges();
+
+            (location.go as Mock).mockClear();
+            (location.replaceState as Mock).mockClear();
+
+            store.path.mockReturnValue('/second');
+            filtersSignal.set({ sharedAssets: 'true' });
+            spectator.detectChanges();
+            spectator.detectChanges();
+
+            expect(location.go).toHaveBeenCalledTimes(1);
+            expect(paramsOf((location.go as unknown as Mock).mock.calls[0][0])['path']).toBe(
+                '/second'
             );
+        });
+
+        // The root has no path, which is also how the address reads before the first write. It is
+        // a place all the same, so Back from a first-level folder returns to it (#38089).
+        describe('from the root', () => {
+            /** Writes the address at the root, as Content Drive does when it opens. */
+            const openAtRoot = () => {
+                store.isTreeExpanded.mockReturnValue(false);
+                store.path.mockReturnValue(undefined);
+                filtersSignal.set({ sharedAssets: 'true' });
+                spectator.detectChanges();
+                spectator.detectChanges();
+            };
+
+            /** Opens a first-level folder, after clearing the writes made so far. */
+            const openBlogFolder = () => {
+                (location.go as Mock).mockClear();
+                (location.replaceState as Mock).mockClear();
+                store.path.mockReturnValue('/blog/');
+                filtersSignal.set({ sharedAssets: 'true' });
+                spectator.detectChanges();
+                spectator.detectChanges();
+            };
+
+            it('replaces the address Content Drive opens with', () => {
+                openAtRoot();
+
+                expect(location.go).not.toHaveBeenCalled();
+                expect(location.replaceState).toHaveBeenCalled();
+            });
+
+            it('pushes a history entry when the user opens a first-level folder', () => {
+                openAtRoot();
+
+                openBlogFolder();
+
+                expect(urlWrites(location)).toEqual([
+                    { url: expect.stringContaining('path=%2Fblog%2F'), push: true }
+                ]);
+            });
+
+            it('pushes a history entry when the user opens a first-level folder on System Host', () => {
+                store.currentSite.mockReturnValue(SYSTEM_HOST);
+                openAtRoot();
+
+                openBlogFolder();
+
+                expect(urlWrites(location)).toEqual([
+                    { url: expect.stringContaining('path=%2Fblog%2F'), push: true }
+                ]);
+            });
+
+            // Back to the root leaves the address as Content Drive would write it, so nothing is
+            // written; the root is still where the user is when they open the folder again.
+            it('pushes a history entry when the user opens the folder again after Back', () => {
+                openAtRoot();
+                const rootUrl = currentUrl;
+                openBlogFolder();
+
+                currentUrl = rootUrl;
+                store.path.mockReturnValue(undefined);
+                filtersSignal.set({ sharedAssets: 'true' });
+                spectator.detectChanges();
+                spectator.detectChanges();
+                openBlogFolder();
+
+                expect(urlWrites(location)).toEqual([
+                    { url: expect.stringContaining('path=%2Fblog%2F'), push: true }
+                ]);
+            });
+
+            // A copied link or Forward can open Content Drive at an address that already says what
+            // it shows, so there is nothing to write when it opens.
+            it('pushes a history entry when the user opens a folder from an address already written', () => {
+                currentUrl =
+                    '/content-drive?isTreeExpanded=false&viewType=list&filters=sharedAssets:true';
+                openAtRoot();
+                expect(urlWrites(location), 'the address needed no write').toEqual([]);
+
+                openBlogFolder();
+
+                expect(urlWrites(location)).toEqual([
+                    { url: expect.stringContaining('path=%2Fblog%2F'), push: true }
+                ]);
+            });
+
+            it('replaces the address when a filter changes at the root', () => {
+                openAtRoot();
+                (location.go as Mock).mockClear();
+                (location.replaceState as Mock).mockClear();
+
+                filtersSignal.set({ sharedAssets: 'true', contentType: ['Blog'] });
+                spectator.detectChanges();
+                spectator.detectChanges();
+
+                expect(location.go).not.toHaveBeenCalled();
+                expect(location.replaceState).toHaveBeenCalled();
+            });
+        });
+
+        it('does not push a history entry when the default filters are seeded', () => {
+            // The seed is not a user action, and it lands twice on a cold load: once for the
+            // sharedAssets default and again when the default language resolves. Pushing either would
+            // bury the entry the user arrived on, so Back would take two or three presses to escape
+            // the portlet instead of leaving it immediately.
+            store.isTreeExpanded.mockReturnValue(false);
+            store.path.mockReturnValue('/');
+            (location.go as Mock).mockClear();
+            (location.replaceState as Mock).mockClear();
+
+            filtersSignal.set({ sharedAssets: 'true' });
+            spectator.detectChanges();
+            spectator.detectChanges();
+
+            filtersSignal.set({ sharedAssets: 'true', languageId: ['1'] });
+            spectator.detectChanges();
+            spectator.detectChanges();
+
+            expect(location.go).not.toHaveBeenCalled();
+            expect(location.replaceState).toHaveBeenCalled();
+        });
+
+        // A Back, Forward or typed address makes the router navigate, and it writes the address it
+        // navigated to after the store corrected it, as by dropping a content type already known
+        // not to exist (#38089, FR-008c). The shell writes its own again.
+        it('writes the corrected filters again after the router navigates to the typed address', () => {
+            store.isTreeExpanded.mockReturnValue(false);
+            store.path.mockReturnValue('/');
+            filtersSignal.set({ contentType: ['Blog'] });
+            spectator.detectChanges();
+            spectator.detectChanges();
+            (location.go as Mock).mockClear();
+            (location.replaceState as Mock).mockClear();
+
+            const typed = '/content-drive?filters=contentType:Blog,NoSuchType&isTreeExpanded=false';
+            currentUrl = typed;
+            routerEvents.next(new NavigationEnd(1, typed, typed));
+            spectator.detectChanges();
+            spectator.detectChanges();
+
+            expect(lastWrittenParams(location)['filters']).toBe('contentType:Blog');
         });
 
         it('should not include filters in query params when filters are empty', () => {
@@ -271,31 +1184,208 @@ describe('DotContentDriveShellComponent', () => {
             store.path.mockReturnValue('/another/path');
             filtersSignal.set({ contentType: ['Blog'], baseType: ['1', '2', '3'] });
             spectator.detectChanges();
-            spectator.flushEffects();
+            spectator.detectChanges();
 
-            expect(router.createUrlTree).toHaveBeenCalledWith([], {
-                queryParams: {
-                    isTreeExpanded: 'false',
-                    path: '/another/path',
-                    filters: 'contentType:Blog;baseType:1,2,3'
-                },
-                queryParamsHandling: 'merge'
+            expect(lastWrittenParams(location)).toEqual({
+                isTreeExpanded: 'false',
+                // Always written (#37930), so a copied link keeps the view.
+                viewType: 'list',
+                path: '/another/path',
+                filters: 'contentType:Blog;baseType:1,2,3'
             });
-
-            jest.clearAllMocks(); // Clear previous calls
 
             filtersSignal.set({});
             spectator.detectChanges();
-            spectator.flushEffects();
+            spectator.detectChanges();
 
-            expect(router.createUrlTree).toHaveBeenCalledWith([], {
-                queryParams: {
-                    isTreeExpanded: 'false',
-                    path: '/another/path',
-                    filters: null // With merge, null removes the param
-                },
-                queryParamsHandling: 'merge'
+            expect(lastWrittenParams(location)).toEqual({
+                isTreeExpanded: 'false',
+                viewType: 'list',
+                path: '/another/path'
             });
+        });
+    });
+
+    /**
+     * Switching site closes what Content Drive has open, through the same paths the user would
+     * close each by, and writes the new address without adding a history entry (#38089, spec
+     * FR-007 and FR-008a).
+     */
+    describe('site switch', () => {
+        const switchSite = () => {
+            siteSwitchCountSignal.update((count) => count + 1);
+            spectator.detectChanges();
+        };
+
+        it('asks the open edit panel to close through its unsaved-changes guard', () => {
+            editPanelRequestSignal.set({
+                mode: DOT_EDIT_CONTENT_MODE.EDIT,
+                inode: 'inode-1',
+                identifier: 'id-1',
+                contentType: 'Blog',
+                languageId: 1,
+                title: 'My content',
+                portletId: 'content-drive'
+            });
+            spectator.detectChanges();
+            const panel = opener.opened.at(-1);
+            expect(panel).toBeDefined();
+
+            switchSite();
+
+            expect(panel?.ref.requestClose).toHaveBeenCalledTimes(1);
+            // Clearing the request would close the panel without asking about unsaved changes.
+            expect(navigationService.closeEditPanel).not.toHaveBeenCalled();
+        });
+
+        it('asks the open Edit Code panel to close', () => {
+            sourceEditorSignal.set({
+                inode: 'vtl-inode',
+                title: 'header.vtl',
+                language: 'velocity'
+            });
+            spectator.detectChanges();
+            const panel = sidePanels.opened.at(-1);
+            expect(panel).toBeDefined();
+
+            switchSite();
+
+            expect(panel?.ref.requestClose).toHaveBeenCalledTimes(1);
+        });
+
+        it('clears the tree highlight with the location', () => {
+            switchSite();
+
+            expect(store.selectAllSiteContent).toHaveBeenCalledTimes(1);
+        });
+
+        it('closes its dialogs, context menu and Add to Bundle', () => {
+            switchSite();
+
+            expect(store.closeDialog).toHaveBeenCalled();
+            expect(store.resetContextMenu).toHaveBeenCalled();
+            expect(store.setShowAddToBundle).toHaveBeenCalledWith(false);
+        });
+
+        it('closes the dialogs it opened through the dialog service', () => {
+            dialogRefMap.set(permissionsDialogRef, {});
+
+            switchSite();
+
+            expect(permissionsDialogRef.close).toHaveBeenCalledTimes(1);
+        });
+
+        it('closes nothing while the site has not changed', () => {
+            editPanelRequestSignal.set({
+                mode: DOT_EDIT_CONTENT_MODE.NEW,
+                contentType: 'ct-1',
+                portletId: 'content-drive'
+            });
+            spectator.detectChanges();
+            spectator.detectChanges();
+
+            expect(opener.opened.at(-1)?.ref.requestClose).not.toHaveBeenCalled();
+        });
+
+        it('replaces the address instead of adding a history entry when the switch leaves a folder', () => {
+            store.isTreeExpanded.mockReturnValue(false);
+            store.path.mockReturnValue('/first');
+            filtersSignal.set({ sharedAssets: 'true' });
+            spectator.detectChanges();
+            spectator.detectChanges();
+            (location.go as Mock).mockClear();
+            (location.replaceState as Mock).mockClear();
+
+            // The switch resets the location and bumps the counter in one store update.
+            store.path.mockReturnValue(undefined);
+            switchSite();
+            spectator.detectChanges();
+
+            expect(location.go).not.toHaveBeenCalled();
+            expect(location.replaceState).toHaveBeenCalled();
+            expect(lastWrittenParams(location)['path']).toBeUndefined();
+        });
+    });
+
+    /**
+     * The folder Content Drive was showing does not exist (#38089, FR-008b): the store moved to all
+     * of the site's content, and the shell says so and replaces the address.
+     */
+    describe('a folder that does not exist', () => {
+        const folderNotFound = () => {
+            store.path.mockReturnValue(undefined);
+            missingFolderSignal.set({ path: '/does-not-exist/', count: 1 });
+            spectator.detectChanges();
+            spectator.detectChanges();
+        };
+
+        beforeEach(() => {
+            store.path.mockReturnValue('/does-not-exist/');
+            spectator.detectChanges();
+            spectator.detectChanges();
+            (location.go as Mock).mockClear();
+            (location.replaceState as Mock).mockClear();
+        });
+
+        it('replaces the address without the folder instead of adding a history entry', () => {
+            folderNotFound();
+
+            expect(location.go).not.toHaveBeenCalled();
+            expect(location.replaceState).toHaveBeenCalled();
+            expect(lastWrittenParams(location)['path']).toBeUndefined();
+        });
+
+        it('says the folder was not found', () => {
+            folderNotFound();
+
+            expect(messageService.add).toHaveBeenCalledWith(
+                expect.objectContaining({
+                    severity: 'warn',
+                    detail: 'content-drive.folder-not-found'
+                })
+            );
+        });
+    });
+
+    describe('setPathEffect (cold-load selection)', () => {
+        it('should not clear the URL-restored path while the sidebar is still loading', () => {
+            // Cold load: path restored from the URL, but the tree hasn't resolved yet so
+            // selectedNode is still the default root node (empty path). Syncing here would
+            // clobber the restored path back to root.
+            store.sidebarLoading.mockReturnValue(true);
+            store.selectedNode.mockReturnValue({ data: { path: '' } } as DotFolderTreeNodeItem);
+            store.path.mockReturnValue('/about-us/');
+
+            spectator.detectChanges();
+            spectator.detectChanges();
+
+            expect(store.setPath).not.toHaveBeenCalled();
+        });
+
+        it('should sync the path from the resolved node once the sidebar finishes loading', () => {
+            store.sidebarLoading.mockReturnValue(false);
+            store.selectedNode.mockReturnValue({
+                data: { path: '/about-us/' }
+            } as DotFolderTreeNodeItem);
+            store.path.mockReturnValue('');
+
+            spectator.detectChanges();
+            spectator.detectChanges();
+
+            expect(store.setPath).toHaveBeenCalledWith('/about-us/');
+        });
+
+        it('should not sync when the resolved node path already matches the current path', () => {
+            store.sidebarLoading.mockReturnValue(false);
+            store.selectedNode.mockReturnValue({
+                data: { path: '/about-us/' }
+            } as DotFolderTreeNodeItem);
+            store.path.mockReturnValue('/about-us/');
+
+            spectator.detectChanges();
+            spectator.detectChanges();
+
+            expect(store.setPath).not.toHaveBeenCalled();
         });
     });
 
@@ -337,7 +1427,7 @@ describe('DotContentDriveShellComponent', () => {
 
         it('should have a dialog when dialog is set', () => {
             dialogSignal.set({ type: DIALOG_TYPE.FOLDER, header: 'Folder' });
-            spectator.flushEffects();
+            spectator.detectChanges();
             spectator.detectChanges();
 
             const dialog = spectator.query('[data-testid="dialog"]');
@@ -353,7 +1443,7 @@ describe('DotContentDriveShellComponent', () => {
 
         it('should not have a dialog when dialog is not set', () => {
             dialogSignal.set(undefined);
-            spectator.flushEffects();
+            spectator.detectChanges();
             spectator.detectChanges();
 
             const dialog = spectator.query('[data-testid="dialog"]');
@@ -367,9 +1457,164 @@ describe('DotContentDriveShellComponent', () => {
             expect(dialogComponent.visible).toBe(false);
         });
 
+        it('should render the Action Center inside the shared dialog', () => {
+            dialogSignal.set({ type: DIALOG_TYPE.ACTION_CENTER, header: 'Workflow Center' });
+            spectator.detectChanges();
+            spectator.detectChanges();
+
+            const dialogComponent = spectator.debugElement.query(By.css('[data-testid="dialog"]'))
+                ?.componentInstance as Dialog;
+
+            // One dialog, one visibility path — the Action Center is a case in its content switch.
+            expect(dialogComponent.visible).toBe(true);
+            expect(spectator.query('[data-testId="dialog-action-center"]')).toBeTruthy();
+        });
+
+        it('should make the Action Center content box the only scroll container', () => {
+            dialogSignal.set({ type: DIALOG_TYPE.ACTION_CENTER, header: 'Workflow Center' });
+            spectator.detectChanges();
+            spectator.detectChanges();
+
+            expect(spectator.component.$dialogContentStyle()).toEqual(
+                ACTION_CENTER_DIALOG_CONTENT_STYLE
+            );
+            expect(spectator.component.$dialogRootClass()).toBe(ACTION_CENTER_DIALOG_CLASS);
+        });
+
+        it('should render a sub-header with the selected contentlet count', () => {
+            selectedItemsSignal.set([MOCK_ITEMS[0], MOCK_ITEMS[1]]);
+            dialogSignal.set({ type: DIALOG_TYPE.ACTION_CENTER, header: 'Workflow Center' });
+            spectator.detectChanges();
+            spectator.detectChanges();
+
+            expect(spectator.query('[data-testId="dialog-subheader"]')).toBeTruthy();
+            expect(spectator.component.$actionCenterSelectionCount()).toBe(2);
+        });
+
+        it('should count folders in the sub-header, since actions now take them', () => {
+            selectedItemsSignal.set([
+                MOCK_ITEMS[0],
+                { type: 'folder', identifier: 'f1' } as unknown as DotContentDriveItem
+            ]);
+            dialogSignal.set({ type: DIALOG_TYPE.ACTION_CENTER, header: 'Workflow Center' });
+            spectator.detectChanges();
+            spectator.detectChanges();
+
+            expect(spectator.component.$actionCenterSelectionCount()).toBe(2);
+        });
+
+        it('should retitle the header to the drilled-into action', () => {
+            // The Action Center body publishes this when it opens an action's preview, so the one
+            // dialog header names the action instead of the body rendering a second header.
+            selectedItemsSignal.set([MOCK_ITEMS[0], MOCK_ITEMS[1]]);
+            dialogSignal.set({ type: DIALOG_TYPE.ACTION_CENTER, header: 'Workflow Center' });
+            dialogDrillDownSignal.set({ header: 'Send for Review', itemCount: 1 });
+            spectator.detectChanges();
+            spectator.detectChanges();
+
+            expect(spectator.query('[data-testId="dialog-header"]')?.textContent?.trim()).toBe(
+                'Send for Review'
+            );
+            // The count follows the drill-down, not the full selection of 2.
+            expect(spectator.component.$actionCenterCount()).toBe(1);
+        });
+
+        it('should restore the dialog title when the drill-down is cleared', () => {
+            selectedItemsSignal.set([MOCK_ITEMS[0], MOCK_ITEMS[1]]);
+            dialogSignal.set({ type: DIALOG_TYPE.ACTION_CENTER, header: 'Workflow Center' });
+            dialogDrillDownSignal.set({ header: 'Send for Review', itemCount: 1 });
+            spectator.detectChanges();
+            spectator.detectChanges();
+
+            dialogDrillDownSignal.set(undefined);
+            spectator.detectChanges();
+
+            expect(spectator.query('[data-testId="dialog-header"]')?.textContent?.trim()).toBe(
+                'Workflow Center'
+            );
+            expect(spectator.component.$actionCenterCount()).toBe(2);
+        });
+
+        it('should not render the sub-header for other dialog types', () => {
+            dialogSignal.set({ type: DIALOG_TYPE.FOLDER, header: 'Folder' });
+            spectator.detectChanges();
+            spectator.detectChanges();
+
+            // The header template is shared, so the default branch must still render the plain title.
+            expect(spectator.query('[data-testId="dialog-subheader"]')).toBeNull();
+            expect(spectator.query('.p-dialog-title')?.textContent?.trim()).toBe('Folder');
+        });
+
+        // A dialog taller than the window would otherwise scroll as a whole and push its buttons
+        // out of the box, below the page behind it.
+        it.each([
+            { type: DIALOG_TYPE.IMPORT, rootClass: IMPORT_DIALOG_CLASS, payload: undefined },
+            {
+                type: DIALOG_TYPE.CONTENT_TYPE_SELECTOR,
+                rootClass: CONTENT_TYPE_SELECTOR_DIALOG_CLASS,
+                payload: { listType: DotUVEPaletteListTypes.CONTENT }
+            }
+        ])(
+            'should pin the $type buttons by making its content box the only scroll container',
+            ({ type, rootClass, payload }) => {
+                dialogSignal.set({ type, header: 'Dialog', payload });
+                spectator.detectChanges();
+                spectator.detectChanges();
+
+                expect(spectator.component.$dialogContentStyle()).toEqual(
+                    ACTION_CENTER_DIALOG_CONTENT_STYLE
+                );
+                expect(spectator.component.$dialogRootClass()).toBe(rootClass);
+            }
+        );
+
+        it('should not apply the Action Center sizing to other dialog types', () => {
+            dialogSignal.set({ type: DIALOG_TYPE.FOLDER, header: 'Folder' });
+            spectator.detectChanges();
+            spectator.detectChanges();
+
+            expect(spectator.query('[data-testId="dialog-action-center"]')).toBeNull();
+            expect(spectator.component.$dialogRootClass()).toBe('');
+            expect(spectator.component.$dialogContentStyle()).toBeUndefined();
+            expect(spectator.component.$dialogHeaderClass()).toBe('');
+        });
+
+        it('should not leave the Action Center sizing on the next dialog', () => {
+            // One `p-dialog` serves every type, so whatever one type applies has to come back off
+            // when the next opens. The computeds already return the empty value for a folder —
+            // asserted above — so this covers the half those assertions cannot see: what is still
+            // on the element afterwards. Reported as "open the workflow center, close it, then open
+            // Folder Settings and a style is off", and wrong for the rest of the session, because
+            // the element is reused rather than recreated.
+            const rootOf = () => spectator.query('.p-dialog', { root: true }) as HTMLElement | null;
+
+            dialogSignal.set({ type: DIALOG_TYPE.ACTION_CENTER, header: 'Workflow Center' });
+            spectator.detectChanges();
+            spectator.detectChanges();
+            expect(rootOf()?.className).toContain('h-[80vh]');
+
+            const dialogComponent = spectator.debugElement.query(By.css('[data-testid="dialog"]'))
+                ?.componentInstance as Dialog;
+            dialogSignal.set(undefined);
+            spectator.detectChanges();
+            dialogComponent.onHide.emit();
+            spectator.detectChanges();
+
+            dialogSignal.set({ type: DIALOG_TYPE.FOLDER, header: 'Folder' });
+            spectator.detectChanges();
+            spectator.detectChanges();
+
+            // Both halves: the class comes off, and — the actual defect — no `height`/`width` is
+            // left behind in the root's inline style, which is where the Action Center used to put
+            // its sizing.
+            expect(rootOf()?.className).not.toContain('h-[80vh]');
+            expect(rootOf()?.getAttribute('style') ?? '').not.toContain('height');
+            expect(rootOf()?.getAttribute('style') ?? '').not.toContain('width');
+        });
+
         it('should configure the dialog as closable and closeOnEscape', () => {
             dialogSignal.set({ type: DIALOG_TYPE.FOLDER, header: 'Folder' });
-            spectator.flushEffects();
+            spectator.detectChanges();
             spectator.detectChanges();
 
             const dialogDebugElement = spectator.debugElement.query(
@@ -382,7 +1627,7 @@ describe('DotContentDriveShellComponent', () => {
 
         it('should show dialog-folder component when folder dialog type is set', () => {
             dialogSignal.set({ type: DIALOG_TYPE.FOLDER, header: 'Create Folder' });
-            spectator.flushEffects();
+            spectator.detectChanges();
             spectator.detectChanges();
 
             const dialogFolder = spectator.query('[data-testId="dialog-folder"]');
@@ -394,6 +1639,36 @@ describe('DotContentDriveShellComponent', () => {
 
             const dropzone = spectator.query('[data-testid="dropzone"]');
             expect(dropzone).toBeTruthy();
+        });
+
+        // Dropping a file creates a contentlet in the target folder, which the server refuses
+        // without CAN_ADD_CHILDREN. The zone refuses the upload rather than failing after it has
+        // started, and carries the reason so it does not just read as a broken drop target.
+        it('should disable the dropzone where children cannot be added', () => {
+            canAddChildrenSignal.set(false);
+            spectator.detectChanges();
+
+            const dropzone = spectator.debugElement.query(By.css('[data-testid="dropzone"]'));
+
+            expect(dropzone.componentInstance.$disabled()).toBe(true);
+        });
+
+        it('should tell the dropzone why the upload is refused', () => {
+            canAddChildrenSignal.set(false);
+            spectator.detectChanges();
+
+            const dropzone = spectator.debugElement.query(By.css('[data-testid="dropzone"]'));
+
+            expect(dropzone.componentInstance.$disabledMessage()).toBeTruthy();
+        });
+
+        it('should leave the dropzone enabled where children can be added', () => {
+            canAddChildrenSignal.set(true);
+            spectator.detectChanges();
+
+            const dropzone = spectator.debugElement.query(By.css('[data-testid="dropzone"]'));
+
+            expect(dropzone.componentInstance.$disabled()).toBe(false);
         });
     });
 
@@ -409,24 +1684,94 @@ describe('DotContentDriveShellComponent', () => {
             expect(spectator.component.$totalItems()).toBe(40);
         });
 
-        it('should return exact total when hasMoreContent is false', () => {
+        it('should return exact total when neither content nor folders have more', () => {
             store.pagination.mockReturnValue({ page: 1, limit: 20, offset: 0 });
-            store.pages.mockReturnValue([{ ...DEFAULT_PAGE, hasMoreContent: false }]);
+            store.pages.mockReturnValue([
+                { ...DEFAULT_PAGE, hasMoreContent: false, hasMoreFolders: false }
+            ]);
             store.items.mockReturnValue(MOCK_ITEMS);
             spectator.detectChanges();
 
-            // hasMoreContent = false, page=1, limit=20, items=MOCK_ITEMS.length → 20*(1-1) + MOCK_ITEMS.length
+            // no more of either, page=1, limit=20, items=MOCK_ITEMS.length → 20*(1-1) + MOCK_ITEMS.length
             expect(spectator.component.$totalItems()).toBe(MOCK_ITEMS.length);
         });
 
-        it('should account for previous pages when hasMoreContent is false on page 2', () => {
+        it('should account for previous pages when nothing has more on page 2', () => {
             store.pagination.mockReturnValue({ page: 2, limit: 20, offset: 20 });
-            store.pages.mockReturnValue([{ ...DEFAULT_PAGE, hasMoreContent: false }]);
+            store.pages.mockReturnValue([
+                { ...DEFAULT_PAGE, hasMoreContent: false, hasMoreFolders: false }
+            ]);
             store.items.mockReturnValue(MOCK_ITEMS);
             spectator.detectChanges();
 
-            // hasMoreContent = false, page=2, limit=20, items=MOCK_ITEMS.length → 20*(2-1) + MOCK_ITEMS.length
+            // no more of either, page=2, limit=20, items=MOCK_ITEMS.length → 20*(2-1) + MOCK_ITEMS.length
             expect(spectator.component.$totalItems()).toBe(20 + MOCK_ITEMS.length);
+        });
+
+        it('should offer a next page when only folders have more (hasMoreFolders true, hasMoreContent false)', () => {
+            // A folder holding only sub-folders: no more content, but more folders to page through.
+            store.pagination.mockReturnValue({ page: 1, limit: 20, offset: 0 });
+            store.pages.mockReturnValue([
+                { ...DEFAULT_PAGE, hasMoreContent: false, hasMoreFolders: true }
+            ]);
+            store.items.mockReturnValue(MOCK_ITEMS);
+            spectator.detectChanges();
+
+            // hasMoreFolders = true → one page beyond current: 20 * (1 + 1) = 40
+            expect(spectator.component.$totalItems()).toBe(40);
+        });
+    });
+
+    // A search that failed to run must not be presented as a search that found nothing. The two
+    // were the same empty grid before issue #37532, which is how a customer came to believe content
+    // they were looking at had vanished.
+    //
+    // The status is set per test and restored afterwards: it is shared across this file, and
+    // leaving it on ERROR hides the listing from every test that follows.
+    describe('when a search fails to run', () => {
+        afterEach(() => {
+            statusSignal.set(DotContentDriveStatus.LOADING);
+            spectator.detectChanges();
+        });
+
+        const failSearch = () => {
+            statusSignal.set(DotContentDriveStatus.ERROR);
+            spectator.detectChanges();
+        };
+
+        it('should show an error state instead of the listing', () => {
+            failSearch();
+
+            expect(spectator.query(byTestId('search-error-state'))).toBeTruthy();
+        });
+
+        it('should keep the error visible alongside the listing it explains', () => {
+            failSearch();
+
+            // The banner sits above the grid rather than replacing it, so the user sees WHY the
+            // results are incomplete instead of an unexplained empty table.
+            expect(spectator.query(byTestId('search-error-state'))).toBeTruthy();
+            expect(spectator.query('dot-folder-list-view')).toBeTruthy();
+        });
+
+        it('should announce the failure to assistive technology', () => {
+            failSearch();
+
+            expect(spectator.query(byTestId('search-error-state'))?.getAttribute('role')).toBe(
+                'alert'
+            );
+        });
+
+        it('should re-run the search when the user retries', () => {
+            failSearch();
+
+            spectator.click(
+                spectator
+                    .query(byTestId('search-error-retry'))
+                    ?.querySelector('button') as HTMLElement
+            );
+
+            expect(store.loadItems).toHaveBeenCalled();
         });
     });
 
@@ -514,6 +1859,26 @@ describe('DotContentDriveShellComponent', () => {
         });
     });
 
+    describe('grid selection binding', () => {
+        it('should drive the grid from the store so clearing it unchecks the rows', () => {
+            // The grid is in controlled mode purely so this holds. Left uncontrolled it keeps its own
+            // checked set and only drops it when the items reference changes, which meant a selection
+            // cleared on action hand-off stayed visibly ticked until the next search returned.
+            selectedItemsSignal.set([MOCK_ITEMS[0]]);
+            spectator.detectChanges();
+
+            const listView = spectator.query(DotFolderListViewComponent);
+
+            expect(listView).toBeTruthy();
+            expect(listView.$selection()).toEqual([MOCK_ITEMS[0]]);
+
+            // Not asserting the clear here: `selectedItems` is mocked as a plain vi.fn rather than a
+            // signal, so changing its return value cannot notify change detection. What matters is
+            // that the input is bound to store state at all — the propagation is Angular's, and the
+            // store's own spec covers that loadItems and hand-off empty that state.
+        });
+    });
+
     describe('onSelectItems', () => {
         it('should update selectedItems in store when selectionChange is emitted', () => {
             const folderListView = spectator.debugElement.query(
@@ -525,6 +1890,29 @@ describe('DotContentDriveShellComponent', () => {
             spectator.triggerEventHandler(folderListView, 'selectionChange', selectedItems);
 
             expect(store.setSelectedItems).toHaveBeenCalledWith(selectedItems);
+        });
+
+        it('should not select a menu link, which nothing here can act on', () => {
+            // The table emits `DotContentDriveBrowseItem`, which includes links, so the shared
+            // component can serve the Asset Picker. Content Drive never asks for links, but the
+            // handler took the narrower type and passed everything straight through — so the types
+            // said one thing and the code assumed another, and under strict templates that stops
+            // compiling rather than staying a latent mismatch.
+            const folderListView = spectator.debugElement.query(
+                By.directive(DotFolderListViewComponent)
+            );
+            const link = {
+                type: 'link',
+                extension: 'link',
+                identifier: 'link-1',
+                inode: 'link-inode-1',
+                title: 'A menu link',
+                url: '/somewhere'
+            };
+
+            spectator.triggerEventHandler(folderListView, 'selectionChange', [MOCK_ITEMS[0], link]);
+
+            expect(store.setSelectedItems).toHaveBeenCalledWith([MOCK_ITEMS[0]]);
         });
 
         it('should update store with empty array when selection is cleared', () => {
@@ -563,7 +1951,7 @@ describe('DotContentDriveShellComponent', () => {
     describe('dialog close', () => {
         it('should close the dialog in the store on a user-driven close (visibleChange false)', () => {
             dialogSignal.set({ type: DIALOG_TYPE.FOLDER, header: 'Folder' });
-            spectator.flushEffects();
+            spectator.detectChanges();
             spectator.detectComponentChanges();
 
             const dialogComponent = spectator.debugElement.query(By.css('[data-testid="dialog"]'))
@@ -576,7 +1964,7 @@ describe('DotContentDriveShellComponent', () => {
 
         it('should not close the dialog in the store when it becomes visible', () => {
             dialogSignal.set({ type: DIALOG_TYPE.FOLDER, header: 'Folder' });
-            spectator.flushEffects();
+            spectator.detectChanges();
             spectator.detectComponentChanges();
 
             const dialogComponent = spectator.debugElement.query(By.css('[data-testid="dialog"]'))
@@ -590,7 +1978,7 @@ describe('DotContentDriveShellComponent', () => {
 
     describe('message', () => {
         beforeEach(() => {
-            jest.clearAllMocks();
+            vi.clearAllMocks();
         });
 
         it('should show the message', () => {
@@ -607,14 +1995,11 @@ describe('DotContentDriveShellComponent', () => {
             expect(messageContent).toBeTruthy();
         });
 
-        it('should set $showMessage to false when close button is clicked', () => {
+        it('should always render the banner (no dismiss control)', () => {
             spectator.detectChanges();
 
-            const closeButton = spectator.query('[data-testid="close-message"]');
-            closeButton.dispatchEvent(new Event('click'));
-            spectator.detectChanges();
-
-            expect(spectator.component.$showMessage()).toBe(false);
+            expect(spectator.query('[data-testid="message"]')).toBeTruthy();
+            expect(spectator.query('[data-testid="close-message"]')).toBeNull();
         });
 
         it('should have a learn more link', () => {
@@ -623,39 +2008,21 @@ describe('DotContentDriveShellComponent', () => {
             const learnMoreLink = spectator.query('[data-testid="learn-more-link"]');
             expect(learnMoreLink).toBeTruthy();
         });
-
-        it('should return true if the hide message banner key is not set', () => {
-            localStorageService.getItem.mockReturnValue(undefined);
-            spectator.detectChanges();
-
-            expect(spectator.component.$showMessage()).toBe(true);
-        });
-
-        it('should return false if the hide message banner key is set', () => {
-            localStorageService.getItem.mockReturnValue('true');
-            spectator.detectComponentChanges();
-
-            expect(spectator.component.$showMessage()).toBe(false);
-        });
-
-        it('should call the localStorage service to set the hide message banner key', () => {
-            spectator.detectChanges();
-
-            const closeButton = spectator.query('[data-testid="close-message"]');
-            closeButton.dispatchEvent(new Event('click'));
-            spectator.detectChanges();
-
-            expect(localStorageService.setItem).toHaveBeenCalledWith(
-                HIDE_MESSAGE_BANNER_LOCALSTORAGE_KEY,
-                true
-            );
-        });
     });
 
     const TARGET_FOLDER_DATA = {
         id: 'folder-123',
         hostname: 'localhost',
         path: 'folder-123',
+        type: 'folder'
+    } as DotFolderTreeNodeData;
+
+    // The tree's root row stands for the site, not a folder: `createSiteNode` builds it with the
+    // site's identifier as `id`, an empty `path`, and `type: 'folder'` like any other row.
+    const SITE_ROOT_NODE = {
+        id: MOCK_SITES[0].identifier,
+        hostname: MOCK_SITES[0].hostname,
+        path: '',
         type: 'folder'
     } as DotFolderTreeNodeData;
 
@@ -669,24 +2036,43 @@ describe('DotContentDriveShellComponent', () => {
             item: (index: number) => files[index] ?? null
         }) as unknown as FileList;
 
-    // Opens the upload selector with the given context and emits the user's choice back to the
-    // shell, mirroring the dialog's (selectUploadType) output.
+    // Opens the upload menu (via the button flow when no files are given, or the drag-and-drop
+    // flow when they are) and emits the user's choice back to the shell, mirroring the selector's
+    // (selectUploadType) output.
     const selectUploadType = (selection: {
         targetFolder?: DotFolderTreeNodeData;
-        contentType: string;
+        baseType: string;
         files?: FileList;
     }) => {
-        dialogSignal.set({
-            type: DIALOG_TYPE.UPLOAD_SELECTOR,
-            header: 'Upload',
-            payload: { targetFolder: selection.targetFolder, files: selection.files }
-        });
+        // Drag-and-drop prompts with a modal; the Upload button uses a popover — both funnel
+        // through the same code path and render the selector under the same testid.
+        if (selection.files) {
+            const dropzone = spectator.debugElement.query(By.css('[data-testid="dropzone"]'));
+            spectator.triggerEventHandler(dropzone, 'uploadFiles', {
+                files: selection.files,
+                targetFolder: selection.targetFolder
+            });
+        } else {
+            store.selectedNode.mockReturnValue({
+                data: selection.targetFolder
+            } as DotFolderTreeNodeItem);
+            const toolbar = spectator.debugElement.query(By.css('[data-testid="toolbar"]'));
+            spectator.triggerEventHandler(toolbar, 'upload', {
+                currentTarget: document.createElement('button'),
+                stopPropagation: vi.fn()
+            });
+        }
+
         spectator.detectChanges();
 
-        const dialog = spectator.debugElement.query(
+        const selector = spectator.debugElement.query(
             By.css('[data-testId="dialog-upload-selector"]')
         );
-        spectator.triggerEventHandler(dialog, 'selectUploadType', selection);
+        spectator.triggerEventHandler(selector, 'selectUploadType', {
+            targetFolder: selection.targetFolder,
+            baseType: selection.baseType,
+            files: selection.files
+        });
     };
 
     describe('upload type selector — opening', () => {
@@ -694,23 +2080,36 @@ describe('DotContentDriveShellComponent', () => {
             spectator.detectChanges();
         });
 
-        it('should open the upload selector with the selected folder when the upload button is clicked', () => {
-            store.selectedNode.mockReturnValue({
-                data: TARGET_FOLDER_DATA
-            } as DotFolderTreeNodeItem);
-
+        const openViaButton = (targetFolder?: DotFolderTreeNodeData) => {
+            store.selectedNode.mockReturnValue({ data: targetFolder } as DotFolderTreeNodeItem);
             const toolbar = spectator.debugElement.query(By.css('[data-testid="toolbar"]'));
-            spectator.triggerEventHandler(toolbar, 'upload', undefined);
-
-            expect(store.setDialog).toHaveBeenCalledWith({
-                type: DIALOG_TYPE.UPLOAD_SELECTOR,
-                header: expect.any(String),
-                payload: { targetFolder: TARGET_FOLDER_DATA }
+            spectator.triggerEventHandler(toolbar, 'upload', {
+                currentTarget: document.createElement('button'),
+                stopPropagation: vi.fn()
             });
-            expect(uploadService.uploadFileByBaseType).not.toHaveBeenCalled();
+            spectator.detectChanges();
+        };
+
+        it('should leave the upload restricted to nothing', () => {
+            // Content Drive shares the selector and the dropzone with the Asset Picker, which
+            // scopes uploads to the field that opened it (#37365). Content Drive has no such field:
+            // it must keep accepting every file type, with today's wording. An empty
+            // `restrictionLabel` is what keeps the default descriptions rendering.
+            openViaButton(TARGET_FOLDER_DATA);
+
+            expect(spectator.query(DotUploadTypeSelectorComponent).$restrictionLabel()).toBe('');
         });
 
-        it('should open the upload selector carrying the files when the dropzone emits uploadFiles', () => {
+        it('should open the upload menu with the selected folder when the upload button is clicked', () => {
+            openViaButton(TARGET_FOLDER_DATA);
+
+            const selector = spectator.query(DotUploadTypeSelectorComponent);
+            expect(selector).toBeTruthy();
+            expect(selector.$targetFolder()).toEqual(TARGET_FOLDER_DATA);
+            expect(uploadService.uploadFilesByBaseType).not.toHaveBeenCalled();
+        });
+
+        it('should open the upload menu carrying the files when the dropzone emits uploadFiles', () => {
             const files = createFileList([createFile()]);
 
             const dropzone = spectator.debugElement.query(By.css('[data-testid="dropzone"]'));
@@ -718,16 +2117,16 @@ describe('DotContentDriveShellComponent', () => {
                 files,
                 targetFolder: TARGET_FOLDER_DATA
             });
+            spectator.detectChanges();
 
-            expect(store.setDialog).toHaveBeenCalledWith({
-                type: DIALOG_TYPE.UPLOAD_SELECTOR,
-                header: expect.any(String),
-                payload: { targetFolder: TARGET_FOLDER_DATA, files }
-            });
-            expect(uploadService.uploadFileByBaseType).not.toHaveBeenCalled();
+            const selector = spectator.query(DotUploadTypeSelectorComponent);
+            expect(selector).toBeTruthy();
+            expect(selector.$files()).toBe(files);
+            expect(selector.$targetFolder()).toEqual(TARGET_FOLDER_DATA);
+            expect(uploadService.uploadFilesByBaseType).not.toHaveBeenCalled();
         });
 
-        it('should open the upload selector carrying the files when the sidebar emits uploadFiles', () => {
+        it('should open the upload menu carrying the files when the sidebar emits uploadFiles', () => {
             const files = createFileList([createFile()]);
 
             const sidebar = spectator.debugElement.query(By.css('[data-testid="sidebar"]'));
@@ -735,24 +2134,1088 @@ describe('DotContentDriveShellComponent', () => {
                 files,
                 targetFolder: TARGET_FOLDER_DATA
             });
-
-            expect(store.setDialog).toHaveBeenCalledWith({
-                type: DIALOG_TYPE.UPLOAD_SELECTOR,
-                header: expect.any(String),
-                payload: { targetFolder: TARGET_FOLDER_DATA, files }
-            });
-            expect(uploadService.uploadFileByBaseType).not.toHaveBeenCalled();
-        });
-
-        it('should render the upload selector dialog body when the dialog type is UPLOAD_SELECTOR', () => {
-            dialogSignal.set({
-                type: DIALOG_TYPE.UPLOAD_SELECTOR,
-                header: 'Upload',
-                payload: { targetFolder: TARGET_FOLDER_DATA }
-            });
             spectator.detectChanges();
 
-            expect(spectator.query('[data-testId="dialog-upload-selector"]')).toBeTruthy();
+            const selector = spectator.query(DotUploadTypeSelectorComponent);
+            expect(selector).toBeTruthy();
+            expect(selector?.$files()).toBe(files);
+            expect(uploadService.uploadFilesByBaseType).not.toHaveBeenCalled();
+        });
+
+        // The upload menu carries the folder it was opened for: after a site switch, choosing a type
+        // would upload into the old site (#38089, FR-007).
+        it('closes the upload popover on a site switch', () => {
+            openViaButton(TARGET_FOLDER_DATA);
+            expect(spectator.component.$uploadSelectorPopover()?.overlayVisible).toBe(true);
+
+            siteSwitchCountSignal.update((count) => count + 1);
+            spectator.detectChanges();
+
+            expect(spectator.component.$uploadSelectorPopover()?.overlayVisible).toBe(false);
+        });
+
+        it('closes the dropped files upload dialog on a site switch, forgetting its files', () => {
+            const dropzone = spectator.debugElement.query(By.css('[data-testid="dropzone"]'));
+            spectator.triggerEventHandler(dropzone, 'uploadFiles', {
+                files: createFileList([createFile()]),
+                targetFolder: TARGET_FOLDER_DATA
+            });
+            spectator.detectChanges();
+            expect(spectator.component.$uploadModalVisible()).toBe(true);
+
+            siteSwitchCountSignal.update((count) => count + 1);
+            spectator.detectChanges();
+
+            expect(spectator.component.$uploadModalVisible()).toBe(false);
+            expect(spectator.query(DotUploadTypeSelectorComponent)).toBeNull();
+        });
+
+        it('should render both option menu items when opened', () => {
+            openViaButton(TARGET_FOLDER_DATA);
+
+            // The popover overlay is appended to the document body, so query from the root.
+            expect(
+                spectator.query(byTestId('upload-selector-option-DOTASSET'), { root: true })
+            ).toBeTruthy();
+            expect(
+                spectator.query(byTestId('upload-selector-option-FILEASSET'), { root: true })
+            ).toBeTruthy();
+        });
+
+        it('should clear the selector payload when the popover is dismissed without a selection', () => {
+            openViaButton(TARGET_FOLDER_DATA);
+            expect(spectator.query(DotUploadTypeSelectorComponent)).toBeTruthy();
+
+            const popover = spectator.debugElement.query(
+                By.css('[data-testId="upload-selector-popover"]')
+            );
+            spectator.triggerEventHandler(popover, 'onHide', {});
+            spectator.detectChanges();
+
+            expect(spectator.query(DotUploadTypeSelectorComponent)).toBeFalsy();
+        });
+
+        const dropFiles = () =>
+            spectator.triggerEventHandler(
+                spectator.debugElement.query(By.css('[data-testid="dropzone"]')),
+                'uploadFiles',
+                { files: createFileList([createFile()]), targetFolder: TARGET_FOLDER_DATA }
+            );
+
+        it('should close the drag-and-drop modal when the Upload button opens the popover', () => {
+            dropFiles();
+            spectator.detectChanges();
+            expect(spectator.component.$uploadModalVisible()).toBe(true);
+
+            openViaButton(TARGET_FOLDER_DATA);
+
+            expect(spectator.component.$uploadModalVisible()).toBe(false);
+        });
+
+        it('should hide the button popover when a drag-and-drop opens the modal', () => {
+            openViaButton(TARGET_FOLDER_DATA);
+            // viewChild() is `Popover | undefined`; narrow before spying.
+            const popover = spectator.component.$uploadSelectorPopover();
+            expect(popover).toBeTruthy();
+            const hideSpy = vi.spyOn(popover as Popover, 'hide');
+
+            dropFiles();
+            spectator.detectChanges();
+
+            expect(hideSpy).toHaveBeenCalled();
+            expect(spectator.component.$uploadModalVisible()).toBe(true);
+        });
+
+        it('should keep the shared payload (modal content) when the popover hides during handoff', () => {
+            openViaButton(TARGET_FOLDER_DATA);
+
+            dropFiles();
+            spectator.detectChanges();
+
+            // The popover's onHide must NOT clear the shared payload — the modal just opened with it.
+            spectator.triggerEventHandler(
+                spectator.debugElement.query(By.css('[data-testId="upload-selector-popover"]')),
+                'onHide',
+                {}
+            );
+            spectator.detectChanges();
+
+            expect(spectator.component.$uploadSelectorPayload()).toBeTruthy();
+            expect(spectator.query(DotUploadTypeSelectorComponent)).toBeTruthy();
+        });
+    });
+
+    describe('the scope bar slot', () => {
+        it('should take the bar out of reach while it is closed', () => {
+            // Closed is zero-height and transparent, which hides it from the eye and from nothing
+            // else: the toggle inside stayed tabbable and stayed in the accessibility tree in
+            // every scope that does not show the bar.
+            allSiteContentSelectedSignal.set(false);
+            spectator.detectChanges();
+
+            const slot = spectator.query(byTestId('scope-bar-slot'));
+
+            expect(slot?.hasAttribute('inert')).toBe(true);
+            expect(slot?.getAttribute('aria-hidden')).toBe('true');
+        });
+
+        it('should put it back in reach when all site content is selected', () => {
+            allSiteContentSelectedSignal.set(true);
+            spectator.detectChanges();
+
+            const slot = spectator.query(byTestId('scope-bar-slot'));
+
+            expect(slot?.hasAttribute('inert')).toBe(false);
+            expect(slot?.hasAttribute('aria-hidden')).toBe(false);
+        });
+    });
+
+    describe('reporting a run in flight', () => {
+        // Moved here with the effect itself. The toolbar raised this while it still drew the
+        // indicator in its filter row; now that the status is a toast rendered by the shell, the
+        // shell owns raising it -- it holds the outlet and outlives every dialog the run may have
+        // started from.
+        const statusMessages = () =>
+            (messageService.add as unknown as { mock: { calls: unknown[][] } }).mock.calls
+                .map(([message]) => message as { key?: string; summary?: string })
+                .filter((message) => message.key === STATUS_TOAST_KEY);
+
+        it('should raise nothing while nothing is running', () => {
+            spectator.detectChanges();
+            spectator.flushEffects();
+
+            expect(statusMessages()).toHaveLength(0);
+        });
+
+        it('should report a run that brought its own wording', () => {
+            toolbarRunCountSignal.set(1);
+            toolbarRunSignal.set({
+                actionName: 'Upload',
+                total: 3,
+                labelKey: 'content-drive.upload.indicator'
+            } as DotContentDriveActionExecution);
+            spectator.detectChanges();
+            spectator.flushEffects();
+
+            expect(statusMessages()).toHaveLength(1);
+        });
+
+        it('should stay silent for a run that brought none', () => {
+            // Only unmarked runs arrive here, and every one of those is an upload, which names
+            // itself. Anything else is a run nobody wrote words for, and inventing "Applying X to
+            // Y" for it is what made an upload read "Applying Upload to demo.dotcms.com".
+            toolbarRunCountSignal.set(1);
+            toolbarRunSignal.set({
+                actionName: 'Publish',
+                total: 3
+            } as DotContentDriveActionExecution);
+            spectator.detectChanges();
+            spectator.flushEffects();
+
+            expect(statusMessages()).toHaveLength(0);
+        });
+
+        it('should clear the status once the run settles', () => {
+            toolbarRunCountSignal.set(1);
+            toolbarRunSignal.set({
+                actionName: 'Upload',
+                total: 3,
+                labelKey: 'content-drive.upload.indicator'
+            } as DotContentDriveActionExecution);
+            spectator.detectChanges();
+            spectator.flushEffects();
+
+            toolbarRunCountSignal.set(0);
+            toolbarRunSignal.set(undefined);
+            spectator.detectChanges();
+            spectator.flushEffects();
+
+            // Sticky on purpose, so nothing times it out mid-upload. That makes ending it the
+            // store's job, which is the half worth pinning.
+            expect(messageService.clear).toHaveBeenCalledWith(STATUS_TOAST_KEY);
+        });
+
+        it('should raise it as something the reader cannot dismiss', () => {
+            toolbarRunCountSignal.set(1);
+            toolbarRunSignal.set({
+                actionName: 'Upload',
+                total: 3,
+                labelKey: 'content-drive.upload.indicator'
+            } as DotContentDriveActionExecution);
+            spectator.detectChanges();
+            spectator.flushEffects();
+
+            // PrimeNG reads `closable` off the message, not the outlet, so this is the only place
+            // that can turn the close button off for real.
+            expect(statusMessages()[0]).toEqual(
+                expect.objectContaining({ sticky: true, closable: false })
+            );
+        });
+
+        it('should collapse to a count when several runs are in flight', () => {
+            // With several at once the store leaves the run undefined on purpose: name none of
+            // them and report the number instead.
+            toolbarRunCountSignal.set(3);
+            toolbarRunSignal.set(undefined);
+            spectator.detectChanges();
+            spectator.flushEffects();
+
+            expect(statusMessages()).toHaveLength(1);
+        });
+    });
+
+    describe('upload — a batch of files', () => {
+        beforeEach(() => {
+            spectator.detectChanges();
+        });
+
+        it('should submit every chosen file, not just the first', () => {
+            // The reported defect: ten files chosen, one uploaded, nine silently discarded.
+            const chosen = [createFile('a.png'), createFile('b.png'), createFile('c.png')];
+
+            selectUploadType({
+                targetFolder: TARGET_FOLDER_DATA,
+                files: createFileList(chosen),
+                baseType: 'DOTASSET'
+            });
+
+            expect(uploadService.uploadFilesByBaseType).toHaveBeenCalledWith(
+                chosen,
+                expect.objectContaining({ baseType: 'DOTASSET', folderId: TARGET_FOLDER_DATA.id })
+            );
+        });
+
+        it('should submit the batch in one request rather than one per file', () => {
+            // One call, one handle, one run to follow. Per-file requests would leave the author
+            // nothing to follow and no single outcome to report.
+            selectUploadType({
+                targetFolder: TARGET_FOLDER_DATA,
+                files: createFileList([createFile('a.png'), createFile('b.png')]),
+                baseType: 'DOTASSET'
+            });
+
+            expect(uploadService.uploadFilesByBaseType).toHaveBeenCalledTimes(1);
+        });
+
+        it('should stop warning that only one file will be uploaded', () => {
+            // The copy was true and is now false. Left in, it tells the author their files were
+            // discarded while they are in fact being uploaded.
+            selectUploadType({
+                targetFolder: TARGET_FOLDER_DATA,
+                files: createFileList([createFile('a.png'), createFile('b.png')]),
+                baseType: 'DOTASSET'
+            });
+
+            expect(messageService.add).not.toHaveBeenCalledWith(
+                expect.objectContaining({ severity: 'warn' })
+            );
+        });
+
+        it('should target the site when a batch lands on a site root', () => {
+            store.currentSite.mockReturnValue(MOCK_SITES[0]);
+
+            selectUploadType({
+                targetFolder: undefined,
+                files: createFileList([createFile('a.png'), createFile('b.png')]),
+                baseType: 'DOTASSET'
+            });
+
+            expect(uploadService.uploadFilesByBaseType).toHaveBeenCalledWith(
+                expect.anything(),
+                expect.objectContaining({ siteId: MOCK_SITES[0].identifier })
+            );
+        });
+
+        it('should count a single file in the singular', () => {
+            // "Uploading 1 files" is the price of dropping the "(s)" hedge, so the caller picks
+            // the wording -- it is the only place that knows how many were chosen.
+            selectUploadType({
+                targetFolder: TARGET_FOLDER_DATA,
+                files: createFileList([createFile('a.png')]),
+                baseType: 'DOTASSET'
+            });
+
+            expect(store.startExternalRun).toHaveBeenCalledWith(
+                expect.objectContaining({ labelKey: 'content-drive.upload.indicator.one' })
+            );
+        });
+
+        it('should describe itself as an upload, not as an action applied to a site', () => {
+            // Without a label of its own the run falls to the workflow sentence, which reads
+            // "Applying Upload to demo.dotcms.com" — phrased for an action applied TO content,
+            // not for files going INTO a place.
+            selectUploadType({
+                targetFolder: TARGET_FOLDER_DATA,
+                files: createFileList([createFile('a.png')]),
+                baseType: 'DOTASSET'
+            });
+
+            expect(store.startExternalRun).toHaveBeenCalledWith(
+                expect.objectContaining({
+                    labelKey: expect.stringContaining('content-drive.upload.indicator')
+                })
+            );
+        });
+
+        it('should target System Host when that is where the batch lands, not the switcher site', () => {
+            // The switcher still names a site while System Host is browsed, and that site is
+            // context rather than the destination. Uploading here with the site's identifier
+            // silently lands the files somewhere the author did not choose.
+            store.currentSite.mockReturnValue(MOCK_SITES[0]);
+            store.$systemHostSelected.mockReturnValue(true);
+
+            selectUploadType({
+                targetFolder: undefined,
+                files: createFileList([createFile('a.png'), createFile('b.png')]),
+                baseType: 'DOTASSET'
+            });
+
+            expect(uploadService.uploadFilesByBaseType).toHaveBeenCalledWith(
+                expect.anything(),
+                expect.objectContaining({ siteId: SYSTEM_HOST.identifier })
+            );
+        });
+
+        it('should remember a System Host batch as landing on System Host', () => {
+            // The listing reloads only when the run's folders include the one on screen, and both
+            // sides of that comparison were computed from the switcher's site plus the location.
+            // On System Host that gave `//demo.dotcms.com` for the batch and
+            // `//demo.dotcms.comsystem_host` for the listing — two references to nothing alike, so
+            // an upload finished and the grid it landed in never refreshed.
+            store.currentSite.mockReturnValue(MOCK_SITES[0]);
+            store.$systemHostSelected.mockReturnValue(true);
+            store.path.mockReturnValue(SYSTEM_HOST_PATH);
+            uploadService.uploadFilesByBaseType.mockReturnValue(
+                of({
+                    kind: 'accepted',
+                    handle: { jobId: 'job-sh', statusUrl: '/api/v1/jobs/job-sh/status' }
+                })
+            );
+
+            selectUploadType({
+                targetFolder: undefined,
+                files: createFileList([createFile('a.png')]),
+                baseType: 'DOTASSET'
+            });
+
+            expect(store.trackUploadJob).toHaveBeenCalledWith(
+                'job-sh',
+                [`//${SYSTEM_HOST.identifier}`.toLowerCase()],
+                expect.any(String),
+                'DOTASSET'
+            );
+        });
+
+        it('should submit a single file down the same path, as a batch of one', () => {
+            // Not a special case. One path, one set of gates, one method: a lone file is a batch
+            // whose length is one, so nothing forks on count.
+            const only = createFile('a.png');
+
+            selectUploadType({
+                targetFolder: TARGET_FOLDER_DATA,
+                files: createFileList([only]),
+                baseType: 'DOTASSET'
+            });
+
+            expect(uploadService.uploadFilesByBaseType).toHaveBeenCalledWith(
+                [only],
+                expect.objectContaining({ baseType: 'DOTASSET', folderId: TARGET_FOLDER_DATA.id })
+            );
+        });
+
+        it('should report the upload on the indicator while the bytes are in flight', () => {
+            // The gap this closes: submitting was silent until the 202, so a thirty-file upload
+            // looked like nothing had happened for as long as it took to send.
+            selectUploadType({
+                targetFolder: TARGET_FOLDER_DATA,
+                files: createFileList([createFile('a.png'), createFile('b.png')]),
+                baseType: 'DOTASSET'
+            });
+
+            // `targets: []` is the contract, not an omission: the indicator speaks only for runs
+            // with nothing to mark, because a run over rows is already reported by those rows
+            // dimming. An upload has no rows — its content does not exist yet — so passing file
+            // names here excludes it from the one surface that can show it.
+            expect(store.startExternalRun).toHaveBeenCalledWith(
+                expect.objectContaining({ total: 2, targets: [] })
+            );
+        });
+
+        it('should key each batch separately so two uploads can run at once', () => {
+            // The run key is `operation:targets`, so with no targets every upload would share one
+            // key: the second would overwrite the first, and the first to finish would deregister
+            // both. Unlike a workflow action there is no repeat-fire hazard to guard — each
+            // submission carries its own freshly chosen files.
+            uploadService.uploadFilesByBaseType.mockReturnValue(NEVER);
+
+            selectUploadType({
+                targetFolder: TARGET_FOLDER_DATA,
+                files: createFileList([createFile('a.png')]),
+                baseType: 'DOTASSET'
+            });
+            selectUploadType({
+                targetFolder: TARGET_FOLDER_DATA,
+                files: createFileList([createFile('b.png')]),
+                baseType: 'DOTASSET'
+            });
+
+            const operations = store.startExternalRun.mock.calls.map(
+                ([run]: [{ operation: string }]) => run.operation
+            );
+
+            expect(new Set(operations).size).toBe(2);
+        });
+
+        it('should hand the run off to the server once the batch is accepted', () => {
+            // The upload phase ends at the handle. Leaving its run registered would leave the
+            // indicator spinning for a run that is now the server's to report.
+            //
+            // Set explicitly: `clearAllMocks` clears calls but not return values, so a `NEVER` from
+            // an earlier test would otherwise still be in place and the batch would never settle.
+            uploadService.uploadFilesByBaseType.mockReturnValue(
+                of({
+                    kind: 'accepted',
+                    handle: { jobId: 'job-1', statusUrl: '/api/v1/jobs/job-1/status' }
+                })
+            );
+
+            selectUploadType({
+                targetFolder: TARGET_FOLDER_DATA,
+                files: createFileList([createFile('a.png')]),
+                baseType: 'DOTASSET'
+            });
+
+            expect(store.endExternalRun).toHaveBeenCalled();
+        });
+
+        it('should tell the author the batch is theirs to leave once the handle arrives', () => {
+            // The one moment worth a notification in a flow that otherwise has none: until the
+            // handle exists, leaving loses the batch, and after it leaving costs nothing. The
+            // author cannot see that line being crossed, and the indicator cannot say it — it
+            // reports that work is happening, not that the rules just changed.
+            uploadService.uploadFilesByBaseType.mockReturnValue(
+                of({
+                    kind: 'accepted',
+                    handle: { jobId: 'job-1', statusUrl: '/api/v1/jobs/job-1/status' }
+                })
+            );
+
+            selectUploadType({
+                targetFolder: TARGET_FOLDER_DATA,
+                files: createFileList([createFile('a.png'), createFile('b.png')]),
+                baseType: 'DOTASSET'
+            });
+
+            // The advisory toast this used to assert is gone: the status it sat beside says
+            // "in the background" itself, and both on screen announced one upload twice.
+            // Matched as a prefix: what this protects is that one file is still announced as
+            // backgrounded, not which noun the sentence uses. The wording does vary by count --
+            // "1 file" against "3 files" -- and pinning the exact key here would fail for the
+            // grammar while the behaviour under test was perfectly intact.
+            expect(store.startExternalRun).toHaveBeenCalledWith(
+                expect.objectContaining({
+                    labelKey: expect.stringContaining('content-drive.upload.indicator.background')
+                })
+            );
+        });
+
+        it('should report the count the server read, not the count the author chose', () => {
+            // The contract names `submitted` the number to display: it equals the `total` the
+            // outcome later reports, so the first screen and the last agree by construction. The
+            // author's own count is not that number. Where parts are lost between the browser and
+            // the server the two diverge, and rendering the local one puts up a figure no later
+            // screen ever confirms.
+            uploadService.uploadFilesByBaseType.mockReturnValue(
+                of({
+                    kind: 'accepted',
+                    handle: {
+                        jobId: 'job-1',
+                        statusUrl: '/api/v1/jobs/job-1/status',
+                        // Deliberately not 3: the server read fewer parts than were chosen.
+                        submitted: 2
+                    }
+                })
+            );
+
+            selectUploadType({
+                targetFolder: TARGET_FOLDER_DATA,
+                files: createFileList([
+                    createFile('a.png'),
+                    createFile('b.png'),
+                    createFile('c.png')
+                ]),
+                baseType: 'DOTASSET'
+            });
+
+            expect(store.startExternalRun).toHaveBeenCalledWith(
+                expect.objectContaining({
+                    labelKey: 'content-drive.upload.indicator.background',
+                    total: 2
+                })
+            );
+            expect(store.startExternalRun).not.toHaveBeenCalledWith(
+                expect.objectContaining({
+                    labelKey: 'content-drive.upload.indicator.background',
+                    total: 3
+                })
+            );
+        });
+
+        it('should size the background run by what the server accepted', () => {
+            // Same number, same reason: the indicator and the outcome describe one batch, so a run
+            // sized by the local count would disagree with the completion that ends it.
+            uploadService.uploadFilesByBaseType.mockReturnValue(
+                of({
+                    kind: 'accepted',
+                    handle: {
+                        jobId: 'job-1',
+                        statusUrl: '/api/v1/jobs/job-1/status',
+                        submitted: 2
+                    }
+                })
+            );
+
+            selectUploadType({
+                targetFolder: TARGET_FOLDER_DATA,
+                files: createFileList([
+                    createFile('a.png'),
+                    createFile('b.png'),
+                    createFile('c.png')
+                ]),
+                baseType: 'DOTASSET'
+            });
+
+            expect(store.startExternalRun).toHaveBeenCalledWith(
+                expect.objectContaining({
+                    labelKey: 'content-drive.upload.indicator.background',
+                    total: 2
+                })
+            );
+        });
+
+        it('should fall back to the local count when the server states no total', () => {
+            // An instance that predates the field answers without it. Reporting nothing there
+            // would be worse than reporting the author's own count, which is right whenever no
+            // parts were lost — and no parts being lost is the ordinary case.
+            uploadService.uploadFilesByBaseType.mockReturnValue(
+                of({
+                    kind: 'accepted',
+                    handle: { jobId: 'job-1', statusUrl: '/api/v1/jobs/job-1/status' }
+                })
+            );
+
+            selectUploadType({
+                targetFolder: TARGET_FOLDER_DATA,
+                files: createFileList([createFile('a.png'), createFile('b.png')]),
+                baseType: 'DOTASSET'
+            });
+
+            expect(store.startExternalRun).toHaveBeenCalledWith(
+                expect.objectContaining({
+                    labelKey: 'content-drive.upload.indicator.background',
+                    total: 2
+                })
+            );
+        });
+
+        it('should keep reporting the batch after the handle, so the indicator does not go dark', () => {
+            // Two phases, two runs: the upload phase ends at the handle, but the batch has not
+            // finished — dotCMS is still creating and publishing the files. Ending the first run
+            // and starting nothing left the indicator dark for the longer half of the wait, which
+            // reads as "it stopped".
+            uploadService.uploadFilesByBaseType.mockReturnValue(
+                of({
+                    kind: 'accepted',
+                    handle: { jobId: 'job-1', statusUrl: '/api/v1/jobs/job-1/status' }
+                })
+            );
+
+            selectUploadType({
+                targetFolder: TARGET_FOLDER_DATA,
+                files: createFileList([createFile('a.png')]),
+                baseType: 'DOTASSET'
+            });
+
+            // The run that carries the server phase is handed to the store with the job, so the
+            // completion that settles the batch settles the indicator with it.
+            expect(store.trackUploadJob).toHaveBeenCalledWith(
+                'job-1',
+                expect.any(Array),
+                expect.any(String),
+                expect.any(String)
+            );
+        });
+
+        it('should stop reporting the upload when the submission is refused', () => {
+            uploadService.uploadFilesByBaseType.mockReturnValue(
+                throwError(() => new HttpErrorResponse({ status: 413 }))
+            );
+
+            selectUploadType({
+                targetFolder: TARGET_FOLDER_DATA,
+                files: createFileList([createFile('a.png')]),
+                baseType: 'DOTASSET'
+            });
+
+            expect(store.endExternalRun).toHaveBeenCalled();
+        });
+
+        it('should say the batch was too large when the submission is refused for its size', () => {
+            // The two ceilings have different fixes, and the server distinguishes them by status
+            // alone: its own message names byte counts at the author, which is a developer's
+            // sentence, not copy. So the status picks the copy and the body is not read for it.
+            uploadService.uploadFilesByBaseType.mockReturnValue(
+                throwError(() => new HttpErrorResponse({ status: 413 }))
+            );
+
+            selectUploadType({
+                targetFolder: TARGET_FOLDER_DATA,
+                files: createFileList([createFile('a.png')]),
+                baseType: 'DOTASSET'
+            });
+
+            expect(messageService.add).toHaveBeenCalledWith(
+                expect.objectContaining({
+                    severity: 'error',
+                    detail: 'content-drive.upload.refused.too-large'
+                })
+            );
+        });
+
+        it('should not blame the file count for a 400 it cannot attribute', () => {
+            // Raised in review, and correct: the ceiling mapper is not the only source of a 400
+            // from this endpoint. The resource rejects a bad referer with one, and a malformed
+            // `form` part produces one from Jackson before any of this feature's code runs. The
+            // status alone therefore does not identify the cause, and naming the wrong one sends
+            // the author to remove files from a batch whose size was never the problem.
+            //
+            // It is the *likely* case, not the edge case: the client now refuses an over-ceiling
+            // batch in the chooser, so a count refusal rarely reaches the server at all.
+            store.uploadCeilings.mockReturnValue({ maxFiles: 100, maxTotalBytes: 0 });
+            uploadService.uploadFilesByBaseType.mockReturnValue(
+                throwError(() => new HttpErrorResponse({ status: 400 }))
+            );
+
+            selectUploadType({
+                targetFolder: TARGET_FOLDER_DATA,
+                files: createFileList([createFile('a.png')]),
+                baseType: 'DOTASSET'
+            });
+
+            expect(messageService.add).toHaveBeenCalledWith(
+                expect.objectContaining({
+                    severity: 'error',
+                    detail: 'content-drive.add-dotasset-error-detail'
+                })
+            );
+        });
+
+        it('should still blame the count when nothing else could have refused it', () => {
+            // The one case where the status is enough: no ceiling was advertised, so the client
+            // could not check up front, and a count refusal is the only 400 this endpoint documents
+            // as a refusal. Better than the generic copy, which names no cause at all.
+            store.uploadCeilings.mockReturnValue(null);
+            uploadService.uploadFilesByBaseType.mockReturnValue(
+                throwError(() => new HttpErrorResponse({ status: 400 }))
+            );
+
+            selectUploadType({
+                targetFolder: TARGET_FOLDER_DATA,
+                files: createFileList([createFile('a.png')]),
+                baseType: 'DOTASSET'
+            });
+
+            expect(messageService.add).toHaveBeenCalledWith(
+                expect.objectContaining({
+                    severity: 'error',
+                    detail: 'content-drive.upload.refused.too-many-files'
+                })
+            );
+        });
+
+        it('should refuse a batch over the advertised file ceiling without uploading it', () => {
+            // The point of reading the ceiling: the refusal arrives in the chooser, not after the
+            // author has waited out the upload of a batch that was never going to be accepted.
+            store.uploadCeilings.mockReturnValue({ maxFiles: 1, maxTotalBytes: 0 });
+
+            selectUploadType({
+                targetFolder: TARGET_FOLDER_DATA,
+                files: createFileList([createFile('a.png'), createFile('b.png')]),
+                baseType: 'DOTASSET'
+            });
+
+            expect(uploadService.uploadFilesByBaseType).not.toHaveBeenCalled();
+            expect(messageService.add).toHaveBeenCalledWith(
+                expect.objectContaining({
+                    severity: 'error',
+                    detail: 'content-drive.upload.refused.too-many-files-named'
+                })
+            );
+        });
+
+        it('should not register a run for a batch it refuses itself', () => {
+            // Nothing was submitted, so nothing is in flight. Starting a run here would leave the
+            // indicator lit and the route guarded for an upload that never happened.
+            store.uploadCeilings.mockReturnValue({ maxFiles: 1, maxTotalBytes: 0 });
+
+            selectUploadType({
+                targetFolder: TARGET_FOLDER_DATA,
+                files: createFileList([createFile('a.png'), createFile('b.png')]),
+                baseType: 'DOTASSET'
+            });
+
+            expect(store.startExternalRun).not.toHaveBeenCalled();
+        });
+
+        it('should leave the refusing to the server when no ceiling is advertised', () => {
+            // An instance older than the configuration field, or a configuration request that never
+            // landed. Refusing on a guessed default would refuse batches the server accepts.
+            selectUploadType({
+                targetFolder: TARGET_FOLDER_DATA,
+                files: createFileList([createFile('a.png'), createFile('b.png')]),
+                baseType: 'DOTASSET'
+            });
+
+            expect(uploadService.uploadFilesByBaseType).toHaveBeenCalled();
+        });
+
+        it('should not offer an unqualified retry for an asset batch it cannot account for', () => {
+            // FR-037a: the retry guarantee is FILEASSET-only. A dotAsset resubmission creates a
+            // second copy of everything and reports clean success, so "try again later" over a
+            // submission whose fate is unknown can leave the folder holding two of each. The folder
+            // is the thing to check, and this is the one case that overrides FR-037's "never asks
+            // them to check the folder first".
+            uploadService.uploadFilesByBaseType.mockReturnValue(
+                throwError(() => new HttpErrorResponse({ status: 0 }))
+            );
+
+            selectUploadType({
+                targetFolder: TARGET_FOLDER_DATA,
+                files: createFileList([createFile('a.png')]),
+                baseType: 'DOTASSET'
+            });
+
+            expect(messageService.add).toHaveBeenCalledWith(
+                expect.objectContaining({
+                    severity: 'error',
+                    detail: 'content-drive.add-dotasset-error-detail-check-folder'
+                })
+            );
+        });
+
+        it('should still offer a plain retry for a file batch, where it is safe', () => {
+            // The unique index refuses the second copy, so retrying costs nothing and asking the
+            // author to go and look would be busywork.
+            uploadService.uploadFilesByBaseType.mockReturnValue(
+                throwError(() => new HttpErrorResponse({ status: 0 }))
+            );
+
+            selectUploadType({
+                targetFolder: TARGET_FOLDER_DATA,
+                files: createFileList([createFile('a.png')]),
+                baseType: 'FILEASSET'
+            });
+
+            expect(messageService.add).toHaveBeenCalledWith(
+                expect.objectContaining({
+                    severity: 'error',
+                    detail: 'content-drive.add-dotasset-error-detail'
+                })
+            );
+        });
+
+        it('should keep the server sentence out of the author-visible copy', () => {
+            // FR-030 draws the line here: resolved product copy in front of the author, the raw
+            // detail in the log. This branch already removed the same pattern from the folder
+            // dialogs; the upload path had kept it, and reading a second body shape would have
+            // spread it rather than closed it.
+            const log = vi.spyOn(console, 'error').mockImplementation(() => undefined);
+
+            uploadService.uploadFilesByBaseType.mockReturnValue(
+                throwError(
+                    () =>
+                        new HttpErrorResponse({
+                            status: 500,
+                            error: { message: 'Staging directory is not writable' }
+                        })
+                )
+            );
+
+            selectUploadType({
+                targetFolder: TARGET_FOLDER_DATA,
+                files: createFileList([createFile('a.png')]),
+                baseType: 'DOTASSET'
+            });
+
+            // The check-folder variant, because a 500 leaves the batch's fate unknown and this is a
+            // dotAsset (FR-037a). Still resolved product copy rather than the server's sentence,
+            // which is what this test is about.
+            expect(messageService.add).toHaveBeenCalledWith(
+                expect.objectContaining({
+                    severity: 'error',
+                    detail: 'content-drive.add-dotasset-error-detail-check-folder'
+                })
+            );
+            // The other half of the requirement: shown copy is not the same as lost detail.
+            expect(log).toHaveBeenCalledWith(
+                expect.stringContaining('status 500'),
+                expect.objectContaining({ status: 500 })
+            );
+
+            log.mockRestore();
+        });
+
+        it('should warn before the page unloads while an upload is in flight', () => {
+            // The only moment the interface can intervene: while the bytes are still going the
+            // request dies with the page and nothing is recorded, so there is no run to resume
+            // and nobody is notified.
+            uploadService.uploadFilesByBaseType.mockReturnValue(NEVER);
+
+            selectUploadType({
+                targetFolder: TARGET_FOLDER_DATA,
+                files: createFileList([createFile('a.png')]),
+                baseType: 'DOTASSET'
+            });
+
+            const event = new Event('beforeunload', { cancelable: true });
+            window.dispatchEvent(event);
+
+            expect(event.defaultPrevented).toBe(true);
+        });
+
+        it('should refuse to leave the route while the bytes are in flight', () => {
+            // In-app navigation does not kill the request, but it destroys this shell — and with it
+            // the store the settle path writes to and the indicator that was reporting the run. So
+            // the route is refused for the same window the page is.
+            uploadService.uploadFilesByBaseType.mockReturnValue(NEVER);
+
+            selectUploadType({
+                targetFolder: TARGET_FOLDER_DATA,
+                files: createFileList([createFile('a.png')]),
+                baseType: 'DOTASSET'
+            });
+
+            expect(spectator.component.canLeaveRoute()).toBe(false);
+        });
+
+        it('should say why, rather than refusing silently like a broken link', () => {
+            uploadService.uploadFilesByBaseType.mockReturnValue(NEVER);
+
+            selectUploadType({
+                targetFolder: TARGET_FOLDER_DATA,
+                files: createFileList([createFile('a.png')]),
+                baseType: 'DOTASSET'
+            });
+
+            spectator.component.canLeaveRoute();
+
+            expect(messageService.add).toHaveBeenCalledWith(
+                expect.objectContaining({ severity: 'warn' })
+            );
+        });
+
+        it('should cancel the navigation it refused, not hold it for later', () => {
+            // The point of answering `false` instead of holding the route through the shared lock.
+            // That lock is a subject the guard filters on: refusing leaves the navigation *pending*,
+            // and releasing the lock at the handle lets that same pending navigation complete — so
+            // an author who clicked a link, was told to wait, and stayed put would be thrown out of
+            // the portlet minutes later, at a moment they did not choose.
+            //
+            // Nothing touches the shared lock any more, which is what makes that impossible.
+            uploadService.uploadFilesByBaseType.mockReturnValue(
+                of({
+                    kind: 'accepted',
+                    handle: { jobId: 'job-1', statusUrl: '/api/v1/jobs/job-1/status' }
+                })
+            );
+
+            selectUploadType({
+                targetFolder: TARGET_FOLDER_DATA,
+                files: createFileList([createFile('a.png')]),
+                baseType: 'DOTASSET'
+            });
+
+            expect(routerService.forbidRouteDeactivation).not.toHaveBeenCalled();
+            expect(routerService.allowRouteDeactivation).not.toHaveBeenCalled();
+        });
+
+        it('should let the author leave once the batch is the server to finish', () => {
+            uploadService.uploadFilesByBaseType.mockReturnValue(
+                of({
+                    kind: 'accepted',
+                    handle: { jobId: 'job-1', statusUrl: '/api/v1/jobs/job-1/status' }
+                })
+            );
+
+            selectUploadType({
+                targetFolder: TARGET_FOLDER_DATA,
+                files: createFileList([createFile('a.png')]),
+                baseType: 'DOTASSET'
+            });
+
+            expect(spectator.component.canLeaveRoute()).toBe(true);
+            expect(messageService.add).not.toHaveBeenCalledWith(
+                expect.objectContaining({ severity: 'warn' })
+            );
+        });
+
+        it('should warn before the page unloads while an upload is in flight', () => {
+            // The only moment the interface can intervene: while the bytes are still going the
+            // request dies with the page and nothing is recorded, so there is no run to resume
+            // and nobody is notified.
+            uploadService.uploadFilesByBaseType.mockReturnValue(NEVER);
+
+            selectUploadType({
+                targetFolder: TARGET_FOLDER_DATA,
+                files: createFileList([createFile('a.png')]),
+                baseType: 'DOTASSET'
+            });
+
+            const event = new Event('beforeunload', { cancelable: true });
+            window.dispatchEvent(event);
+
+            expect(event.defaultPrevented).toBe(true);
+        });
+
+        it('should stop warning once the batch has been accepted', () => {
+            // Past the handle the run is the server's and leaving is safe, so prompting would be
+            // a lie — and the feature explicitly promises the author can walk away.
+            //
+            // Set explicitly: `clearAllMocks` between tests clears calls but not return values, so
+            // the `NEVER` above would otherwise still be in place and the batch would never settle.
+            uploadService.uploadFilesByBaseType.mockReturnValue(
+                of({
+                    kind: 'accepted',
+                    handle: { jobId: 'job-1', statusUrl: '/api/v1/jobs/job-1/status' }
+                })
+            );
+
+            selectUploadType({
+                targetFolder: TARGET_FOLDER_DATA,
+                files: createFileList([createFile('a.png')]),
+                baseType: 'DOTASSET'
+            });
+
+            const event = new Event('beforeunload', { cancelable: true });
+            window.dispatchEvent(event);
+
+            expect(event.defaultPrevented).toBe(false);
+        });
+
+        it('should target the site, not a folder, when uploading at the root', () => {
+            // The root row carries the *site* identifier in `id`, so treating "has an id" as "is a
+            // folder" sends a site id as `folderId` and the server answers 404 — the folder really
+            // does not exist. An empty `path` is what marks the row as the site itself.
+            uploadService.uploadFilesByBaseType.mockReturnValue(
+                of({
+                    kind: 'accepted',
+                    handle: { jobId: 'job-1', statusUrl: '/api/v1/jobs/job-1/status' }
+                })
+            );
+
+            selectUploadType({
+                targetFolder: SITE_ROOT_NODE,
+                files: createFileList([createFile('a.png')]),
+                baseType: 'DOTASSET'
+            });
+
+            expect(uploadService.uploadFilesByBaseType).toHaveBeenCalledWith(expect.anything(), {
+                baseType: 'DOTASSET',
+                siteId: MOCK_SITES[0].identifier
+            });
+        });
+
+        it('should not claim a position for an upload', () => {
+            // The app runs on Angular's fetch backend, which never emits upload progress, and the
+            // XHR backend that would is deprecated. So the indicator reports the upload as activity
+            // without a position (FR-041a), and nothing here invents one. Asserted against a
+            // progress event on purpose: it is the shape that used to be turned into a percentage,
+            // so this is what would catch the plumbing coming back without a backend to feed it.
+            uploadService.uploadFilesByBaseType.mockReturnValue(
+                of({ kind: 'progress', loaded: 40, total: 80 })
+            );
+
+            selectUploadType({
+                targetFolder: TARGET_FOLDER_DATA,
+                files: createFileList([createFile('a.png')]),
+                baseType: 'DOTASSET'
+            });
+
+            // Where a position would go: the run registered for the batch carries no count of
+            // what is done. (The store no longer has a way to update one at all.)
+            expect(store.startExternalRun).toHaveBeenCalledWith(
+                expect.not.objectContaining({ processed: expect.anything() })
+            );
+        });
+
+        it('should remember the accepted batch, with where it landed', () => {
+            // The completion event arrives minutes later and is scoped to the user, not the tab, so
+            // the handle is the only way to tell this batch's outcome from another window's. The
+            // folder travels with it because by then the author may be looking somewhere else.
+            uploadService.uploadFilesByBaseType.mockReturnValue(
+                of({
+                    kind: 'accepted',
+                    handle: { jobId: 'job-9', statusUrl: '/api/v1/jobs/job-9/status' }
+                })
+            );
+
+            selectUploadType({
+                targetFolder: TARGET_FOLDER_DATA,
+                files: createFileList([createFile('a.png')]),
+                baseType: 'DOTASSET'
+            });
+
+            expect(store.trackUploadJob).toHaveBeenCalledWith(
+                'job-9',
+                [`//${TARGET_FOLDER_DATA.hostname}${TARGET_FOLDER_DATA.path}`.toLowerCase()],
+                // And the run still reporting it, which only this event can end.
+                expect.any(String),
+                // And the base type, without which the outcome cannot say whether a resubmission
+                // left a second copy (FR-040b).
+                'DOTASSET'
+            );
+        });
+
+        it('should not reload the listing when the batch is only accepted', () => {
+            // The `202` means queued, not created. Reloading here refetches a folder whose files
+            // do not exist yet, so the author watches the listing refresh to show nothing — the
+            // reload belongs to the completion event, which carries the outcome with it.
+            selectUploadType({
+                targetFolder: TARGET_FOLDER_DATA,
+                files: createFileList([createFile('a.png'), createFile('b.png')]),
+                baseType: 'DOTASSET'
+            });
+
+            expect(store.loadItems).not.toHaveBeenCalled();
+        });
+
+        it('should not announce a single file any differently than a batch', () => {
+            // What "unchanged" protects is that nothing forks on the number of files, which is the
+            // defect this feature exists to remove. It does not protect silence: the handle
+            // releases the author from a batch of one exactly as it releases them from thirty, and
+            // suppressing that for one file would be a count branch by another name.
+            uploadService.uploadFilesByBaseType.mockReturnValue(
+                of({
+                    kind: 'accepted',
+                    handle: { jobId: 'job-1', statusUrl: '/api/v1/jobs/job-1/status' }
+                })
+            );
+
+            selectUploadType({
+                targetFolder: TARGET_FOLDER_DATA,
+                files: createFileList([createFile('a.png')]),
+                baseType: 'DOTASSET'
+            });
+
+            expect(store.startExternalRun).toHaveBeenCalledWith(
+                expect.objectContaining({
+                    labelKey: expect.stringContaining('content-drive.upload.indicator.background')
+                })
+            );
+            // Still nothing that names it a success: the files do not exist yet.
+            expect(messageService.add).not.toHaveBeenCalledWith(
+                expect.objectContaining({ severity: 'success' })
+            );
         });
     });
 
@@ -762,7 +3225,12 @@ describe('DotContentDriveShellComponent', () => {
         });
 
         it('should upload the file as dotAsset when Asset is selected', () => {
-            uploadService.uploadFileByBaseType.mockReturnValue(of({} as DotCMSContentlet));
+            uploadService.uploadFilesByBaseType.mockReturnValue(
+                of({
+                    kind: 'accepted',
+                    handle: { jobId: 'job-1', statusUrl: '/api/v1/jobs/job-1/status' }
+                })
+            );
             const file = createFile();
 
             selectUploadType({
@@ -771,14 +3239,19 @@ describe('DotContentDriveShellComponent', () => {
                 baseType: 'DOTASSET'
             });
 
-            expect(uploadService.uploadFileByBaseType).toHaveBeenCalledWith(file, 'DOTASSET', {
-                hostFolder: TARGET_FOLDER_DATA.id,
-                indexPolicy: 'WAIT_FOR'
+            expect(uploadService.uploadFilesByBaseType).toHaveBeenCalledWith([file], {
+                baseType: 'DOTASSET',
+                folderId: TARGET_FOLDER_DATA.id
             });
         });
 
         it('should upload the file as FileAsset when File is selected', () => {
-            uploadService.uploadFileByBaseType.mockReturnValue(of({} as DotCMSContentlet));
+            uploadService.uploadFilesByBaseType.mockReturnValue(
+                of({
+                    kind: 'accepted',
+                    handle: { jobId: 'job-1', statusUrl: '/api/v1/jobs/job-1/status' }
+                })
+            );
             const file = createFile();
 
             selectUploadType({
@@ -787,14 +3260,19 @@ describe('DotContentDriveShellComponent', () => {
                 baseType: 'FILEASSET'
             });
 
-            expect(uploadService.uploadFileByBaseType).toHaveBeenCalledWith(file, 'FILEASSET', {
-                hostFolder: TARGET_FOLDER_DATA.id,
-                indexPolicy: 'WAIT_FOR'
+            expect(uploadService.uploadFilesByBaseType).toHaveBeenCalledWith([file], {
+                baseType: 'FILEASSET',
+                folderId: TARGET_FOLDER_DATA.id
             });
         });
 
         it('should upload to the current site root when no folder is selected', () => {
-            uploadService.uploadFileByBaseType.mockReturnValue(of({} as DotCMSContentlet));
+            uploadService.uploadFilesByBaseType.mockReturnValue(
+                of({
+                    kind: 'accepted',
+                    handle: { jobId: 'job-1', statusUrl: '/api/v1/jobs/job-1/status' }
+                })
+            );
             store.currentSite.mockReturnValue(MOCK_SITES[0]);
             const file = createFile();
 
@@ -804,14 +3282,19 @@ describe('DotContentDriveShellComponent', () => {
                 baseType: 'DOTASSET'
             });
 
-            expect(uploadService.uploadFileByBaseType).toHaveBeenCalledWith(file, 'DOTASSET', {
-                hostFolder: MOCK_SITES[0].identifier,
-                indexPolicy: 'WAIT_FOR'
+            expect(uploadService.uploadFilesByBaseType).toHaveBeenCalledWith([file], {
+                baseType: 'DOTASSET',
+                siteId: MOCK_SITES[0].identifier
             });
         });
 
         it('should fall back to empty hostFolder when no folder and no current site', () => {
-            uploadService.uploadFileByBaseType.mockReturnValue(of({} as DotCMSContentlet));
+            uploadService.uploadFilesByBaseType.mockReturnValue(
+                of({
+                    kind: 'accepted',
+                    handle: { jobId: 'job-1', statusUrl: '/api/v1/jobs/job-1/status' }
+                })
+            );
             store.currentSite.mockReturnValue(undefined);
             const file = createFile();
 
@@ -821,34 +3304,25 @@ describe('DotContentDriveShellComponent', () => {
                 baseType: 'FILEASSET'
             });
 
-            expect(uploadService.uploadFileByBaseType).toHaveBeenCalledWith(file, 'FILEASSET', {
-                hostFolder: '',
-                indexPolicy: 'WAIT_FOR'
+            expect(uploadService.uploadFilesByBaseType).toHaveBeenCalledWith([file], {
+                baseType: 'FILEASSET',
+                siteId: ''
             });
         });
 
-        it('should show the info message when the upload starts', () => {
-            uploadService.uploadFileByBaseType.mockReturnValue(of({} as DotCMSContentlet));
-            const addSpy = jest.spyOn(messageService, 'add');
-
-            selectUploadType({
-                targetFolder: TARGET_FOLDER_DATA,
-                files: createFileList([createFile()]),
-                baseType: 'DOTASSET'
-            });
-
-            expect(addSpy).toHaveBeenCalledWith({
-                severity: 'info',
-                summary: expect.any(String),
-                detail: expect.any(String)
-            });
-        });
-
-        it('should show a success message after a successful upload', () => {
-            uploadService.uploadFileByBaseType.mockReturnValue(
-                of({ title: 'test.jpg', contentType: 'image/jpeg' } as DotCMSContentlet)
+        it('should raise nothing but the handoff advisory while the upload is in flight', () => {
+            // FR-008 keeps in-flight state on the toolbar indicator rather than in a toast: one
+            // that says only "this has begun" competes with the outcome that follows it and tells
+            // the author nothing they cannot already see. The handoff is the single exception
+            // (FR-008a) — it reports that leaving is now safe, which is a fact about the author's
+            // obligation rather than about the run, and which the indicator cannot express.
+            uploadService.uploadFilesByBaseType.mockReturnValue(
+                of({
+                    kind: 'accepted',
+                    handle: { jobId: 'job-1', statusUrl: '/api/v1/jobs/job-1/status' }
+                })
             );
-            const addSpy = jest.spyOn(messageService, 'add');
+            const addSpy = vi.spyOn(messageService, 'add');
 
             selectUploadType({
                 targetFolder: TARGET_FOLDER_DATA,
@@ -856,19 +3330,44 @@ describe('DotContentDriveShellComponent', () => {
                 baseType: 'DOTASSET'
             });
 
-            expect(addSpy).toHaveBeenCalledWith({
-                severity: 'success',
-                summary: expect.any(String),
-                detail: expect.any(String),
-                life: SUCCESS_MESSAGE_LIFE
+            // Nothing on the wide outlet. The handoff advisory this used to assert was removed
+            // because the status toast beside it already said the upload was in the background,
+            // and one upload announcing itself twice is the noise this replaced.
+            //
+            // Keyed rather than absolute: the status toast is raised by this same service, and it
+            // is the one thing that SHOULD appear while a run is in flight.
+            const wideOutletMessages = addSpy.mock.calls
+                .map(([message]) => message as { key?: string })
+                .filter((message) => message.key !== STATUS_TOAST_KEY);
+
+            expect(wideOutletMessages).toEqual([]);
+        });
+
+        it('should not announce an upload the listing now shows', () => {
+            uploadService.uploadFilesByBaseType.mockReturnValue(
+                of({
+                    kind: 'accepted',
+                    handle: { jobId: 'job-1', statusUrl: '/api/v1/jobs/job-1/status' }
+                })
+            );
+            const addSpy = vi.spyOn(messageService, 'add');
+
+            selectUploadType({
+                targetFolder: TARGET_FOLDER_DATA,
+                files: createFileList([createFile()]),
+                baseType: 'DOTASSET'
             });
+
+            expect(addSpy).not.toHaveBeenCalledWith(
+                expect.objectContaining({ severity: 'success' })
+            );
         });
 
         it('should show an error message on upload failure', () => {
-            uploadService.uploadFileByBaseType.mockReturnValue(
+            uploadService.uploadFilesByBaseType.mockReturnValue(
                 throwError(() => new Error('Upload failed'))
             );
-            const addSpy = jest.spyOn(messageService, 'add');
+            const addSpy = vi.spyOn(messageService, 'add');
 
             selectUploadType({
                 targetFolder: TARGET_FOLDER_DATA,
@@ -884,11 +3383,15 @@ describe('DotContentDriveShellComponent', () => {
             });
         });
 
-        it('should show the server error message on failure with an errors payload', () => {
-            uploadService.uploadFileByBaseType.mockReturnValue(
+        it('should not show the server error message from an errors payload either', () => {
+            // Was asserting the opposite, and inherited from the path this feature replaced. FR-030
+            // is the rule for every outcome in this portlet: the author reads product copy and the
+            // log keeps the detail. The `errors[]` shape is the workflow endpoints' one, so it is
+            // covered separately from the refusal mapper's `{ message }`.
+            uploadService.uploadFilesByBaseType.mockReturnValue(
                 throwError(() => ({ error: { errors: [{ message: 'Upload failed' }] } }))
             );
-            const addSpy = jest.spyOn(messageService, 'add');
+            const addSpy = vi.spyOn(messageService, 'add');
 
             selectUploadType({
                 targetFolder: TARGET_FOLDER_DATA,
@@ -896,57 +3399,33 @@ describe('DotContentDriveShellComponent', () => {
                 baseType: 'DOTASSET'
             });
 
+            // No status at all, so the outcome is unknown and this dotAsset batch gets the
+            // check-folder copy (FR-037a). The point stands: it is ours, not the server's.
             expect(addSpy).toHaveBeenCalledWith({
                 severity: 'error',
                 summary: 'content-drive.add-dotasset-error',
-                detail: 'Upload failed',
+                detail: 'content-drive.add-dotasset-error-detail-check-folder',
                 life: ERROR_MESSAGE_LIFE
             });
         });
 
-        it('should warn and upload only the first file when multiple files are selected', () => {
-            uploadService.uploadFileByBaseType.mockReturnValue(of({} as DotCMSContentlet));
-            const addSpy = jest.spyOn(messageService, 'add');
-            const file1 = createFile('test1.jpg');
-            const file2 = createFile('test2.jpg');
-
-            selectUploadType({
-                targetFolder: TARGET_FOLDER_DATA,
-                files: createFileList([file1, file2]),
-                baseType: 'DOTASSET'
-            });
-
-            expect(addSpy).toHaveBeenCalledWith({
-                severity: 'warn',
-                summary: expect.any(String),
-                detail: expect.any(String),
-                life: WARNING_MESSAGE_LIFE
-            });
-            expect(uploadService.uploadFileByBaseType).toHaveBeenCalledTimes(1);
-            expect(uploadService.uploadFileByBaseType).toHaveBeenCalledWith(file1, 'DOTASSET', {
-                hostFolder: TARGET_FOLDER_DATA.id,
-                indexPolicy: 'WAIT_FOR'
-            });
-        });
-    });
-
-    describe('upload — button flow (file picker opens after choosing)', () => {
-        beforeEach(() => {
-            spectator.detectChanges();
-        });
-
         it('should open the file picker after a type is chosen, then upload with that type', () => {
-            uploadService.uploadFileByBaseType.mockReturnValue(of({} as DotCMSContentlet));
+            uploadService.uploadFilesByBaseType.mockReturnValue(
+                of({
+                    kind: 'accepted',
+                    handle: { jobId: 'job-1', statusUrl: '/api/v1/jobs/job-1/status' }
+                })
+            );
             const file = createFile();
 
             const fileInput = spectator.query('input[type="file"]') as HTMLInputElement;
-            const clickSpy = jest.spyOn(fileInput, 'click');
+            const clickSpy = vi.spyOn(fileInput, 'click');
 
             // Button flow: dialog opens with NO files in the payload.
             selectUploadType({ targetFolder: TARGET_FOLDER_DATA, baseType: 'FILEASSET' });
 
             expect(clickSpy).toHaveBeenCalled();
-            expect(uploadService.uploadFileByBaseType).not.toHaveBeenCalled();
+            expect(uploadService.uploadFilesByBaseType).not.toHaveBeenCalled();
 
             Object.defineProperty(fileInput, 'files', {
                 value: [file],
@@ -955,9 +3434,9 @@ describe('DotContentDriveShellComponent', () => {
             });
             spectator.triggerEventHandler('input[type="file"]', 'change', { target: fileInput });
 
-            expect(uploadService.uploadFileByBaseType).toHaveBeenCalledWith(file, 'FILEASSET', {
-                hostFolder: TARGET_FOLDER_DATA.id,
-                indexPolicy: 'WAIT_FOR'
+            expect(uploadService.uploadFilesByBaseType).toHaveBeenCalledWith([file], {
+                baseType: 'FILEASSET',
+                folderId: TARGET_FOLDER_DATA.id
             });
         });
 
@@ -967,7 +3446,12 @@ describe('DotContentDriveShellComponent', () => {
             // drops the selection and the upload silently no-ops (the real Chrome bug).
             // jsdom doesn't model this, so we mock it faithfully: `.files` is one stable object
             // that is emptied when `.value` is cleared.
-            uploadService.uploadFileByBaseType.mockReturnValue(of({} as DotCMSContentlet));
+            uploadService.uploadFilesByBaseType.mockReturnValue(
+                of({
+                    kind: 'accepted',
+                    handle: { jobId: 'job-1', statusUrl: '/api/v1/jobs/job-1/status' }
+                })
+            );
             const file = createFile();
             const fileInput = spectator.query('input[type="file"]') as HTMLInputElement;
 
@@ -987,9 +3471,9 @@ describe('DotContentDriveShellComponent', () => {
             selectUploadType({ targetFolder: TARGET_FOLDER_DATA, baseType: 'FILEASSET' });
             spectator.triggerEventHandler('input[type="file"]', 'change', { target: fileInput });
 
-            expect(uploadService.uploadFileByBaseType).toHaveBeenCalledWith(file, 'FILEASSET', {
-                hostFolder: TARGET_FOLDER_DATA.id,
-                indexPolicy: 'WAIT_FOR'
+            expect(uploadService.uploadFilesByBaseType).toHaveBeenCalledWith([file], {
+                baseType: 'FILEASSET',
+                folderId: TARGET_FOLDER_DATA.id
             });
             expect(fileInput.value).toBe(''); // still reset afterwards
         });
@@ -1006,7 +3490,97 @@ describe('DotContentDriveShellComponent', () => {
             });
             spectator.triggerEventHandler('input[type="file"]', 'change', { target: fileInput });
 
-            expect(uploadService.uploadFileByBaseType).not.toHaveBeenCalled();
+            expect(uploadService.uploadFilesByBaseType).not.toHaveBeenCalled();
+        });
+    });
+
+    describe('upload — folder default preference (prompt skipped)', () => {
+        beforeEach(() => {
+            spectator.detectChanges();
+        });
+
+        const upload = () =>
+            spectator.triggerEventHandler(
+                spectator.debugElement.query(By.css('[data-testid="toolbar"]')),
+                'upload',
+                { currentTarget: document.createElement('button'), stopPropagation: vi.fn() }
+            );
+
+        // #37896 changed this: Upload also holds Import CSV now, so a pinned folder opens the menu
+        // with only its own type instead of going straight to the file picker.
+        it('should offer only the pinned type, in the menu, when the folder pins a base type', () => {
+            store.selectedNode.mockReturnValue({
+                data: { ...TARGET_FOLDER_DATA, defaultBaseType: 'DOTASSET' }
+            } as DotFolderTreeNodeItem);
+            const fileInput = spectator.query('input[type="file"]') as HTMLInputElement;
+            const clickSpy = vi.spyOn(fileInput, 'click');
+
+            upload();
+            spectator.detectChanges();
+
+            expect(clickSpy).not.toHaveBeenCalled();
+            expect(spectator.query(DotUploadTypeSelectorComponent)?.$allowedBaseTypes()).toEqual([
+                'DOTASSET'
+            ]);
+        });
+
+        it('should upload with the folder base type after the picker returns (button flow)', () => {
+            uploadService.uploadFilesByBaseType.mockReturnValue(
+                of({
+                    kind: 'accepted',
+                    handle: { jobId: 'job-1', statusUrl: '/api/v1/jobs/job-1/status' }
+                })
+            );
+            store.selectedNode.mockReturnValue({
+                data: { ...TARGET_FOLDER_DATA, defaultBaseType: 'DOTASSET' }
+            } as DotFolderTreeNodeItem);
+            const file = createFile();
+            const fileInput = spectator.query('input[type="file"]') as HTMLInputElement;
+
+            upload();
+            spectator.detectChanges();
+            spectator.click(
+                spectator.query(byTestId('upload-selector-option-DOTASSET'), {
+                    root: true
+                }) as HTMLElement
+            );
+            Object.defineProperty(fileInput, 'files', {
+                value: [file],
+                writable: true,
+                configurable: true
+            });
+            spectator.triggerEventHandler('input[type="file"]', 'change', { target: fileInput });
+
+            expect(uploadService.uploadFilesByBaseType).toHaveBeenCalledWith([file], {
+                baseType: 'DOTASSET',
+                folderId: TARGET_FOLDER_DATA.id
+            });
+        });
+
+        it('should upload dropped files directly when the folder pins a base type (drag-and-drop)', () => {
+            uploadService.uploadFilesByBaseType.mockReturnValue(
+                of({
+                    kind: 'accepted',
+                    handle: { jobId: 'job-1', statusUrl: '/api/v1/jobs/job-1/status' }
+                })
+            );
+            const file = createFile();
+
+            spectator.triggerEventHandler(
+                spectator.debugElement.query(By.css('[data-testid="dropzone"]')),
+                'uploadFiles',
+                {
+                    files: createFileList([file]),
+                    targetFolder: { ...TARGET_FOLDER_DATA, defaultBaseType: 'FILEASSET' }
+                }
+            );
+            spectator.detectChanges();
+
+            expect(uploadService.uploadFilesByBaseType).toHaveBeenCalledWith([file], {
+                baseType: 'FILEASSET',
+                folderId: TARGET_FOLDER_DATA.id
+            });
+            expect(spectator.query(DotUploadTypeSelectorComponent)).toBeFalsy();
         });
     });
 
@@ -1083,6 +3657,118 @@ describe('DotContentDriveShellComponent', () => {
             messageService.add.mockClear();
         });
 
+        // Dropping onto a tree folder is a third route into that folder, alongside the New menu and
+        // the grid drop zone. Creating a folder and moving a contentlet are both refused server-side
+        // without this permission (`FolderAPIImpl:673`, `ESContentletAPIImpl:607`), so an ungated
+        // drop hands the user a failure they had no way to predict — and the upload path, which the
+        // server does *not* refuse, would otherwise quietly allow what the other two forbid.
+        describe('dropping on a folder that refuses content', () => {
+            // `defaultBaseType` matters: without it an upload opens the type selector instead of
+            // uploading, so an assertion that no upload fired would pass with or without the gate.
+            const deniedFolder = {
+                id: 'folder-1',
+                hostname: 'demo.dotcms.com',
+                path: '/documents/',
+                type: 'folder',
+                defaultBaseType: 'FILEASSET',
+                permissions: ['READ', 'EDIT']
+            } as unknown as DotFolderTreeNodeData;
+
+            const allowedFolder = {
+                ...deniedFolder,
+                permissions: ['READ', 'EDIT', 'CAN_ADD_CHILDREN']
+            } as unknown as DotFolderTreeNodeData;
+
+            const dropFiles = (targetFolder: DotFolderTreeNodeData) => {
+                const sidebar = spectator.debugElement.query(By.css('[data-testid="sidebar"]'));
+                spectator.triggerEventHandler(sidebar, 'uploadFiles', {
+                    files: [new File([''], 'a.png')] as unknown as FileList,
+                    targetFolder
+                });
+            };
+
+            const dropItems = (targetFolder: DotFolderTreeNodeData) => {
+                store.dragItems.mockReturnValue({
+                    folders: [],
+                    contentlets: [MOCK_ITEMS[0] as DotCMSContentlet]
+                });
+                const sidebar = spectator.debugElement.query(By.css('[data-testid="sidebar"]'));
+                spectator.triggerEventHandler(sidebar, 'moveItems', { targetFolder });
+            };
+
+            it('should refuse a move onto it', () => {
+                dropItems(deniedFolder);
+
+                expect(workflowService.bulkFire).not.toHaveBeenCalled();
+            });
+
+            it('should say why the move was refused', () => {
+                dropItems(deniedFolder);
+
+                expect(messageService.add).toHaveBeenCalledWith(
+                    expect.objectContaining({ severity: 'error' })
+                );
+            });
+
+            it('should refuse an upload onto it', () => {
+                dropFiles(deniedFolder);
+
+                expect(uploadService.uploadFilesByBaseType).not.toHaveBeenCalled();
+            });
+
+            it('should upload onto a folder that accepts content', () => {
+                dropFiles({
+                    ...allowedFolder,
+                    defaultBaseType: 'FILEASSET'
+                } as unknown as DotFolderTreeNodeData);
+
+                expect(uploadService.uploadFilesByBaseType).toHaveBeenCalled();
+            });
+
+            it('should still allow a move onto a folder that accepts content', () => {
+                workflowService.bulkFire.mockReturnValue(
+                    of({ successCount: 1, skippedCount: 0, fails: [] })
+                );
+
+                dropItems(allowedFolder);
+
+                expect(workflowService.bulkFire).toHaveBeenCalled();
+            });
+
+            // In System Host and all site content there is no selected folder at all, so the
+            // target arrives undefined and the folder-level check has nothing to answer about.
+            // The store's gate already knows which scope is open and whose permission applies;
+            // without deferring to it, a drop here is waved through on the site's answer while
+            // the Upload button beside it is correctly disabled.
+            it('should refuse a drop with no target when the scope refuses content', () => {
+                canAddChildrenSignal.set(false);
+
+                store.dragItems.mockReturnValue({
+                    folders: [],
+                    contentlets: [MOCK_ITEMS[0] as DotCMSContentlet]
+                });
+                const sidebar = spectator.debugElement.query(By.css('[data-testid="sidebar"]'));
+                spectator.triggerEventHandler(sidebar, 'moveItems', { targetFolder: undefined });
+
+                expect(workflowService.bulkFire).not.toHaveBeenCalled();
+            });
+
+            // The site root carries no permissions of its own, so the store's site-level answer is
+            // what decides there.
+            it('should refuse a move onto the site root when the site refuses content', () => {
+                siteCanAddChildrenSignal.set(false);
+
+                dropItems({
+                    id: 'site-1',
+                    hostname: 'demo.dotcms.com',
+                    path: '',
+                    type: 'folder'
+                } as unknown as DotFolderTreeNodeData);
+
+                expect(workflowService.bulkFire).not.toHaveBeenCalled();
+            });
+        });
+
         describe('onMoveItems', () => {
             it('should handle move with single item', () => {
                 const mockDragItems = {
@@ -1106,11 +3792,13 @@ describe('DotContentDriveShellComponent', () => {
                 const sidebar = spectator.debugElement.query(By.css('[data-testid="sidebar"]'));
                 spectator.triggerEventHandler(sidebar, 'moveItems', mockMoveEvent);
 
-                expect(messageService.add).toHaveBeenCalledWith({
-                    severity: 'info',
-                    summary: expect.any(String),
-                    detail: expect.any(String)
-                });
+                // The move's "moving …" notification is gone; the indicator carries it (FR-007).
+                expect(messageService.add).not.toHaveBeenCalledWith(
+                    expect.objectContaining({ severity: 'info' })
+                );
+                expect(store.startExternalRun).toHaveBeenCalledWith(
+                    expect.objectContaining({ total: expect.any(Number) })
+                );
 
                 expect(workflowService.bulkFire).toHaveBeenCalledWith({
                     additionalParams: {
@@ -1172,7 +3860,7 @@ describe('DotContentDriveShellComponent', () => {
                 });
             });
 
-            it('should show success message after successful move', () => {
+            it('should not announce a move the listing already shows', () => {
                 const mockDragItems = {
                     folders: [],
                     contentlets: [MOCK_ITEMS[0] as DotCMSContentlet]
@@ -1194,12 +3882,9 @@ describe('DotContentDriveShellComponent', () => {
                 const sidebar = spectator.debugElement.query(By.css('[data-testid="sidebar"]'));
                 spectator.triggerEventHandler(sidebar, 'moveItems', mockMoveEvent);
 
-                expect(messageService.add).toHaveBeenCalledWith({
-                    severity: 'success',
-                    summary: expect.any(String),
-                    detail: expect.any(String),
-                    life: SUCCESS_MESSAGE_LIFE
-                });
+                expect(messageService.add).not.toHaveBeenCalledWith(
+                    expect.objectContaining({ severity: 'success' })
+                );
             });
 
             it('should show message with folders when dragging folders and contentlets', () => {
@@ -1249,11 +3934,13 @@ describe('DotContentDriveShellComponent', () => {
                 spectator.triggerEventHandler(sidebar, 'moveItems', mockMoveEvent);
 
                 // Should show the message with folders (different message when folders are included)
-                expect(messageService.add).toHaveBeenCalledWith({
-                    severity: 'info',
-                    summary: 'content-drive.move-to-folder-in-progress-with-folders',
-                    detail: expect.any(String)
-                });
+                // The move reports on the toolbar indicator now, not as a notification (FR-007).
+                expect(messageService.add).not.toHaveBeenCalledWith(
+                    expect.objectContaining({ severity: 'info' })
+                );
+                expect(store.startExternalRun).toHaveBeenCalledWith(
+                    expect.objectContaining({ total: expect.any(Number) })
+                );
 
                 // Should still call workflow service with contentlet inodes (not folders)
                 expect(workflowService.bulkFire).toHaveBeenCalledWith({
@@ -1464,7 +4151,10 @@ describe('DotContentDriveShellComponent', () => {
                     (call) => call[0].severity === 'error'
                 );
 
-                expect(successCalls).toHaveLength(1);
+                // A partial move: the successes are silent (the rows left the folder in front of
+                // the author) but each failure still speaks, because a row that *stayed* is
+                // indistinguishable from one nobody tried to move.
+                expect(successCalls).toHaveLength(0);
                 expect(errorCalls).toHaveLength(1);
                 expect(store.loadItems).toHaveBeenCalled();
                 expect(store.cleanDragItems).toHaveBeenCalled();
@@ -1542,11 +4232,12 @@ describe('DotContentDriveShellComponent', () => {
             spectator.triggerEventHandler(folderListView, 'drop', folderItem);
 
             // Should show info message
-            expect(messageService.add).toHaveBeenCalledWith({
-                severity: 'info',
-                summary: expect.any(String),
-                detail: expect.any(String)
-            });
+            expect(messageService.add).not.toHaveBeenCalledWith(
+                expect.objectContaining({ severity: 'info' })
+            );
+            expect(store.startExternalRun).toHaveBeenCalledWith(
+                expect.objectContaining({ total: expect.any(Number) })
+            );
 
             // Should call workflow service with correct parameters
             expect(workflowService.bulkFire).toHaveBeenCalledWith({
@@ -1608,12 +4299,9 @@ describe('DotContentDriveShellComponent', () => {
             spectator.triggerEventHandler(folderListView, 'drop', folderItem);
 
             // Should show success message after successful move
-            expect(messageService.add).toHaveBeenCalledWith({
-                severity: 'success',
-                summary: expect.any(String),
-                detail: expect.any(String),
-                life: SUCCESS_MESSAGE_LIFE
-            });
+            expect(messageService.add).not.toHaveBeenCalledWith(
+                expect.objectContaining({ severity: 'success' })
+            );
 
             // Should clean drag items and reload items
             expect(store.cleanDragItems).toHaveBeenCalled();
@@ -1745,11 +4433,12 @@ describe('DotContentDriveShellComponent', () => {
             spectator.triggerEventHandler(folderListView, 'drop', folderItem);
 
             // Should show the message with folders (different message when folders are included)
-            expect(messageService.add).toHaveBeenCalledWith({
-                severity: 'info',
-                summary: 'content-drive.move-to-folder-in-progress-with-folders',
-                detail: expect.any(String)
-            });
+            expect(messageService.add).not.toHaveBeenCalledWith(
+                expect.objectContaining({ severity: 'info' })
+            );
+            expect(store.startExternalRun).toHaveBeenCalledWith(
+                expect.objectContaining({ total: expect.any(Number) })
+            );
 
             // Should still call workflow service with contentlet inodes (not folders)
             expect(workflowService.bulkFire).toHaveBeenCalledWith({
@@ -1787,9 +4476,36 @@ describe('DotContentDriveShellComponent', () => {
             store.setPath.mockClear();
 
             spectator.detectChanges();
-            spectator.flushEffects();
+            spectator.detectChanges();
 
             expect(store.setPath).toHaveBeenCalledWith('/documents/');
+        });
+
+        it('should read the site row as the site root, not as no location at all', () => {
+            // The tree tells its site row apart from a folder by carrying an empty path. As a
+            // *location* that means the site root, which is a different thing from all site
+            // content — and all site content is what an absent location means. Without this
+            // translation the two collapse into each other and choosing the site row silently
+            // lands on the flat whole-site view.
+            const siteRow: DotFolderTreeNodeItem = {
+                key: 'site',
+                label: 'demo.dotcms.com',
+                data: {
+                    id: 'site-123',
+                    hostname: 'demo.dotcms.com',
+                    path: '',
+                    type: 'site'
+                },
+                leaf: false
+            };
+
+            store.selectedNode.mockReturnValue(siteRow);
+            store.setPath.mockClear();
+
+            spectator.detectChanges();
+            spectator.detectChanges();
+
+            expect(store.setPath).toHaveBeenCalledWith('/');
         });
 
         it('should not set path when selectedNode is null', () => {
@@ -1797,7 +4513,7 @@ describe('DotContentDriveShellComponent', () => {
             store.setPath.mockClear();
 
             spectator.detectChanges();
-            spectator.flushEffects();
+            spectator.detectChanges();
 
             expect(store.setPath).not.toHaveBeenCalled();
         });
@@ -1811,7 +4527,8 @@ describe('DotContentDriveShellComponent', () => {
                 ...MOCK_ITEMS[0],
                 type: 'folder',
                 path: '/documents/',
-                identifier: 'folder-123'
+                identifier: 'folder-123',
+                inode: 'folder-inode-123'
             };
 
             store.currentSite.mockReturnValue(MOCK_SITES[0]);
@@ -1829,12 +4546,41 @@ describe('DotContentDriveShellComponent', () => {
                     path: '/documents/',
                     hostname: MOCK_SITES[0].hostname,
                     id: 'folder-123',
+                    inode: 'folder-inode-123',
                     fromTable: true
                 },
                 key: 'folder-123',
                 label: '/documents/',
                 leaf: false
             });
+        });
+
+        it('should carry the folder defaultBaseType into the selected node', () => {
+            spectator.detectChanges();
+
+            const folderItem = {
+                ...MOCK_ITEMS[0],
+                type: 'folder',
+                path: '/app/',
+                identifier: 'app',
+                inode: 'app-inode',
+                defaultBaseType: 'DOTASSET'
+            };
+
+            store.currentSite.mockReturnValue(MOCK_SITES[0]);
+            store.setSelectedNode.mockClear();
+
+            const folderListView = spectator.debugElement.query(
+                By.directive(DotFolderListViewComponent)
+            );
+
+            spectator.triggerEventHandler(folderListView, 'doubleClick', folderItem);
+
+            expect(store.setSelectedNode).toHaveBeenCalledWith(
+                expect.objectContaining({
+                    data: expect.objectContaining({ defaultBaseType: 'DOTASSET' })
+                })
+            );
         });
 
         it('should call navigationService.editContent when double clicking a content item', () => {
@@ -1864,7 +4610,7 @@ describe('DotContentDriveShellComponent', () => {
             spectator.detectChanges();
 
             const mockEvent = {
-                preventDefault: jest.fn()
+                preventDefault: vi.fn()
             } as unknown as MouseEvent;
             const contentlet = MOCK_ITEMS[0];
 
@@ -1911,20 +4657,101 @@ describe('DotContentDriveShellComponent', () => {
         });
     });
 
+    /**
+     * #37896 FR-001/FR-002: Upload is always offered, and always holds Import CSV, because an import
+     * places rows by its CSV rather than in the browsed folder. The upload types it lists still
+     * follow the folder: none without CAN_ADD_CHILDREN, only the pinned one when the folder pins one.
+     */
+    describe('upload menu — Import CSV', () => {
+        beforeEach(() => {
+            spectator.detectChanges();
+        });
+
+        const openViaButton = (targetFolder?: DotFolderTreeNodeData) => {
+            store.selectedNode.mockReturnValue({ data: targetFolder } as DotFolderTreeNodeItem);
+            spectator.triggerEventHandler(
+                spectator.debugElement.query(By.css('[data-testid="toolbar"]')),
+                'upload',
+                { currentTarget: document.createElement('button'), stopPropagation: vi.fn() }
+            );
+            spectator.detectChanges();
+        };
+
+        const importEntry = () =>
+            spectator.query(byTestId('upload-selector-import-csv'), { root: true });
+
+        it('should offer both upload types and Import CSV where the user can add children', () => {
+            openViaButton(TARGET_FOLDER_DATA);
+
+            expect(
+                spectator.query(DotUploadTypeSelectorComponent)?.$allowedBaseTypes()
+            ).toBeUndefined();
+            expect(importEntry()).toBeTruthy();
+        });
+
+        it('should offer only Import CSV where the user cannot add children', () => {
+            canAddChildrenSignal.set(false);
+
+            openViaButton(TARGET_FOLDER_DATA);
+
+            expect(spectator.query(DotUploadTypeSelectorComponent)).toBeFalsy();
+            expect(
+                spectator.query(byTestId('upload-selector-settings-hint'), { root: true })
+            ).toBeFalsy();
+            expect(importEntry()).toBeTruthy();
+        });
+
+        it('should offer the pinned type and Import CSV in a folder that pins one', () => {
+            openViaButton({
+                ...TARGET_FOLDER_DATA,
+                defaultBaseType: 'FILEASSET'
+            } as DotFolderTreeNodeData);
+
+            expect(spectator.query(DotUploadTypeSelectorComponent)?.$allowedBaseTypes()).toEqual([
+                'FILEASSET'
+            ]);
+            expect(importEntry()).toBeTruthy();
+        });
+
+        it('should open the import dialog from Import CSV', () => {
+            openViaButton(TARGET_FOLDER_DATA);
+
+            spectator.click(importEntry() as HTMLElement);
+
+            expect(store.setDialog).toHaveBeenCalledWith(
+                expect.objectContaining({ type: DIALOG_TYPE.IMPORT })
+            );
+        });
+
+        it('should not offer Import CSV for dropped files, which always upload', () => {
+            spectator.triggerEventHandler(
+                spectator.debugElement.query(By.css('[data-testid="dropzone"]')),
+                'uploadFiles',
+                { files: createFileList([createFile()]), targetFolder: TARGET_FOLDER_DATA }
+            );
+            spectator.detectChanges();
+
+            expect(spectator.query(DotUploadTypeSelectorComponent)).toBeTruthy();
+            expect(importEntry()).toBeFalsy();
+        });
+    });
+
     describe('onUpload', () => {
-        it('should open the upload selector dialog instead of the file picker directly', () => {
+        it('should open the upload menu instead of the file picker directly', () => {
             spectator.detectChanges();
 
             const fileInput = spectator.query('input[type="file"]') as HTMLInputElement;
-            const clickSpy = jest.spyOn(fileInput, 'click');
+            const clickSpy = vi.spyOn(fileInput, 'click');
 
             const toolbar = spectator.debugElement.query(By.css('[data-testid="toolbar"]'));
 
-            spectator.triggerEventHandler(toolbar, 'upload', undefined);
+            spectator.triggerEventHandler(toolbar, 'upload', {
+                currentTarget: document.createElement('button'),
+                stopPropagation: vi.fn()
+            });
+            spectator.detectChanges();
 
-            expect(store.setDialog).toHaveBeenCalledWith(
-                expect.objectContaining({ type: DIALOG_TYPE.UPLOAD_SELECTOR })
-            );
+            expect(spectator.query(DotUploadTypeSelectorComponent)).toBeTruthy();
             expect(clickSpy).not.toHaveBeenCalled();
         });
     });
@@ -1943,5 +4770,1133 @@ describe('DotContentDriveShellComponent', () => {
 
             expect(store.resetContextMenu).toHaveBeenCalled();
         });
+    });
+
+    /**
+     * The folder dialogs follow the URL like the panels (#37759, US8): New Folder, Folder Settings
+     * and Edit Permissions each write a param while open (FR-030), Back closes them (FR-032).
+     */
+    describe('folder dialogs in the URL', () => {
+        const PERMISSIONS_DIALOG: DotContentDriveDialog = {
+            type: 'FOLDER_PERMISSIONS' as DotContentDriveDialog['type'],
+            header: 'Edit-Permissions',
+            payload: { identifier: 'folder-1' } as unknown as DotContentDriveDialog['payload']
+        };
+        const SETTINGS_DIALOG: DotContentDriveDialog = {
+            type: DIALOG_TYPE.FOLDER,
+            header: 'content-drive.dialog.folder.header.edit',
+            // A complete folder: the real folder dialog renders here and reads its fields.
+            payload: {
+                type: 'folder',
+                identifier: 'folder-1',
+                inode: 'folder-inode-1',
+                name: 'blog',
+                path: '/blog/',
+                title: 'Blog',
+                sortOrder: 0,
+                showOnMenu: false,
+                filesMasks: '',
+                defaultFileType: 'FileAsset',
+                permissions: [PERMISSIONS_TYPE.EDIT]
+            } satisfies DotContentDriveActionableFolder
+        };
+        const NEW_FOLDER_DIALOG: DotContentDriveDialog = {
+            type: DIALOG_TYPE.FOLDER,
+            header: 'content-drive.dialog.folder.header'
+        };
+
+        /**
+         * The last URL the shell wrote carries these query params, among others; a `null` one is
+         * absent from it.
+         */
+        const expectLastUrlParams = (params: Record<string, string | null>) => {
+            const written = lastWrittenParams(location);
+
+            for (const [key, value] of Object.entries(params)) {
+                expect(written[key], key).toBe(value ?? undefined);
+            }
+        };
+
+        describe('Edit Permissions', () => {
+            it('opens the permissions JSP dialog, with the config the context menu used', () => {
+                dialogSignal.set(PERMISSIONS_DIALOG);
+                spectator.detectChanges();
+
+                expect(dialogServiceOpen).toHaveBeenCalledWith(
+                    DotJspIframeDialogComponent,
+                    expect.objectContaining({
+                        header: 'Edit-Permissions',
+                        width: 'min(92vw, 75rem)',
+                        closable: true,
+                        closeOnEscape: true,
+                        data: {
+                            url: '/html/portlet/ext/folders/permissions.jsp?folderIdentifier=folder-1&popup=true',
+                            titleKey: 'Permissions',
+                            emptyKey: 'dot.permissions.iframe.dialog.no-asset',
+                            testIdPrefix: 'permissions'
+                        }
+                    })
+                );
+            });
+
+            it("does not show the shell's own dialog for it", () => {
+                dialogSignal.set(PERMISSIONS_DIALOG);
+                spectator.detectChanges();
+
+                expect(
+                    (
+                        spectator.component as unknown as { $dialogVisible: () => boolean }
+                    ).$dialogVisible()
+                ).toBe(false);
+            });
+
+            it('clears the store dialog when the permissions dialog closes', () => {
+                dialogSignal.set(PERMISSIONS_DIALOG);
+                spectator.detectChanges();
+
+                permissionsDialogClose$.next(undefined);
+
+                expect(store.closeDialog).toHaveBeenCalled();
+            });
+        });
+
+        it.each([
+            ['New Folder', NEW_FOLDER_DIALOG, { createFolder: 'true' }],
+            ['Folder Settings', SETTINGS_DIALOG, { editFolder: 'folder-1' }],
+            ['Edit Permissions', PERMISSIONS_DIALOG, { folderPermissions: 'folder-1' }]
+        ])(
+            'names %s in the URL while it is open, with one history entry',
+            (_label, dialog, param) => {
+                spectator.detectChanges();
+                (location.go as Mock).mockClear();
+
+                dialogSignal.set(dialog);
+                spectator.detectChanges();
+
+                expectLastUrlParams({
+                    createFolder: null,
+                    editFolder: null,
+                    folderPermissions: null,
+                    ...param
+                });
+                expect(location.go).toHaveBeenCalledTimes(1);
+            }
+        );
+
+        it('removes the param with replaceState when the dialog closes', () => {
+            dialogSignal.set(SETTINGS_DIALOG);
+            spectator.detectChanges();
+            (location.go as Mock).mockClear();
+            (location.replaceState as Mock).mockClear();
+
+            dialogSignal.set(undefined);
+            spectator.detectChanges();
+
+            expectLastUrlParams({ editFolder: null });
+            expect(location.replaceState).toHaveBeenCalledTimes(1);
+            expect(location.go).not.toHaveBeenCalled();
+        });
+
+        it('writes no folder param for the other dialogs', () => {
+            dialogSignal.set({ type: DIALOG_TYPE.ACTION_CENTER, header: 'Workflow Center' });
+            spectator.detectChanges();
+
+            expectLastUrlParams({ createFolder: null, editFolder: null, folderPermissions: null });
+        });
+
+        describe('browser Back', () => {
+            const popstate = (url: string) =>
+                (location.subscribe as Mock).mock.calls[0][0]({ url });
+
+            it('closes Folder Settings when Back drops its param', () => {
+                dialogSignal.set(SETTINGS_DIALOG);
+                spectator.detectChanges();
+
+                popstate('/c/content-drive?path=/foo');
+
+                expect(store.closeDialog).toHaveBeenCalled();
+            });
+
+            it('closes the permissions dialog when Back drops its param', () => {
+                dialogSignal.set(PERMISSIONS_DIALOG);
+                spectator.detectChanges();
+
+                popstate('/c/content-drive?path=/foo');
+
+                expect(permissionsDialogRef.close).toHaveBeenCalled();
+            });
+
+            it('leaves a folder dialog open when Back keeps its param', () => {
+                dialogSignal.set(SETTINGS_DIALOG);
+                spectator.detectChanges();
+
+                popstate('/c/content-drive?editFolder=folder-1');
+
+                expect(store.closeDialog).not.toHaveBeenCalled();
+            });
+        });
+    });
+
+    /**
+     * Content Drive opens content through one `injectEditContentPanel` binding (#38303): one request
+     * for either editor, handed to the opener, which picks the editor and opens it. The shell only
+     * reacts to the five panel events.
+     */
+    describe('Edit Content side panel', () => {
+        // Drives the module-scope signal backing the nav service mock's readonly `$editPanelRequest`,
+        // as the real service sets it on open and close.
+        const setPanelRequest = (value: DotEditContentRequest | null) => {
+            editPanelRequestSignal.set(value);
+        };
+
+        const EDIT_REQUEST: DotEditContentRequest = {
+            mode: 'edit',
+            inode: 'inode-1',
+            identifier: 'id-1',
+            contentType: 'Blog',
+            languageId: 1,
+            title: 'My content',
+            portletId: 'content-drive'
+        };
+
+        const CREATE_REQUEST: DotEditContentRequest = {
+            mode: DOT_EDIT_CONTENT_MODE.NEW,
+            contentType: 'ct-1',
+            portletId: 'content-drive'
+        };
+
+        /** The content the shell opened last through the opener. */
+        const openedContent = (): OpenedContent => {
+            const content = opener.opened.at(-1);
+
+            expect(
+                content,
+                'the shell opens content through DotEditContentOpenerService'
+            ).toBeDefined();
+
+            return content as OpenedContent;
+        };
+
+        /** The request the shell handed the opener, read through the signal it binds. */
+        const requestOf = (content: OpenedContent): DotEditContentRequest =>
+            isSignal(content.request) ? content.request() : content.request;
+
+        /** Opens the panel on a request, as the navigation service does, and returns what the shell opened. */
+        const openOn = (request: DotEditContentRequest): OpenedContent => {
+            setPanelRequest(request);
+            spectator.detectChanges();
+
+            return openedContent();
+        };
+
+        it.each([
+            ['an edit', EDIT_REQUEST],
+            ['a create', CREATE_REQUEST]
+        ])('opens %s through the opener, once, on the request', (_label, request) => {
+            const content = openOn(request);
+
+            expect(opener.open).toHaveBeenCalledTimes(1);
+            expect(requestOf(content)).toEqual(request);
+            expect(content.options.injector).toBeDefined();
+        });
+
+        /**
+         * The opener writes the panel to the URL and closes it on Back (#38303, FR-044 to FR-048).
+         * Content Drive's folder for a create is its own `path` param, already in the URL, so it
+         * passes no extra params.
+         */
+        it.each([
+            ['an edit', EDIT_REQUEST],
+            ['a create', CREATE_REQUEST]
+        ])('asks the opener to write %s to the URL, with no extra params', (_label, request) => {
+            const { options } = openOn(request);
+
+            expect(options.url).toEqual({});
+        });
+
+        it('writes none of the panel params itself, from open to close', () => {
+            spectator.detectChanges();
+            const content = openOn(EDIT_REQUEST);
+            content.options.saved?.({ identifier: 'id-1', languageId: 1 } as DotCMSContentlet);
+            content.ref.close();
+            setPanelRequest(null);
+            spectator.detectChanges();
+
+            const written = urlWrites(location).map(({ url }) => paramsOf(url));
+            expect(written.length).toBeGreaterThan(0);
+            for (const params of written) {
+                expect(Object.keys(params).filter((key) => PANEL_PARAM_KEYS.includes(key))).toEqual(
+                    []
+                );
+            }
+            // No entry of its own either: the opener pushes the panel's.
+            expect(location.go).not.toHaveBeenCalled();
+        });
+
+        // Back is the service's: it restores the params and asks the panel to close (FR-047).
+        it('asks the panel nothing on Back itself', () => {
+            const { ref } = openOn(EDIT_REQUEST);
+
+            (location.subscribe as Mock).mock.calls[0][0]({ url: '/content-drive?path=/foo' });
+
+            expect(ref.requestClose).not.toHaveBeenCalled();
+            expect(location.replaceState).not.toHaveBeenCalledWith(
+                expect.stringContaining('editContent')
+            );
+        });
+
+        it('opens no editor through the side-panel service itself: the opener picks and opens it', () => {
+            setPanelRequest(EDIT_REQUEST);
+            spectator.detectChanges();
+
+            // Counted, not `not.toHaveBeenCalled()`: a failure would print the call's config, whose
+            // injector is too large to format.
+            expect(sidePanels.open.mock.calls.length, 'panels opened by the shell itself').toBe(0);
+        });
+
+        /**
+         * "Switch to the old editor": the navigation service forces the legacy editor and replaces
+         * the request in one go. The shell closes the open panel, without reporting a close, and
+         * reopens it in the legacy editor in the same pass, with no tick to wait for (#38303).
+         */
+        it('reopens the panel in the legacy editor when the navigation service switches to it', () => {
+            const first = openOn(EDIT_REQUEST);
+
+            forceLegacyEditorSignal.set(true);
+            setPanelRequest({ ...EDIT_REQUEST });
+            spectator.detectChanges();
+
+            expect(first.ref.isClosed).toBe(true);
+            expect(navigationService.closeEditPanel).not.toHaveBeenCalled();
+            expect(opener.open).toHaveBeenCalledTimes(2);
+            expect(first.options.editor).toBeUndefined();
+            expect(openedContent().options.editor).toBe(DOT_CONTENT_EDITOR.LEGACY);
+            expect(requestOf(openedContent())).toEqual(EDIT_REQUEST);
+            // The reopened panel takes the history entry of the one it replaces, so Back still
+            // leaves it in one step, as before the opener wrote the URL.
+            expect(first.options.url).toEqual({});
+            expect(openedContent().options.url).toEqual({ inPlace: true });
+        });
+
+        it('closes the panel when the request is cleared, without reporting a close', () => {
+            const content = openOn(EDIT_REQUEST);
+
+            setPanelRequest(null);
+            spectator.detectChanges();
+
+            expect(content.ref.isClosed).toBe(true);
+            // Cleared by the navigation service already: nothing to report back to it.
+            expect(navigationService.closeEditPanel).not.toHaveBeenCalled();
+        });
+
+        /**
+         * The five panel events, whichever editor showed (#38303, FR-007 to FR-017). The list
+         * refreshes quietly on every save and on every close, since a move or a language switch in
+         * the legacy editor sends no event of its own.
+         */
+        describe('panel events', () => {
+            // A save refreshes the list through the content change notification, once, at any
+            // depth (T174), so the panel needs no handler of its own for it.
+            it('leaves the refresh on a save to the content change notification', () => {
+                const content = openOn(CREATE_REQUEST);
+
+                expect(content.options.saved).toBeUndefined();
+                expect(content.ref.isClosed).toBe(false);
+            });
+
+            /**
+             * #38303, T174: every save and delete in a side panel, at any depth (a relationship's
+             * "New" inside the panel Content Drive opened), refreshes the list quietly, for as long
+             * as the portlet lives.
+             */
+            it.each([
+                ['a save', DotContentChangeKind.SAVED, 0],
+                ['a save in a stacked panel', DotContentChangeKind.SAVED, 1],
+                ['a delete', DotContentChangeKind.DELETED, 2]
+            ] as const)('refreshes the list quietly on %s in any panel', (_label, kind, depth) => {
+                spectator.inject(DotContentChangeService).notify({
+                    kind,
+                    contentlet: { identifier: 'id-9', inode: 'inode-9' } as DotCMSContentlet,
+                    depth
+                });
+
+                expect(store.reloadContentDrive).toHaveBeenCalledTimes(1);
+                expect(store.reloadContentDrive).toHaveBeenCalledWith({ quiet: true });
+                expect(navigationService.closeEditPanel).not.toHaveBeenCalled();
+            });
+
+            // A lock changed in a panel: the row takes it from the reported content, with no list
+            // request (#38379).
+            it('gives the row a lock changed in a panel, without reloading the list', () => {
+                const contentlet = {
+                    identifier: 'id-9',
+                    inode: 'inode-9',
+                    locked: true
+                } as DotCMSContentlet;
+
+                spectator.inject(DotContentChangeService).notify({
+                    kind: DotContentChangeKind.LOCKED,
+                    contentlet,
+                    depth: 0
+                });
+
+                expect(store.updateItemLock).toHaveBeenCalledWith(contentlet);
+                expect(store.reloadContentDrive).not.toHaveBeenCalled();
+            });
+
+            // Under a Locked status filter the lock decides which rows belong in the list, so the
+            // list is reloaded quietly as well as the row patched (#38379).
+            it('also reloads the list quietly when the status filter includes Locked', () => {
+                filtersSignal.set({ status: ['LOCKED'] });
+                const contentlet = {
+                    identifier: 'id-9',
+                    inode: 'inode-9',
+                    locked: false
+                } as DotCMSContentlet;
+
+                spectator.inject(DotContentChangeService).notify({
+                    kind: DotContentChangeKind.LOCKED,
+                    contentlet,
+                    depth: 0
+                });
+
+                expect(store.updateItemLock).toHaveBeenCalledWith(contentlet);
+                expect(store.reloadContentDrive).toHaveBeenCalledWith({ quiet: true });
+            });
+
+            it('clears the request, then refreshes the list quietly, when the panel closes itself', () => {
+                const content = openOn(EDIT_REQUEST);
+
+                content.ref.close();
+
+                expect(navigationService.closeEditPanel).toHaveBeenCalledTimes(1);
+                expect(store.reloadContentDrive).toHaveBeenCalledWith({ quiet: true });
+                expect(
+                    (navigationService.closeEditPanel as Mock).mock.invocationCallOrder[0]
+                ).toBeLessThan((store.reloadContentDrive as Mock).mock.invocationCallOrder[0]);
+            });
+
+            // The first save of a new page in the legacy editor names the page to open, as it does
+            // from Content Search (#37759, FR-008). The editor closes itself right after; the route
+            // change leaves the list, so neither the request nor that close refreshes it.
+            it('closes the panel and opens the page editor when the editor names a page, refreshing nothing', () => {
+                const content = openOn(CREATE_REQUEST);
+
+                content.options.pageEditorRequested?.({ url: '/blog/new-page', languageId: 2 });
+                content.ref.close();
+
+                expect(navigationService.closeEditPanel).toHaveBeenCalled();
+                expect(store.reloadContentDrive).not.toHaveBeenCalled();
+                expect(routerService.goToEditPage).toHaveBeenCalledWith({
+                    url: '/blog/new-page',
+                    language_id: 2
+                });
+            });
+
+            it('refreshes the list again on the next close once the page editor was asked for', () => {
+                const content = openOn(CREATE_REQUEST);
+                content.options.pageEditorRequested?.({ url: '/blog/new-page', languageId: 2 });
+                content.ref.close();
+                setPanelRequest(null);
+                spectator.detectChanges();
+
+                const next = openOn(EDIT_REQUEST);
+                next.ref.close();
+
+                expect(store.reloadContentDrive).toHaveBeenCalledTimes(1);
+                expect(store.reloadContentDrive).toHaveBeenCalledWith({ quiet: true });
+            });
+
+            /**
+             * The save that creates new content in the new editor (#38089). A new item whose type
+             * picks its own location can land outside what Content Drive shows: the user is told
+             * where it went (FR-017 to FR-019). A new page opens in the page editor instead
+             * (FR-020), as it does from the legacy editor.
+             */
+            describe('the save that creates new content', () => {
+                const getFolderById = () =>
+                    spectator.inject(DotFolderService).getFolderById as Mock;
+                const messageGet = () => spectator.inject(DotMessageService).get as Mock;
+
+                beforeEach(() => {
+                    getFolderById().mockReturnValue(of({ path: '/news/' }));
+                });
+
+                /** Opens a create, shown in the given editor. */
+                const openCreate = (
+                    editor: DotContentEditor = DOT_CONTENT_EDITOR.NEW
+                ): OpenedContent => {
+                    const content = openOn(CREATE_REQUEST);
+                    content.options.editorResolved?.(editor);
+
+                    return content;
+                };
+
+                /** Announces a save, by default the one that created content (`created`) at depth 0. */
+                const save = (
+                    contentlet: Partial<DotCMSContentlet>,
+                    change: { depth?: number; created?: boolean } = {}
+                ) =>
+                    spectator.inject(DotContentChangeService).notify({
+                        kind:
+                            (change.created ?? true)
+                                ? DotContentChangeKind.CREATED
+                                : DotContentChangeKind.SAVED,
+                        contentlet: {
+                            identifier: 'new-id',
+                            inode: 'new-inode',
+                            baseType: 'CONTENT',
+                            languageId: 1,
+                            ...contentlet
+                        } as DotCMSContentlet,
+                        depth: change.depth ?? 0
+                    });
+
+                const SAVED_LOCATION = expect.objectContaining({
+                    severity: 'info',
+                    summary: 'content-drive.saved-location.summary'
+                });
+
+                const ON_OTHER_SITE = {
+                    host: 'site-002',
+                    hostName: 'marketing.example.com',
+                    folder: 'folder-9'
+                };
+                const ON_THIS_SITE_IN_BLOG = {
+                    host: 'site-001',
+                    hostName: 'demo.com',
+                    folder: 'folder-blog'
+                };
+                const ON_SYSTEM_HOST = {
+                    host: SYSTEM_HOST.identifier,
+                    hostName: 'System Host',
+                    folder: SYSTEM_FOLDER_ID
+                };
+
+                describe('saved outside the location being browsed', () => {
+                    it('names the site and folder the item was saved to, from the item itself', () => {
+                        store.path.mockReturnValue('/blog/');
+                        openCreate();
+
+                        save(ON_OTHER_SITE);
+
+                        expect(getFolderById()).toHaveBeenCalledWith('folder-9');
+                        expect(messageGet()).toHaveBeenCalledWith(
+                            'content-drive.saved-location.detail',
+                            'marketing.example.com',
+                            '/news/'
+                        );
+                        expect(messageService.add).toHaveBeenCalledWith(SAVED_LOCATION);
+                        expect(messageService.add).toHaveBeenCalledWith(
+                            expect.objectContaining({
+                                detail: 'content-drive.saved-location.detail'
+                            })
+                        );
+                    });
+
+                    // A type may declare its own `hostName` field, and the item's `hostName` is then
+                    // that field's value, not the site's name.
+                    it("names the site from its id, not from the item's hostName", () => {
+                        store.path.mockReturnValue('/blog/');
+                        openCreate();
+
+                        save({ ...ON_OTHER_SITE, hostName: 'a field value' });
+
+                        expect(spectator.inject(DotSiteService).getSiteById).toHaveBeenCalledWith(
+                            'site-002'
+                        );
+                        expect(messageGet()).toHaveBeenCalledWith(
+                            'content-drive.saved-location.detail',
+                            'marketing.example.com',
+                            '/news/'
+                        );
+                    });
+
+                    it('names the site the user is on without looking it up', () => {
+                        store.path.mockReturnValue('/blog/');
+                        openCreate();
+
+                        save({ ...ON_THIS_SITE_IN_BLOG, hostName: 'a field value' });
+
+                        expect(spectator.inject(DotSiteService).getSiteById).not.toHaveBeenCalled();
+                        expect(messageGet()).toHaveBeenCalledWith(
+                            'content-drive.saved-location.detail',
+                            'demo.com',
+                            '/news/'
+                        );
+                    });
+
+                    it("names a site's root as the root, without looking a folder up", () => {
+                        store.path.mockReturnValue('/blog/');
+                        openCreate();
+
+                        save({ ...ON_THIS_SITE_IN_BLOG, folder: SYSTEM_FOLDER_ID });
+
+                        expect(getFolderById()).not.toHaveBeenCalled();
+                        expect(messageGet()).toHaveBeenCalledWith(
+                            'content-drive.saved-location.detail-root',
+                            'demo.com'
+                        );
+                        expect(messageService.add).toHaveBeenCalledWith(SAVED_LOCATION);
+                    });
+
+                    it('names the site only when the folder cannot be looked up', () => {
+                        store.path.mockReturnValue('/blog/');
+                        getFolderById().mockReturnValue(throwError(() => new Error('404')));
+                        openCreate();
+
+                        save(ON_OTHER_SITE);
+
+                        expect(messageGet()).toHaveBeenCalledWith(
+                            'content-drive.saved-location.detail-site',
+                            'marketing.example.com'
+                        );
+                        expect(messageService.add).toHaveBeenCalledWith(SAVED_LOCATION);
+                    });
+
+                    it.each([
+                        ['a folder', '/blog/'],
+                        ["the site's root", '/']
+                    ])(
+                        'tells the user about System Host content saved while browsing %s',
+                        (_label, path) => {
+                            store.path.mockReturnValue(path);
+                            openCreate();
+
+                            save(ON_SYSTEM_HOST);
+
+                            expect(messageService.add).toHaveBeenCalledWith(SAVED_LOCATION);
+                        }
+                    );
+
+                    it('tells the user about System Host content while all site content leaves System Host out', () => {
+                        store.path.mockReturnValue(undefined);
+                        filtersSignal.set({ sharedAssets: 'false' });
+                        openCreate();
+
+                        save(ON_SYSTEM_HOST);
+
+                        expect(messageService.add).toHaveBeenCalledWith(SAVED_LOCATION);
+                    });
+                });
+
+                describe('saved where the user is looking', () => {
+                    it('says nothing for an item saved in the folder being browsed, whatever the filters show', () => {
+                        store.path.mockReturnValue('/blog/');
+                        filtersSignal.set({ contentType: ['SomethingElse'] });
+                        getFolderById().mockReturnValue(of({ path: '/blog/' }));
+                        openCreate();
+
+                        save(ON_THIS_SITE_IN_BLOG);
+
+                        expect(messageService.add).not.toHaveBeenCalledWith(SAVED_LOCATION);
+                    });
+
+                    it('says nothing for an item saved anywhere on the site while all its content is browsed', () => {
+                        store.path.mockReturnValue(undefined);
+                        openCreate();
+
+                        save(ON_THIS_SITE_IN_BLOG);
+
+                        expect(getFolderById()).not.toHaveBeenCalled();
+                        expect(messageService.add).not.toHaveBeenCalledWith(SAVED_LOCATION);
+                    });
+
+                    it('says nothing for System Host content while System Host is browsed', () => {
+                        store.path.mockReturnValue(SYSTEM_HOST_PATH);
+                        openCreate();
+
+                        save(ON_SYSTEM_HOST);
+
+                        expect(messageService.add).not.toHaveBeenCalledWith(SAVED_LOCATION);
+                    });
+
+                    it('says nothing for System Host content while all site content includes it', () => {
+                        store.path.mockReturnValue(undefined);
+                        filtersSignal.set({ sharedAssets: 'true' });
+                        openCreate();
+
+                        save(ON_SYSTEM_HOST);
+
+                        expect(messageService.add).not.toHaveBeenCalledWith(SAVED_LOCATION);
+                    });
+                });
+
+                describe('saves that never tell where the item went', () => {
+                    it.each([
+                        ['a later save of the item', { created: false }],
+                        [
+                            'a save from a panel stacked inside the one Content Drive opened',
+                            { depth: 1 }
+                        ]
+                    ])('says nothing for %s', (_label, change) => {
+                        store.path.mockReturnValue('/blog/');
+                        openCreate();
+
+                        save(ON_OTHER_SITE, change);
+
+                        expect(messageService.add).not.toHaveBeenCalledWith(SAVED_LOCATION);
+                    });
+
+                    it('says nothing for a save in the legacy editor', () => {
+                        store.path.mockReturnValue('/blog/');
+                        openCreate(DOT_CONTENT_EDITOR.LEGACY);
+
+                        save(ON_OTHER_SITE);
+
+                        expect(messageService.add).not.toHaveBeenCalledWith(SAVED_LOCATION);
+                    });
+
+                    it('says nothing for a new page, which opens in the page editor instead', () => {
+                        store.path.mockReturnValue('/blog/');
+                        openCreate();
+
+                        save({
+                            ...ON_OTHER_SITE,
+                            baseType: DotCMSBaseTypesContentTypes.HTMLPAGE,
+                            url: '/news/page'
+                        });
+
+                        expect(messageService.add).not.toHaveBeenCalledWith(SAVED_LOCATION);
+                    });
+                });
+
+                describe('a new page', () => {
+                    it('closes the panel and opens the page editor on it, in the saved language, refreshing nothing', () => {
+                        openCreate();
+
+                        save({
+                            baseType: DotCMSBaseTypesContentTypes.HTMLPAGE,
+                            urlMap: '/blog/new-page',
+                            languageId: 2
+                        });
+
+                        expect(navigationService.closeEditPanel).toHaveBeenCalledTimes(1);
+                        expect(routerService.goToEditPage).toHaveBeenCalledWith({
+                            url: '/blog/new-page',
+                            language_id: 2
+                        });
+                        expect(store.reloadContentDrive).not.toHaveBeenCalled();
+                    });
+
+                    // The page editor opens a URL on the site the user is on unless told otherwise,
+                    // and the page may have been saved to another site.
+                    it('opens the page on the site it was saved to', () => {
+                        openCreate();
+
+                        save({
+                            baseType: DotCMSBaseTypesContentTypes.HTMLPAGE,
+                            urlMap: '/news/new-page',
+                            languageId: 1,
+                            host: 'site-002'
+                        });
+
+                        expect(routerService.goToEditPage).toHaveBeenCalledWith({
+                            url: '/news/new-page',
+                            language_id: 1,
+                            host_id: 'site-002'
+                        });
+                    });
+
+                    it('opens the page by its URL when it has no URL map', () => {
+                        openCreate();
+
+                        save({
+                            baseType: DotCMSBaseTypesContentTypes.HTMLPAGE,
+                            url: '/blog/other-page',
+                            languageId: 1
+                        });
+
+                        expect(routerService.goToEditPage).toHaveBeenCalledWith({
+                            url: '/blog/other-page',
+                            language_id: 1
+                        });
+                    });
+
+                    it.each([
+                        ['a later save of the page', { created: false }],
+                        ['a page saved from a stacked panel', { depth: 1 }]
+                    ])('stays in Content Drive for %s', (_label, change) => {
+                        openCreate();
+
+                        save(
+                            { baseType: DotCMSBaseTypesContentTypes.HTMLPAGE, url: '/blog/page' },
+                            change
+                        );
+
+                        expect(routerService.goToEditPage).not.toHaveBeenCalled();
+                        expect(store.reloadContentDrive).toHaveBeenCalledWith({ quiet: true });
+                    });
+
+                    it('stays in Content Drive for new content that is not a page', () => {
+                        store.path.mockReturnValue(undefined);
+                        openCreate();
+
+                        save({ ...ON_THIS_SITE_IN_BLOG, url: '/blog/item' });
+
+                        expect(routerService.goToEditPage).not.toHaveBeenCalled();
+                        expect(store.reloadContentDrive).toHaveBeenCalledWith({ quiet: true });
+                    });
+
+                    it('opens the page editor once for a page created in the legacy editor', () => {
+                        const content = openCreate(DOT_CONTENT_EDITOR.LEGACY);
+
+                        save({
+                            baseType: DotCMSBaseTypesContentTypes.HTMLPAGE,
+                            url: '/blog/legacy-page',
+                            languageId: 1
+                        });
+                        content.options.pageEditorRequested?.({
+                            url: '/blog/legacy-page',
+                            languageId: 1
+                        });
+
+                        expect(routerService.goToEditPage).toHaveBeenCalledTimes(1);
+                    });
+                });
+            });
+
+            // The editor closes right after a delete, and that close refreshes the list.
+            it('does nothing of its own on a delete, leaving the refresh to the close that follows', () => {
+                const content = openOn(EDIT_REQUEST);
+
+                content.options.deleted?.();
+
+                expect(navigationService.closeEditPanel).not.toHaveBeenCalled();
+                expect(store.reloadContentDrive).not.toHaveBeenCalled();
+
+                content.ref.close();
+
+                expect(store.reloadContentDrive).toHaveBeenCalledTimes(1);
+                expect(store.reloadContentDrive).toHaveBeenCalledWith({ quiet: true });
+            });
+        });
+
+        describe('folder tree force-collapse (transient, decoupled from the real preference)', () => {
+            it('forces the tree visually collapsed while the panel is open on narrow viewports, and clears the override on close', () => {
+                sidePanels.collapsesNavigation.mockReturnValue(true);
+                spectator.detectChanges();
+
+                setPanelRequest(EDIT_REQUEST);
+                spectator.detectChanges();
+                expect(store.setTreeForceCollapsed).toHaveBeenCalledWith(true);
+
+                setPanelRequest(null);
+                spectator.detectChanges();
+                expect(store.setTreeForceCollapsed).toHaveBeenCalledWith(false);
+            });
+
+            it('does not force a collapse on wide viewports', () => {
+                sidePanels.collapsesNavigation.mockReturnValue(false);
+                spectator.detectChanges();
+
+                setPanelRequest(EDIT_REQUEST);
+                spectator.detectChanges();
+
+                expect(store.setTreeForceCollapsed).toHaveBeenCalledWith(false);
+            });
+
+            // The whole point of the fix (issue: a panel-forced collapse used to leak into the
+            // real, shareable `isTreeExpanded` preference — see AC on the tree-collapse bug):
+            // the force-collapse override no longer reads `isTreeExpanded()` at all, so it behaves
+            // identically regardless of the user's real preference.
+            it('is independent of the real tree expanded/collapsed preference', () => {
+                store.isTreeExpanded.mockReturnValue(false);
+                sidePanels.collapsesNavigation.mockReturnValue(true);
+                spectator.detectChanges();
+
+                setPanelRequest(EDIT_REQUEST);
+                spectator.detectChanges();
+                expect(store.setTreeForceCollapsed).toHaveBeenCalledWith(true);
+
+                setPanelRequest(null);
+                spectator.detectChanges();
+                expect(store.setTreeForceCollapsed).toHaveBeenCalledWith(false);
+
+                // Never touches the real preference.
+                expect(store.setIsTreeExpanded).not.toHaveBeenCalled();
+            });
+        });
+    });
+
+    describe('Edit Code panel', () => {
+        const SOURCE_REQUEST: DotSourceEditorRequest = {
+            inode: 'vtl-inode',
+            title: 'header.vtl',
+            language: 'velocity'
+        };
+
+        /** The Edit Code panel the shell opened last: lazily loaded, on a `request`. */
+        const sourcePanel = (): OpenedPanel | undefined =>
+            sidePanels.opened
+                .filter(
+                    (panel) =>
+                        typeof (panel.component as Promise<unknown>).then === 'function' &&
+                        'request' in (panel.config.inputs ?? {})
+                )
+                .at(-1);
+
+        const openSourcePanel = () => {
+            sourceEditorSignal.set(SOURCE_REQUEST);
+            spectator.detectChanges();
+        };
+
+        it('opens the panel on the requested file, headed with its name', () => {
+            openSourcePanel();
+
+            const panel = sourcePanel();
+            expect((panel?.config.inputs?.['request'] as () => unknown)()).toEqual(SOURCE_REQUEST);
+            expect((panel?.config.heading as () => string)()).toBe('header.vtl');
+        });
+
+        it('opens no panel while no file is open', () => {
+            spectator.detectChanges();
+
+            expect(sourcePanel()).toBeUndefined();
+        });
+
+        // The panel closes itself right after a save, so the save itself only refreshes.
+        it('refreshes the list quietly on save', () => {
+            openSourcePanel();
+
+            (sourcePanel()?.config.outputs?.['saved'] as () => void)();
+
+            expect(store.reloadContentDrive).toHaveBeenCalledWith({ quiet: true });
+            expect(store.closeSourceEditor).not.toHaveBeenCalled();
+        });
+
+        it('clears the request when the panel closes itself', () => {
+            openSourcePanel();
+
+            sourcePanel()?.ref.close();
+
+            expect(store.closeSourceEditor).toHaveBeenCalledTimes(1);
+        });
+
+        /**
+         * A history entry of its own, so Back pops the panel through its prompt instead of leaving
+         * Content Drive. Edit Code is not opened through the opener, so the shell registers it with
+         * the service the opener uses, which writes, restores and clears it (#38303, FR-044).
+         */
+        it('registers the open file with the panel URL service, by inode, once', () => {
+            spectator.detectChanges();
+            const panelUrl = spectator.inject(DotPanelUrlStateService);
+
+            openSourcePanel();
+            sourceEditorSignal.set({ ...SOURCE_REQUEST, title: 'header (copy).vtl' });
+            spectator.detectChanges();
+
+            expect(panelUrl.register).toHaveBeenCalledTimes(1);
+            const [ref, params] = (panelUrl.register as unknown as Mock).mock.calls[0];
+            expect(ref === sourcePanel()?.ref).toBe(true);
+            expect(params).toEqual({ editCode: 'vtl-inode' });
+        });
+
+        it('writes no editCode itself, and leaves Back to the service', () => {
+            spectator.detectChanges();
+            openSourcePanel();
+
+            (location.subscribe as Mock).mock.calls[0][0]({ url: '/content-drive?path=/foo' });
+
+            expect(sourcePanel()?.ref.requestClose).not.toHaveBeenCalled();
+            expect(location.go).not.toHaveBeenCalled();
+            expect(urlWrites(location).some(({ url }) => 'editCode' in paramsOf(url))).toBe(false);
+        });
+    });
+
+    describe('extra columns (Show In List)', () => {
+        beforeEach(() => spectator.detectChanges());
+
+        it('should map Show In List fields to typed table columns by data/field type', () => {
+            showInListFieldsSignal.set([
+                { variable: 'summary', name: 'Summary', dataType: 'TEXT', fieldType: 'Text' },
+                { variable: 'count', name: 'Count', dataType: 'INTEGER', fieldType: 'Text' },
+                { variable: 'active', name: 'Active', dataType: 'BOOL', fieldType: 'Checkbox' },
+                { variable: 'pub', name: 'Published', dataType: 'DATE', fieldType: 'Date' },
+                { variable: 'evt', name: 'Event', dataType: 'DATE', fieldType: 'Date-and-Time' },
+                { variable: 'clock', name: 'Clock', dataType: 'DATE', fieldType: 'Time' }
+            ] as DotCMSContentTypeField[]);
+            spectator.detectChanges();
+
+            expect(spectator.component.$extraColumns()).toEqual([
+                expect.objectContaining({ field: 'summary', header: 'Summary', type: 'text' }),
+                expect.objectContaining({ field: 'count', type: 'number' }),
+                expect.objectContaining({ field: 'active', type: 'boolean' }),
+                expect.objectContaining({ field: 'pub', type: 'date' }),
+                expect.objectContaining({ field: 'evt', type: 'datetime' }),
+                expect.objectContaining({ field: 'clock', type: 'time' })
+            ]);
+        });
+
+        it('should type a True/False Radio or Select field as a boolean column', () => {
+            // The reported case: dotCMS's own Radio help text tells users to author a True/False
+            // field as `True|1` / `False|0`, and the product ships `Host.runDashboard` in exactly
+            // that shape. Only Checkbox was covered before, which is why the boolean column's
+            // rendering shipped untested for these two.
+            showInListFieldsSignal.set([
+                { variable: 'boolRadio', name: 'Bool Radio', dataType: 'BOOL', fieldType: 'Radio' },
+                {
+                    variable: 'boolSelect',
+                    name: 'Bool Select',
+                    dataType: 'BOOL',
+                    fieldType: 'Select'
+                }
+            ] as DotCMSContentTypeField[]);
+            spectator.detectChanges();
+
+            expect(spectator.component.$extraColumns()).toEqual([
+                expect.objectContaining({ field: 'boolRadio', type: 'boolean' }),
+                expect.objectContaining({ field: 'boolSelect', type: 'boolean' })
+            ]);
+        });
+
+        it('should keep a non-boolean Radio or Select field a text column', () => {
+            showInListFieldsSignal.set([
+                { variable: 'size', name: 'Size', dataType: 'TEXT', fieldType: 'Radio' },
+                { variable: 'colour', name: 'Colour', dataType: 'TEXT', fieldType: 'Select' }
+            ] as DotCMSContentTypeField[]);
+            spectator.detectChanges();
+
+            expect(spectator.component.$extraColumns()).toEqual([
+                expect.objectContaining({ field: 'size', type: 'text' }),
+                expect.objectContaining({ field: 'colour', type: 'text' })
+            ]);
+        });
+
+        it('should expose no extra columns when there are no Show In List fields', () => {
+            showInListFieldsSignal.set([]);
+            spectator.detectChanges();
+
+            expect(spectator.component.$extraColumns()).toEqual([]);
+        });
+
+        it('should mark a column sortable only when the field is indexed', () => {
+            showInListFieldsSignal.set([
+                {
+                    variable: 'idx',
+                    name: 'Indexed',
+                    dataType: 'TEXT',
+                    fieldType: 'Text',
+                    indexed: true
+                },
+                {
+                    variable: 'noidx',
+                    name: 'Not indexed',
+                    dataType: 'TEXT',
+                    fieldType: 'Text',
+                    indexed: false
+                }
+            ] as DotCMSContentTypeField[]);
+            spectator.detectChanges();
+
+            expect(spectator.component.$extraColumns()).toEqual([
+                expect.objectContaining({ field: 'idx', sortable: true }),
+                expect.objectContaining({ field: 'noidx', sortable: false })
+            ]);
+        });
+
+        it('should map Image/Binary/File fields to the image (thumbnail) column type', () => {
+            showInListFieldsSignal.set([
+                { variable: 'photo', name: 'Photo', dataType: 'SYSTEM', fieldType: 'Image' },
+                { variable: 'doc', name: 'Doc', dataType: 'SYSTEM', fieldType: 'Binary' },
+                { variable: 'attach', name: 'Attach', dataType: 'SYSTEM', fieldType: 'File' }
+            ] as DotCMSContentTypeField[]);
+            spectator.detectChanges();
+
+            expect(spectator.component.$extraColumns()).toEqual([
+                expect.objectContaining({ field: 'photo', type: 'image' }),
+                expect.objectContaining({ field: 'doc', type: 'image' }),
+                expect.objectContaining({ field: 'attach', type: 'image' })
+            ]);
+        });
+    });
+
+    /**
+     * Both surfaces agree once a delete ends (#37063 US6).
+     *
+     * The listing and the sidebar tree load separately, so refreshing one is not refreshing the
+     * other. A tree still offering a folder the listing has already dropped is how an author
+     * navigates into nothing.
+     */
+    describe('folder delete completion (#37063)', () => {
+        const deleteOutcome = (overrides = {}) => ({
+            actionName: 'Delete',
+            outcomeKind: 'folderDelete',
+            successCount: 1,
+            failedCount: 0,
+            skippedCount: 0,
+            backgrounded: true,
+            ...overrides
+        });
+
+        it('should say a stopped delete was cancelled, even when every folder it reached went', () => {
+            // As the bell says it: a cancelled run must not read as a clean one.
+            actionExecutionResultSignal.set(deleteOutcome({ cancelled: true }) as never);
+            spectator.detectChanges();
+
+            expect(messageService.add).toHaveBeenCalledWith(
+                expect.objectContaining({
+                    severity: 'warn',
+                    summary: 'content-drive.delete.toast.cancelled',
+                    detail: expect.stringContaining('content-drive.delete.toast.cancelled-detail')
+                })
+            );
+        });
+
+        it('should read a delete as clean when its only skips went with a selected parent', () => {
+            actionExecutionResultSignal.set(
+                deleteOutcome({
+                    skippedCount: 1,
+                    failures: [
+                        {
+                            key: '//demo.dotcms.com/blogs/alpha/child/',
+                            status: 'SKIPPED',
+                            reason: 'COVERED_BY_PARENT'
+                        }
+                    ]
+                }) as never
+            );
+            spectator.detectChanges();
+
+            expect(messageService.add).toHaveBeenCalledWith(
+                expect.objectContaining({
+                    severity: 'success',
+                    summary: 'content-drive.action-center.toast.executed'
+                })
+            );
+        });
+
+        it('should refresh the listing when a delete completes', () => {
+            (store.loadItems as unknown as Mock).mockClear();
+
+            actionExecutionResultSignal.set(deleteOutcome() as never);
+            spectator.detectChanges();
+
+            expect(store.loadItems).toHaveBeenCalled();
+        });
+
+        it('should refresh the sidebar tree when a delete completes', () => {
+            // The listing and the tree load separately, so refreshing one is not refreshing the
+            // other — and a tree still offering a folder the listing has dropped is how an author
+            // navigates into nothing (FR-036).
+            (store.loadFolders as unknown as Mock).mockClear();
+
+            actionExecutionResultSignal.set(deleteOutcome() as never);
+            spectator.detectChanges();
+
+            expect(store.loadFolders).toHaveBeenCalled();
+        });
+
+        /*
+         * NOT asserted here, deliberately: that an *upload* outcome leaves the tree alone.
+         *
+         * The sidebar is rendered inside this component and owns its own effect that reloads the
+         * tree, so `loadFolders` has a caller in this harness with nothing to do with the outcome.
+         * Every form of "was not called" therefore passes or fails on that caller's timing rather
+         * than on the behaviour under test — which is worse than not asserting it, because it reads
+         * as coverage. The guard itself is a single `if (isFolderDelete)` in the shell, visible at
+         * the call site; isolating it would mean a harness that renders the shell without its
+         * sidebar, which is a bigger change than the assertion is worth.
+         */
     });
 });

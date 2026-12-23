@@ -1,6 +1,9 @@
-import { createHostFactory, SpectatorHost } from '@openng/spectator/jest';
+import { createHostFactory, mockProvider, SpectatorHost } from '@openng/spectator/vitest';
+import { MockInstance, vi } from 'vitest';
 
+import { signal } from '@angular/core';
 import { FormControl, FormGroup, ReactiveFormsModule } from '@angular/forms';
+import { DomSanitizer } from '@angular/platform-browser';
 
 import { WINDOW } from '@dotcms/utils';
 import { createFakeContentlet, createFakeCustomField } from '@dotcms/utils-testing';
@@ -8,6 +11,7 @@ import { createFakeContentlet, createFakeCustomField } from '@dotcms/utils-testi
 import { NativeFieldComponent } from './native-field.component';
 
 import { DotEditContentStore } from '../../../../store/edit-content.store';
+import { CUSTOM_FIELD_LOAD_ERROR } from '../../../shared/field-loading.util';
 
 const MOCK_INODE = 'test-inode';
 
@@ -26,7 +30,8 @@ describe('NativeFieldComponent', () => {
             {
                 provide: DotEditContentStore,
                 useValue: {
-                    setFieldVisibility: jest.fn()
+                    hasAttemptedSubmit: signal(false),
+                    setFieldVisibility: vi.fn()
                 }
             }
         ]
@@ -225,6 +230,203 @@ describe('NativeFieldComponent', () => {
         });
     });
 
+    // A template that loads a library and then uses it (a map, a picker) needs its inline script to
+    // run after the library. Dynamically inserted external scripts are async, so without waiting the
+    // inline one runs first and finds nothing.
+    describe('External script ordering', () => {
+        const mount = async (rendered: string) => {
+            const field = createFakeCustomField({ rendered });
+            spectator = createHost(
+                `<form [formGroup]="formGroup">
+                    <dot-native-field [field]="field" [contentlet]="contentlet" />
+                </form>`,
+                {
+                    hostProps: {
+                        formGroup: new FormGroup({ [field.variable]: new FormControl('') }),
+                        field,
+                        contentlet: createFakeContentlet({
+                            inode: MOCK_INODE,
+                            [field.variable]: ''
+                        })
+                    }
+                }
+            );
+            spectator.detectChanges();
+            await spectator.fixture.whenStable();
+            spectator.flushEffects();
+
+            return spectator.component.$container().nativeElement as HTMLElement;
+        };
+
+        it('should wait for an external script to load before running the scripts after it', async () => {
+            const container = await mount(
+                `<div id="target"></div><script src="/lib/picker.js"></script><script>window.__afterLib = true;</script>`
+            );
+            const external = container.querySelector('script[src="/lib/picker.js"]');
+
+            expect(external).not.toBeNull();
+            expect(container.querySelectorAll('script').length).toBe(1);
+
+            external?.dispatchEvent(new Event('load'));
+            await Promise.resolve();
+
+            expect(container.querySelectorAll('script').length).toBe(2);
+        });
+
+        it('should keep going when an external script fails to load', async () => {
+            const container = await mount(
+                `<script src="/lib/missing.js"></script><script>window.__after = 1;</script>`
+            );
+
+            container.querySelector('script')?.dispatchEvent(new Event('error'));
+            await Promise.resolve();
+
+            expect(container.querySelectorAll('script').length).toBe(2);
+        });
+
+        it('should not wait for an external script the template marked async', async () => {
+            const container = await mount(
+                `<script async src="/lib/analytics.js"></script><script>window.__x = 1;</script>`
+            );
+
+            expect(container.querySelectorAll('script').length).toBe(2);
+        });
+
+        it('should not insert the remaining scripts once the field is destroyed', async () => {
+            const container = await mount(
+                `<script src="/lib/picker.js"></script><script>window.__late = 1;</script>`
+            );
+            const external = container.querySelector('script');
+
+            spectator.fixture.destroy();
+            external?.dispatchEvent(new Event('load'));
+            await Promise.resolve();
+
+            expect(container.querySelectorAll('script').length).toBe(0);
+        });
+    });
+
+    describe('Loading state (#38884)', () => {
+        const mountNative = async (rendered?: string) => {
+            const field = createFakeCustomField({ rendered });
+            spectator = createHost(
+                `<form [formGroup]="formGroup">
+                    <dot-native-field [field]="field" [contentlet]="contentlet" />
+                </form>`,
+                {
+                    hostProps: {
+                        formGroup: new FormGroup({ [field.variable]: new FormControl('') }),
+                        field,
+                        contentlet: createFakeContentlet({
+                            inode: MOCK_INODE,
+                            [field.variable]: ''
+                        })
+                    }
+                }
+            );
+            spectator.detectChanges();
+            await spectator.fixture.whenStable();
+            spectator.flushEffects();
+        };
+
+        it('should stay loading while an external script loads and stop once it is in', async () => {
+            await mountNative(
+                `<div></div><script src="/lib/picker.js"></script><script>window.__ready = 1;</script>`
+            );
+            const container = spectator.component.$container().nativeElement as HTMLElement;
+
+            expect(spectator.component.$isLoading()).toBe(true);
+
+            container.querySelector('script')?.dispatchEvent(new Event('load'));
+            await spectator.fixture.whenStable();
+            await Promise.resolve();
+
+            expect(spectator.component.$isLoading()).toBe(false);
+        });
+
+        it('should stop loading right away when the template is empty', async () => {
+            await mountNative('');
+
+            expect(spectator.component.$isLoading()).toBe(false);
+        });
+
+        it('should stop loading right away when there is no template', async () => {
+            await mountNative();
+
+            expect(spectator.component.$isLoading()).toBe(false);
+            expect(spectator.component.$loadError()).toBeNull();
+        });
+
+        // #38884 AC7: a failed mount ends loading and says so; it never blocks the author.
+        describe('when the template does not load', () => {
+            let consoleError: MockInstance;
+
+            beforeEach(() => {
+                consoleError = vi.spyOn(console, 'error').mockImplementation(() => undefined);
+            });
+
+            afterEach(() => consoleError.mockRestore());
+
+            it('should report no error once the template and its scripts are in', async () => {
+                await mountNative(`<div></div><script src="/lib/picker.js"></script>`);
+                const container = spectator.component.$container().nativeElement as HTMLElement;
+
+                container.querySelector('script')?.dispatchEvent(new Event('load'));
+                await spectator.fixture.whenStable();
+                await Promise.resolve();
+
+                expect(spectator.component.$isLoading()).toBe(false);
+                expect(spectator.component.$loadError()).toBeNull();
+            });
+
+            it('should stop loading and report the error when a script fails to load', async () => {
+                await mountNative(`<input id="picker" /><script src="/lib/missing.js"></script>`);
+                const container = spectator.component.$container().nativeElement as HTMLElement;
+
+                container.querySelector('script')?.dispatchEvent(new Event('error'));
+                await spectator.fixture.whenStable();
+                await Promise.resolve();
+
+                expect(spectator.component.$isLoading()).toBe(false);
+                expect(spectator.component.$loadError()).toBe(CUSTOM_FIELD_LOAD_ERROR);
+                // What did mount stays in place for the author.
+                expect(container.querySelector('#picker')).toBeTruthy();
+            });
+
+            it('should stop loading and report the error when the template is rejected', async () => {
+                const field = createFakeCustomField({ rendered: '<div>Field</div>' });
+                spectator = createHost(
+                    `<form [formGroup]="formGroup">
+                        <dot-native-field [field]="field" [contentlet]="contentlet" />
+                    </form>`,
+                    {
+                        hostProps: {
+                            formGroup: new FormGroup({ [field.variable]: new FormControl('') }),
+                            field,
+                            contentlet: createFakeContentlet({
+                                inode: MOCK_INODE,
+                                [field.variable]: ''
+                            })
+                        },
+                        providers: [
+                            mockProvider(DomSanitizer, {
+                                sanitize: vi.fn(() => {
+                                    throw new Error('unsafe');
+                                })
+                            })
+                        ]
+                    }
+                );
+                spectator.detectChanges();
+                await spectator.fixture.whenStable();
+                spectator.flushEffects();
+
+                expect(spectator.component.$isLoading()).toBe(false);
+                expect(spectator.component.$loadError()).toBe(CUSTOM_FIELD_LOAD_ERROR);
+            });
+        });
+    });
+
     describe('Form Bridge Integration', () => {
         const fieldWithRendered = createFakeCustomField({
             rendered: '<div>Bridge Test</div>'
@@ -259,7 +461,7 @@ describe('NativeFieldComponent', () => {
 
         it('should destroy form bridge on component destroy', () => {
             const api = window['DotCustomFieldApi'];
-            const destroySpy = jest.spyOn(api, 'destroy');
+            const destroySpy = vi.spyOn(api, 'destroy');
 
             spectator.fixture.destroy();
 

@@ -5,6 +5,7 @@
 <%@page import="com.dotmarketing.business.APILocator"%>
 <%@page import="com.dotmarketing.portlets.contentlet.business.ContentletAPI"%>
 <%@page import="com.dotcms.content.index.IndexAPI"%>
+<%@page import="com.dotcms.content.index.IndexTimestamp"%>
 <%@page import="com.dotmarketing.portlets.structure.factories.StructureFactory"%>
 <%@page import="com.dotmarketing.portlets.structure.model.Structure"%>
 <%@page import="java.util.Map"%>
@@ -45,13 +46,13 @@ try {
 List<String> currentIdx =idxApi.getCurrentIndex();
 List<String> newIdx =idxApi.getNewIndex();
 
-// Hide OS-tagged (.os) migration indices outside Phase 3 unless the user holds the configured
-// QA/preview role. Only this display sink filters; operational paths keep the full set.
-List<String> indices=MigrationIndexVisibility.filter(idxApi.listDotCMSIndices(), user);
-List<String> closedIndices=MigrationIndexVisibility.filter(idxApi.listDotCMSClosedIndices(), user);
+// Hide OS-tagged (.os) migration indices outside Phase 3 (phase-based, for everyone). Only this
+// display sink filters; operational paths keep the full set. Support/QA see migration detail via the
+// role-gated readiness endpoint, not this portlet (issue #36360).
+List<String> indices=MigrationIndexVisibility.filter(idxApi.listDotCMSIndices());
+List<String> closedIndices=MigrationIndexVisibility.filter(idxApi.listDotCMSClosedIndices());
 Map<String, IndexStats> indexInfo = esapi.getIndicesStats();
 
-SimpleDateFormat dater = new SimpleDateFormat("yyyyMMddHHmmss");
 
 
 Map<String,ClusterIndexHealth> map = esapi.getClusterHealth();
@@ -74,14 +75,6 @@ Map<String,ClusterIndexHealth> map = esapi.getClusterHealth();
 		color:#aaaaaa;
 	}
 
-	#restoreIndexUploader {
-		width:200px !important;
-	}
-
-	#uploadProgress {
-		float: right;
-		display: none;
-	}
 </style>
 
 		<div class="buttonRow" style="text-align: right;padding:20px;">
@@ -108,13 +101,9 @@ Map<String,ClusterIndexHealth> map = esapi.getClusterHealth();
 
 				<%boolean active =currentIdx.contains(x);%>
 				<%boolean building =newIdx.contains(x);%>
-				<%	Date d = null;
-					String myDate = null;
+				<%	String myDate = null;
 					try{
-						 myDate = x.split("_")[1];
-						d = dater.parse(myDate);
-
-						myDate = UtilMethods.dateToPrettyHTMLDate(d)  + " "+ UtilMethods.dateToHTMLTime(d);
+						 myDate = IndexTimestamp.formatCreatedForDisplay(x, APILocator.systemTimeZone());
 						}
 						catch(Exception e){
 
@@ -146,13 +135,9 @@ Map<String,ClusterIndexHealth> map = esapi.getClusterHealth();
 			
 			<% for(String idx : closedIndices) {%>
 			    
-			    <%   Date d = null;
-                    String myDate = null;
+			    <%   String myDate = null;
                     try{
-                         myDate = idx.split("_")[1];
-                        d = dater.parse(myDate);
-
-                        myDate = UtilMethods.dateToPrettyHTMLDate(d)  + " "+ UtilMethods.dateToHTMLTime(d);
+                         myDate = IndexTimestamp.formatCreatedForDisplay(idx, APILocator.systemTimeZone());
                         }
                         catch(Exception e){}%>
 			    
@@ -209,7 +194,8 @@ Map<String,ClusterIndexHealth> map = esapi.getClusterHealth();
 	                    <%= LanguageUtil.get(pageContext,"Close-Index") %>
 	                </div>
 			 	
-				 	<div dojoType="dijit.MenuItem" onclick="deleteIndex('<%=x%>', <%=(currentIdx.contains(x)) %>)" class="showPointer">
+				 	<%IndexStats stats = indexInfo.get(x);%>
+				 	<div dojoType="dijit.MenuItem" onclick="deleteIndex('<%=x%>', <%=stats != null ? String.valueOf(stats.documentCount()) : "null"%>)" class="showPointer">
 				 		<span class="deleteIcon"></span>
 				 		<%= LanguageUtil.get(pageContext,"Delete-Index") %>
 				 	</div>
@@ -226,7 +212,7 @@ Map<String,ClusterIndexHealth> map = esapi.getClusterHealth();
                      <%= LanguageUtil.get(pageContext,"Open-Index") %>
                  </div>
                  
-                 <div dojoType="dijit.MenuItem" onclick="deleteIndex('<%=idx%>', false)" class="showPointer">
+                 <div dojoType="dijit.MenuItem" onclick="deleteIndex('<%=idx%>', null)" class="showPointer">
                      <span class="deleteIcon"></span>
                      <%= LanguageUtil.get(pageContext,"Delete-Index") %>
                  </div>
@@ -235,51 +221,6 @@ Map<String,ClusterIndexHealth> map = esapi.getClusterHealth();
         <% } %>
 
 
-		<div data-dojo-type="dijit.Dialog" style="width:345px;text-align: center;" id="restoreIndexDialog">
-		    <img id="uploadProgress" src="/html/images/icons/round-progress-bar.gif"/>
-		    <span id="uploadFileName"></span>
-			<form method="post"
-			      action="/DotAjaxDirector/com.dotmarketing.portlets.cmsmaintenance.ajax.IndexAjaxAction/cmd/restoreIndex"
-			      id="restoreIndexForm"
-			      enctype="multipart/form-data">
-
-			   <input type="hidden" id="indexToRestore" name="indexToRestore" value=""/>
-
-			   <input name="uploadedfile" multiple="false"
-			          type="file" data-dojo-type="dojox.form.Uploader"
-			          label="Select File" id="restoreIndexUploader"
-			          showProgress="true"
-			          onComplete="restoreUploadCompleted()"/>
-
-			   <span id="uploadWarningWorking">
-			      <span class="exclamation"></span>
-			      <%= LanguageUtil.get(pageContext,"File-Doesnt-Look-As-A-Working-Index-Data") %>
-			   </span>
-
-			   <span id="uploadWarningLive">
-			      <span class="exclamation"></span>
-			      <%= LanguageUtil.get(pageContext,"File-Doesnt-Look-As-A-Live-Index-Data") %>
-			   </span>
-
-			   <br/>
-			   <br/>
-
-			   <input type="checkbox" name="clearBeforeRestore"/>&nbsp;<%= LanguageUtil.get(pageContext,"Clear-Existing-Data") %>
-		   </form>
-		   <br/>
-
-		   <button id="uploadSubmit" data-dojo-type="dijit.form.Button" type="button">
-		      <span class="uploadIcon"></span>
-		      <%= LanguageUtil.get(pageContext,"Upload-File") %>
-              <script type="dojo/method" data-dojo-event="onClick" data-dojo-args="evt">doRestoreIndex();</script>
-           </button>
-
-		   <button data-dojo-type="dijit.form.Button" type="button">
-		      <span class="deleteIcon"></span>
-		      <%= LanguageUtil.get(pageContext,"Close") %>
-              <script type="dojo/method" data-dojo-event="onClick" data-dojo-args="evt">hideRestoreIndex();</script>
-           </button>
-		</div>
 
 
 		<%--

@@ -1,53 +1,106 @@
-import { describe, expect, it } from '@jest/globals';
 import {
     createServiceFactory,
     SpectatorService,
     mockProvider,
     SpyObject
-} from '@openng/spectator/jest';
-import { of, throwError } from 'rxjs';
+} from '@openng/spectator/vitest';
+import { of } from 'rxjs';
+import { Mocked, describe, expect, it, vi } from 'vitest';
 
 import { Location } from '@angular/common';
-import { HttpErrorResponse } from '@angular/common/http';
+import { signal } from '@angular/core';
 import { Router } from '@angular/router';
 
 import {
-    DotContentTypeService,
+    DotContentSearchService,
     DotHttpErrorManagerService,
     DotRouterService
 } from '@dotcms/data-access';
 import { DotCMSBaseTypesContentTypes, FeaturedFlags } from '@dotcms/dotcms-models';
+import { EDIT_CONTENT_NAVIGATION_OVERRIDE } from '@dotcms/edit-content';
 import { createFakeContentlet, createFakeContentType } from '@dotcms/utils-testing';
 
-import { DotContentDriveNavigationService } from './dot-content-drive-navigation.service';
+import {
+    DotContentDriveNavigationService,
+    provideContentDriveNavigationOverride
+} from './dot-content-drive-navigation.service';
+
+import { DotContentDriveStore } from '../../store/dot-content-drive.store';
+import { SYSTEM_HOST } from '../constants';
+
+/**
+ * The environment default language. Held apart from the store mock because the store types it as
+ * a `Signal`, which a test cannot call `mockReturnValue` on.
+ */
+const defaultLanguageId = vi.fn<() => number | undefined>();
+
+/**
+ * Builds a mock store exposing what the nav service reads: the active language filter and the
+ * environment default, used to pick a version's language, and the folder being browsed. It carries
+ * no flags: Content Drive reads no side-panel flag.
+ */
+const mockStore = () =>
+    mockProvider(DotContentDriveStore, {
+        getFilterValue: vi.fn().mockReturnValue(undefined),
+        defaultLanguageId,
+        // The folder a create lands in: a site root, outside System Host.
+        $systemHostSelected: signal(false),
+        currentSite: vi.fn().mockReturnValue({ hostname: 'demo.dotcms.com' }),
+        path: vi.fn().mockReturnValue(''),
+        selectedNode: vi.fn().mockReturnValue(undefined)
+    });
+
+/** A content type that opted into the new editor. */
+const NEW_EDITOR_TYPE = createFakeContentType({
+    id: 'blog',
+    variable: 'blog',
+    name: 'Blog',
+    metadata: { [FeaturedFlags.FEATURE_FLAG_CONTENT_EDITOR2_ENABLED]: true }
+});
+
+/** A content type on the legacy editor. */
+const LEGACY_TYPE = createFakeContentType({
+    id: 'news',
+    variable: 'news',
+    name: 'News',
+    metadata: {}
+});
+
+/*
+ * Content Drive no longer chooses the editor (#38303): it hands one request to the opener, which
+ * looks the type up and resolves a legacy create screen. Neither the content type service nor the
+ * action URL service is provided here, so a service that asked for either would fail every test.
+ */
 
 describe('DotContentDriveNavigationService', () => {
     let spectator: SpectatorService<DotContentDriveNavigationService>;
     let service: DotContentDriveNavigationService;
-    let router: jest.Mocked<Router>;
-    let contentTypeService: jest.Mocked<DotContentTypeService>;
-    let dotRouterService: jest.Mocked<DotRouterService>;
+    let router: Mocked<Router>;
+    let dotRouterService: Mocked<DotRouterService>;
     let location: SpyObject<Location>;
-    let httpErrorManager: SpyObject<DotHttpErrorManagerService>;
+    let contentSearch: Mocked<DotContentSearchService>;
+    let store: SpyObject<InstanceType<typeof DotContentDriveStore>>;
 
     const createService = createServiceFactory({
         service: DotContentDriveNavigationService,
         providers: [
             mockProvider(Router, {
-                navigate: jest.fn()
-            }),
-            mockProvider(DotContentTypeService, {
-                getContentType: jest.fn()
+                navigate: vi.fn()
             }),
             mockProvider(DotRouterService, {
-                goToEditPage: jest.fn()
+                goToEditPage: vi.fn()
             }),
             mockProvider(Location, {
-                path: jest.fn()
+                path: vi.fn()
             }),
             mockProvider(DotHttpErrorManagerService, {
-                handle: jest.fn().mockReturnValue(of({}))
-            })
+                handle: vi.fn().mockReturnValue(of({}))
+            }),
+            provideContentDriveNavigationOverride(),
+            mockProvider(DotContentSearchService, {
+                get: vi.fn()
+            }),
+            mockStore()
         ]
     });
 
@@ -55,15 +108,51 @@ describe('DotContentDriveNavigationService', () => {
         spectator = createService();
         service = spectator.service;
         router = spectator.inject(Router);
-        contentTypeService = spectator.inject(DotContentTypeService);
         dotRouterService = spectator.inject(DotRouterService);
         location = spectator.inject(Location);
-        httpErrorManager = spectator.inject(DotHttpErrorManagerService);
+        contentSearch = spectator.inject(DotContentSearchService);
+        // Finds nothing, should anything search: the opener looks content up, not this service.
+        contentSearch.get.mockReturnValue(of({ jsonObjectView: { contentlets: [] } }));
+        store = spectator.inject(DotContentDriveStore);
+        // The store mock's functions are shared across tests and `clearAllMocks` keeps their
+        // return values, so start every test with no language known.
+        store.getFilterValue.mockReturnValue(undefined);
+        defaultLanguageId.mockReturnValue(undefined);
+        // Same for the folder being browsed: every test starts at the site root.
+        store.path.mockReturnValue('');
+        store.selectedNode.mockReturnValue(undefined);
     });
 
     afterEach(() => {
-        jest.clearAllMocks();
+        vi.clearAllMocks();
         location.path.mockReset();
+    });
+
+    describe('editPageProperties', () => {
+        it("should open the page's content form in the side panel, not the page editor", () => {
+            const page = createFakeContentlet({
+                baseType: DotCMSBaseTypesContentTypes.HTMLPAGE,
+                contentType: 'htmlpageasset',
+                inode: 'page-inode',
+                identifier: 'page-identifier',
+                languageId: 1,
+                title: 'A Page',
+                url: '/a-page'
+            });
+
+            service.editPageProperties(page);
+
+            expect(service.$editPanelRequest()).toEqual({
+                mode: 'edit',
+                inode: 'page-inode',
+                identifier: 'page-identifier',
+                contentType: 'htmlpageasset',
+                languageId: 1,
+                title: 'A Page',
+                portletId: 'content-drive'
+            });
+            expect(dotRouterService.goToEditPage).not.toHaveBeenCalled();
+        });
     });
 
     describe('editContent', () => {
@@ -97,203 +186,159 @@ describe('DotContentDriveNavigationService', () => {
             });
         });
 
-        it('should navigate to new content editor when feature flag is enabled', () => {
-            const mockContentlet = createFakeContentlet({
-                contentType: 'blog',
-                inode: 'test-inode-123'
+        /**
+         * One request names the content and never the editor: the opener picks the editor from the
+         * content type (#38303, FR-001, FR-003). So content of either type produces the same shape,
+         * and Content Drive never leaves for another route.
+         */
+        it.each([
+            ['a type that opted into the new editor', NEW_EDITOR_TYPE.variable],
+            ['a type on the legacy editor', LEGACY_TYPE.variable]
+        ])('should open one edit request for content of %s', (_label, contentType) => {
+            service.editContent(
+                createFakeContentlet({
+                    contentType,
+                    inode: 'inode-1',
+                    identifier: 'id-1',
+                    languageId: 2,
+                    title: 'Breaking'
+                })
+            );
+
+            expect(service.$editPanelRequest()).toEqual({
+                mode: 'edit',
+                inode: 'inode-1',
+                identifier: 'id-1',
+                contentType,
+                languageId: 2,
+                title: 'Breaking',
+                portletId: 'content-drive'
             });
-
-            const mockContentType = createFakeContentType({
-                id: 'blog',
-                name: 'Blog',
-                metadata: { [FeaturedFlags.FEATURE_FLAG_CONTENT_EDITOR2_ENABLED]: true }
-            });
-
-            contentTypeService.getContentType.mockReturnValue(of(mockContentType));
-
-            service.editContent(mockContentlet);
-
-            expect(contentTypeService.getContentType).toHaveBeenCalledWith('blog');
-            expect(router.navigate).toHaveBeenCalledWith(['content/test-inode-123']);
-        });
-
-        it('should navigate to old content editor when feature flag is disabled', () => {
-            const mockContentlet = createFakeContentlet({
-                contentType: 'news',
-                inode: 'test-inode-456'
-            });
-
-            const mockContentType = createFakeContentType({
-                id: 'news',
-                name: 'News',
-                metadata: { [FeaturedFlags.FEATURE_FLAG_CONTENT_EDITOR2_ENABLED]: false }
-            });
-
-            contentTypeService.getContentType.mockReturnValue(of(mockContentType));
-
-            service.editContent(mockContentlet);
-
-            expect(contentTypeService.getContentType).toHaveBeenCalledWith('news');
-            expect(router.navigate).toHaveBeenCalledWith(['c/content/test-inode-456'], {
-                queryParams: {}
-            });
-        });
-
-        it('should navigate to old content editor with mapped query params from Content Drive', () => {
-            const mockContentlet = createFakeContentlet({
-                contentType: 'news',
-                inode: 'test-inode-456'
-            });
-
-            const mockContentType = createFakeContentType({
-                id: 'news',
-                name: 'News',
-                metadata: { [FeaturedFlags.FEATURE_FLAG_CONTENT_EDITOR2_ENABLED]: false }
-            });
-
-            // Mock the location to return a URL without CD_ prefix
-            location.path.mockReturnValue('/content-drive?folderId=123&path=/images');
-
-            contentTypeService.getContentType.mockReturnValue(of(mockContentType));
-
-            service.editContent(mockContentlet);
-
-            expect(contentTypeService.getContentType).toHaveBeenCalledWith('news');
-            // The params should be sent WITH CD_ prefix added by mapQueryParamsToCDParams
-            expect(router.navigate).toHaveBeenCalledWith(['c/content/test-inode-456'], {
-                queryParams: {
-                    CD_folderId: '123',
-                    CD_path: '/images'
-                }
-            });
-        });
-
-        it('should navigate to old content editor when feature flag is missing', () => {
-            const mockContentlet = createFakeContentlet({
-                contentType: 'product',
-                inode: 'test-inode-789'
-            });
-
-            const mockContentType = createFakeContentType({
-                id: 'product',
-                name: 'Product',
-                metadata: {}
-            });
-
-            contentTypeService.getContentType.mockReturnValue(of(mockContentType));
-
-            service.editContent(mockContentlet);
-
-            expect(contentTypeService.getContentType).toHaveBeenCalledWith('product');
-            expect(router.navigate).toHaveBeenCalledWith(['c/content/test-inode-789'], {
-                queryParams: {}
-            });
-        });
-
-        it('should navigate to old content editor when metadata is undefined', () => {
-            const mockContentlet = createFakeContentlet({
-                contentType: 'event',
-                inode: 'test-inode-000'
-            });
-
-            const mockContentType = createFakeContentType({ id: 'event', name: 'Event' });
-
-            contentTypeService.getContentType.mockReturnValue(of(mockContentType));
-
-            service.editContent(mockContentlet);
-
-            expect(contentTypeService.getContentType).toHaveBeenCalledWith('event');
-            expect(router.navigate).toHaveBeenCalledWith(['c/content/test-inode-000'], {
-                queryParams: {}
-            });
-        });
-
-        it('should surface the error and not navigate when getContentType fails', () => {
-            const error = new HttpErrorResponse({ status: 500 });
-            const mockContentlet = createFakeContentlet({
-                contentType: 'blog',
-                inode: 'test-inode-123'
-            });
-
-            contentTypeService.getContentType.mockReturnValue(throwError(() => error));
-
-            service.editContent(mockContentlet);
-
-            expect(httpErrorManager.handle).toHaveBeenCalledWith(error);
             expect(router.navigate).not.toHaveBeenCalled();
+        });
+
+        it('should leave the editor choice to the opener, without looking the type up', () => {
+            service.editContent(
+                createFakeContentlet({ contentType: LEGACY_TYPE.variable, inode: 'inode-1' })
+            );
+
+            // Opened at once: no lookup service is provided, and no content search runs.
+            expect(service.$editPanelRequest()).not.toBeNull();
+            expect(contentSearch.get).not.toHaveBeenCalled();
         });
     });
 
     describe('createContent', () => {
-        it('should navigate to new content editor (no query params) when feature flag is enabled', () => {
-            const mockContentType = createFakeContentType({
-                id: 'blog',
-                name: 'Blog',
-                metadata: { [FeaturedFlags.FEATURE_FLAG_CONTENT_EDITOR2_ENABLED]: true }
-            });
-
-            contentTypeService.getContentType.mockReturnValue(of(mockContentType));
-
-            service.createContent('blog');
-
-            expect(contentTypeService.getContentType).toHaveBeenCalledWith('blog');
-            expect(router.navigate).toHaveBeenCalledWith(['content/new/blog']);
-        });
-
-        it('should navigate to legacy content editor with mapped CD_ params when feature flag is disabled', () => {
-            const mockContentType = createFakeContentType({
-                id: 'news',
-                name: 'News',
-                metadata: { [FeaturedFlags.FEATURE_FLAG_CONTENT_EDITOR2_ENABLED]: false }
-            });
-
-            location.path.mockReturnValue('/content-drive?path=/foo&filters=bar');
-
-            contentTypeService.getContentType.mockReturnValue(of(mockContentType));
-
-            service.createContent('news');
-
-            expect(contentTypeService.getContentType).toHaveBeenCalledWith('news');
-            expect(router.navigate).toHaveBeenCalledWith(['c/content/new/news'], {
-                queryParams: {
-                    CD_path: '/foo',
-                    CD_filters: 'bar'
+        /** Browsing a folder below the site root, so a create names it both ways. */
+        const browseFolder = () => {
+            store.path.mockReturnValue('/foo/');
+            store.selectedNode.mockReturnValue({
+                data: {
+                    type: 'folder',
+                    id: 'folder-1',
+                    inode: 'inode-1',
+                    path: '/foo/',
+                    hostname: 'demo.dotcms.com'
                 }
             });
+        };
+
+        /**
+         * One create request for either editor, in the folder being browsed: the folder path the
+         * new editor pre-fills and the folder inode the legacy create screen pre-selects (#38303).
+         * No title: the service no longer looks the type up, and the opener heads a create with the
+         * type's name.
+         */
+        it.each([
+            ['a type that opted into the new editor', NEW_EDITOR_TYPE.variable],
+            ['a type on the legacy editor', LEGACY_TYPE.variable]
+        ])(
+            'should open one create request for %s, in the folder being browsed',
+            (_label, contentType) => {
+                location.path.mockReturnValue('/content-drive?path=/foo&filters=bar');
+                defaultLanguageId.mockReturnValue(1);
+                browseFolder();
+
+                service.createContent(contentType);
+
+                expect(service.$editPanelRequest()).toEqual({
+                    mode: 'new',
+                    contentType,
+                    folderPath: 'demo.dotcms.com/foo/',
+                    folderInode: 'inode-1',
+                    languageId: 1,
+                    portletId: 'content-drive'
+                });
+                expect(router.navigate).not.toHaveBeenCalled();
+            }
+        );
+
+        it('should create at the site root with the site path and no folder inode', () => {
+            service.createContent(NEW_EDITOR_TYPE.variable);
+
+            expect(service.$editPanelRequest()).toEqual({
+                mode: 'new',
+                contentType: NEW_EDITOR_TYPE.variable,
+                folderPath: 'demo.dotcms.com',
+                portletId: 'content-drive'
+            });
         });
 
-        it('should navigate to legacy content editor with mapped CD_ params when feature flag is missing', () => {
-            const mockContentType = createFakeContentType({
-                id: 'product',
-                name: 'Product',
-                metadata: {}
+        /**
+         * The opener resolves the editor and, for a legacy create, the create screen, so a refused
+         * create shows the standard error and opens no editor there (#38303). The service asks the
+         * server for neither.
+         */
+        it('should leave the editor choice and the create screen to the opener', () => {
+            service.createContent(LEGACY_TYPE.variable);
+
+            // Opened at once: no lookup service is provided, and no content search runs.
+            expect(service.$editPanelRequest()).not.toBeNull();
+            expect(contentSearch.get).not.toHaveBeenCalled();
+        });
+
+        /**
+         * Every create starts in the language the list is filtered by, so the new content shows in
+         * the list once saved; with no language filter, in Content Drive's default (FR-003). The
+         * same for either editor, since the request does not name one.
+         */
+        describe('starting language', () => {
+            it.each([
+                ['a new-editor type', NEW_EDITOR_TYPE.variable],
+                ['a legacy-editor type', LEGACY_TYPE.variable]
+            ])('should start in the first filtered language for %s', (_label, contentType) => {
+                store.getFilterValue.mockReturnValue(['3', '4']);
+                defaultLanguageId.mockReturnValue(1);
+
+                service.createContent(contentType);
+
+                expect(service.$editPanelRequest()?.languageId).toBe(3);
             });
 
-            location.path.mockReturnValue('/content-drive?path=/foo&filters=bar');
+            it.each([
+                ['a new-editor type', NEW_EDITOR_TYPE.variable],
+                ['a legacy-editor type', LEGACY_TYPE.variable]
+            ])(
+                'should start in the default language when nothing is filtered, for %s',
+                (_label, contentType) => {
+                    store.getFilterValue.mockReturnValue(undefined);
+                    defaultLanguageId.mockReturnValue(2);
 
-            contentTypeService.getContentType.mockReturnValue(of(mockContentType));
+                    service.createContent(contentType);
 
-            service.createContent('product');
-
-            expect(contentTypeService.getContentType).toHaveBeenCalledWith('product');
-            expect(router.navigate).toHaveBeenCalledWith(['c/content/new/product'], {
-                queryParams: {
-                    CD_path: '/foo',
-                    CD_filters: 'bar'
+                    expect(service.$editPanelRequest()?.languageId).toBe(2);
                 }
+            );
+
+            it('should ignore the language of the current URL, which names the open edit, not the list', () => {
+                location.path.mockReturnValue('/content-drive?editContent=id-1&editContentLang=5');
+                store.getFilterValue.mockReturnValue(undefined);
+                defaultLanguageId.mockReturnValue(2);
+
+                service.createContent(LEGACY_TYPE.variable);
+
+                expect(service.$editPanelRequest()?.languageId).toBe(2);
             });
-        });
-
-        it('should surface the error and not navigate when getContentType fails', () => {
-            const error = new HttpErrorResponse({ status: 500 });
-
-            location.path.mockReturnValue('/content-drive?path=/foo');
-            contentTypeService.getContentType.mockReturnValue(throwError(() => error));
-
-            service.createContent('blog');
-
-            expect(httpErrorManager.handle).toHaveBeenCalledWith(error);
-            expect(router.navigate).not.toHaveBeenCalled();
         });
     });
 
@@ -391,5 +436,421 @@ describe('DotContentDriveNavigationService', () => {
                 language_id: 5
             });
         });
+    });
+
+    /**
+     * One signal says what was asked to open, whichever editor will show it. What the URL shows is
+     * the opener's, which names the panel from this request and follows it after it opened (first
+     * save, language switch) without remounting it (#38303, FR-044).
+     */
+    describe('panel request', () => {
+        it('starts with nothing open', () => {
+            expect(service.$editPanelRequest()).toBeNull();
+        });
+
+        it('keeps no URL location of its own: the opener writes the panel to the URL', () => {
+            expect('$panelLocation' in service).toBe(false);
+            expect('panelSaved' in service).toBe(false);
+            expect('panelLanguageChanged' in service).toBe(false);
+        });
+
+        // The opener names an edit in the URL by the request's identifier and language.
+        it('exposes an edit through $editPanelRequest, with its identifier and language', () => {
+            service.editContent(
+                createFakeContentlet({
+                    contentType: 'blog',
+                    inode: 'inode-1',
+                    identifier: 'id-1',
+                    languageId: 2
+                })
+            );
+
+            expect(service.$editPanelRequest()).toEqual(
+                expect.objectContaining({
+                    mode: 'edit',
+                    inode: 'inode-1',
+                    identifier: 'id-1',
+                    languageId: 2
+                })
+            );
+        });
+
+        it('names a deep-linked edit by identifier and the language the link names', () => {
+            service.openEditByIdentifier('id-1', 3);
+
+            expect(service.$editPanelRequest()).toEqual(
+                expect.objectContaining({ mode: 'edit', identifier: 'id-1', languageId: 3 })
+            );
+        });
+
+        /**
+         * Content Drive takes over how its new-editor panel leaves for the legacy editor or after
+         * a load error (#37759, FR-028, FR-029). It answers only for the panel it opened, named by
+         * what that editor was opened with, so a nested editor (a related content opened from a
+         * relationship field) declines and navigates as on main.
+         *
+         * Switching reopens the content as a fresh request, the same shape as any other: the request
+         * never names an editor, so the opener resolves the type again and finds the legacy editor
+         * it was just set back to (#38303).
+         */
+        describe('as the editor navigation override', () => {
+            const BLOG_POST = createFakeContentlet({
+                contentType: 'blog',
+                inode: 'inode-1',
+                identifier: 'id-1',
+                languageId: 2,
+                title: 'My Blog Post'
+            });
+
+            const openEdit = () => {
+                service.editContent(BLOG_POST);
+            };
+
+            it('is what the shell provides for the editor', () => {
+                expect(spectator.inject(EDIT_CONTENT_NAVIGATION_OVERRIDE)).toBe(service);
+            });
+
+            /**
+             * A panel opened from a link names its content by identifier, and the opener finds the
+             * inode the editor opens with: Content Drive knows that panel by its identifier.
+             */
+            it('answers for the panel it opened from a link, by identifier', () => {
+                service.openEditByIdentifier('id-1', 2);
+
+                expect(
+                    service.switchToLegacyEditor(
+                        { inode: 'inode-1', identifier: 'id-1' },
+                        BLOG_POST,
+                        'blog'
+                    )
+                ).toBe(true);
+            });
+
+            it('declines a panel of other content while one opened from a link is open', () => {
+                service.openEditByIdentifier('id-1', 2);
+
+                expect(service.leaveOnLoadError({ inode: 'inode-9', identifier: 'id-9' })).toBe(
+                    false
+                );
+            });
+
+            it('reopens its edit, in the same language, as a fresh request', () => {
+                openEdit();
+                const before = service.$editPanelRequest();
+
+                const handled = service.switchToLegacyEditor(
+                    { inode: 'inode-1' },
+                    BLOG_POST,
+                    'blog'
+                );
+
+                expect(handled).toBe(true);
+                expect(service.$editPanelRequest()).toEqual({
+                    mode: 'edit',
+                    inode: 'inode-1',
+                    identifier: 'id-1',
+                    contentType: 'blog',
+                    languageId: 2,
+                    title: 'My Blog Post',
+                    portletId: 'content-drive'
+                });
+                // A new request, so the panel reopens rather than keeping the new editor.
+                expect(service.$editPanelRequest()).not.toBe(before);
+            });
+
+            // Inside the panel, related content opens in place, so the panel opened for one content
+            // can show another. The request names what reopens, identifier and language, and the
+            // opener names the reopened panel in the URL from it (#37759, FR-020, T131).
+            it('names the switched content and its language when the panel moved to related content', () => {
+                openEdit();
+
+                const handled = service.switchToLegacyEditor(
+                    { inode: 'inode-1' },
+                    createFakeContentlet({
+                        inode: 'inode-9',
+                        identifier: 'id-9',
+                        languageId: 3,
+                        title: 'Related'
+                    }),
+                    'news'
+                );
+
+                expect(handled).toBe(true);
+                expect(service.$editPanelRequest()).toEqual(
+                    expect.objectContaining({
+                        mode: 'edit',
+                        inode: 'inode-9',
+                        identifier: 'id-9',
+                        contentType: 'news',
+                        languageId: 3
+                    })
+                );
+            });
+
+            it('reopens its create as a fresh create of the same type, in the same language', () => {
+                defaultLanguageId.mockReturnValue(2);
+                service.createContent('blog');
+                const before = service.$editPanelRequest();
+
+                const handled = service.switchToLegacyEditor(
+                    { contentTypeId: 'blog' },
+                    null,
+                    'blog'
+                );
+
+                expect(handled).toBe(true);
+                expect(service.$editPanelRequest()).toEqual(
+                    expect.objectContaining({
+                        mode: 'new',
+                        contentType: 'blog',
+                        languageId: 2,
+                        portletId: 'content-drive'
+                    })
+                );
+                expect(service.$editPanelRequest()).not.toBe(before);
+            });
+
+            /**
+             * The request names no editor and the opener remembers the type's old choice, so the
+             * reopen forces the legacy editor; the panel helper reopens the panel when the forced
+             * editor changes (#38303).
+             */
+            describe('reopening in the legacy editor', () => {
+                it('forces the legacy editor on the same content', () => {
+                    openEdit();
+
+                    service.switchToLegacyEditor({ inode: 'inode-1' }, BLOG_POST, 'blog');
+
+                    expect(service.$forceLegacyEditor()).toBe(true);
+                    expect(service.$editPanelRequest()).toEqual(
+                        expect.objectContaining({ mode: 'edit', inode: 'inode-1' })
+                    );
+                });
+
+                it('forces nothing on an ordinary open', () => {
+                    openEdit();
+
+                    expect(service.$forceLegacyEditor()).toBe(false);
+                });
+
+                it('drops the forced editor on the next open', () => {
+                    openEdit();
+                    service.switchToLegacyEditor({ inode: 'inode-1' }, BLOG_POST, 'blog');
+
+                    service.editContent(createFakeContentlet({ inode: 'inode-2' }));
+
+                    expect(service.$forceLegacyEditor()).toBe(false);
+                });
+
+                it('drops the forced editor on close', () => {
+                    openEdit();
+                    service.switchToLegacyEditor({ inode: 'inode-1' }, BLOG_POST, 'blog');
+
+                    service.closeEditPanel();
+
+                    expect(service.$forceLegacyEditor()).toBe(false);
+                });
+            });
+
+            it('declines a switch from another editor and leaves its panel alone', () => {
+                openEdit();
+                const request = service.$editPanelRequest();
+
+                const handled = service.switchToLegacyEditor(
+                    { inode: 'related-inode' },
+                    createFakeContentlet({ inode: 'related-inode' }),
+                    'news'
+                );
+
+                expect(handled).toBe(false);
+                expect(service.$editPanelRequest()).toBe(request);
+            });
+
+            it('declines a switch when no panel is open', () => {
+                expect(service.switchToLegacyEditor({ inode: 'inode-1' }, BLOG_POST, 'blog')).toBe(
+                    false
+                );
+            });
+
+            it('closes its panel when its content fails to load', () => {
+                openEdit();
+
+                const handled = service.leaveOnLoadError({ inode: 'inode-1' });
+
+                expect(handled).toBe(true);
+                expect(service.$editPanelRequest()).toBeNull();
+            });
+
+            it("declines another editor's load error and keeps its panel open", () => {
+                openEdit();
+                const request = service.$editPanelRequest();
+
+                expect(service.leaveOnLoadError({ inode: 'related-inode' })).toBe(false);
+                expect(service.$editPanelRequest()).toBe(request);
+            });
+        });
+
+        it('clears the request on close', () => {
+            service.createContent('blog');
+
+            service.closeEditPanel();
+
+            expect(service.$editPanelRequest()).toBeNull();
+        });
+    });
+
+    /**
+     * A link names content by identifier. The opener finds its working version, falls back to any
+     * language when the one asked for has none, and shows the standard error for content that
+     * cannot be opened (FR-050): Content Drive asks it with the identifier and the language it
+     * prefers, and searches nothing itself.
+     */
+    describe('openEditByIdentifier', () => {
+        it('should hand the opener an edit by identifier, in the language the URL names, without searching', () => {
+            service.openEditByIdentifier('shared-identifier', 2);
+
+            expect(service.$editPanelRequest()).toEqual({
+                mode: 'edit',
+                identifier: 'shared-identifier',
+                languageId: 2,
+                portletId: 'content-drive'
+            });
+            expect(contentSearch.get).not.toHaveBeenCalled();
+            expect(router.navigate).not.toHaveBeenCalled();
+        });
+
+        it('should prefer the URL language over the active filter', () => {
+            store.getFilterValue.mockReturnValue(['1']);
+
+            service.openEditByIdentifier('shared-identifier', 2);
+
+            expect(service.$editPanelRequest()?.languageId).toBe(2);
+        });
+
+        it('should fall back to the drive language, then the environment default', () => {
+            store.getFilterValue.mockReturnValue(['3']);
+
+            service.openEditByIdentifier('shared-identifier');
+
+            expect(service.$editPanelRequest()?.languageId).toBe(3);
+
+            store.getFilterValue.mockReturnValue(undefined);
+            defaultLanguageId.mockReturnValue(4);
+
+            service.openEditByIdentifier('shared-identifier');
+
+            expect(service.$editPanelRequest()?.languageId).toBe(4);
+        });
+
+        it('should name no language when none is known at all, so the opener takes any', () => {
+            store.getFilterValue.mockReturnValue(undefined);
+            defaultLanguageId.mockReturnValue(undefined);
+
+            service.openEditByIdentifier('shared-identifier');
+
+            expect(service.$editPanelRequest()).toEqual({
+                mode: 'edit',
+                identifier: 'shared-identifier',
+                portletId: 'content-drive'
+            });
+        });
+
+        /**
+         * Every screen outside Content Drive reaches content through this link, so it opens the same
+         * request whatever editor the content's type uses: the opener picks the editor, and never
+         * shows the new editor for a type that opted out of it (#37759, FR-021; #38303).
+         */
+        describe('leaving the editor to the opener', () => {
+            it('should name no content type, so the opener reads it and picks the editor', () => {
+                service.openEditByIdentifier('banner-id', 2);
+
+                expect(service.$editPanelRequest()).toEqual(
+                    expect.objectContaining({ mode: 'edit', identifier: 'banner-id' })
+                );
+                expect(service.$editPanelRequest()?.contentType).toBeUndefined();
+                expect(router.navigate).not.toHaveBeenCalled();
+            });
+        });
+    });
+});
+
+/**
+ * Where a create from Content Drive puts the new content: the folder being browsed. Shared by the
+ * create action and by `createContent` links, so both land in the same place (#37759, FR-003). The
+ * one request names the folder both ways, for whichever editor the opener picks (#38303).
+ */
+describe('DotContentDriveNavigationService, where a create lands', () => {
+    let spectator: SpectatorService<DotContentDriveNavigationService>;
+    const systemHostSelected = signal(false);
+    const currentSite = vi.fn();
+    const path = vi.fn();
+    const selectedNode = vi.fn();
+
+    const createService = createServiceFactory({
+        service: DotContentDriveNavigationService,
+        providers: [
+            mockProvider(Router, { navigate: vi.fn() }),
+            mockProvider(DotRouterService, { goToEditPage: vi.fn() }),
+            mockProvider(Location, { path: vi.fn() }),
+            mockProvider(DotHttpErrorManagerService, { handle: vi.fn() }),
+            mockProvider(DotContentSearchService, { get: vi.fn() }),
+            mockProvider(DotContentDriveStore, {
+                getFilterValue: vi.fn().mockReturnValue(undefined),
+                defaultLanguageId: vi.fn().mockReturnValue(undefined),
+                $systemHostSelected: systemHostSelected,
+                currentSite,
+                path,
+                selectedNode
+            })
+        ]
+    });
+
+    beforeEach(() => {
+        systemHostSelected.set(false);
+        currentSite.mockReturnValue({ hostname: 'demo.dotcms.com', identifier: 'site-1' });
+        path.mockReturnValue('/about-us/');
+        selectedNode.mockReturnValue({ data: { type: 'folder', inode: 'inode-1' } });
+        spectator = createService();
+    });
+
+    /** Where a create from here puts the new content, read back from the one request it opens. */
+    const createdIn = () => {
+        spectator.service.createContent('blog');
+        const request = spectator.service.$editPanelRequest();
+
+        return { folderPath: request?.folderPath, folderInode: request?.folderInode };
+    };
+
+    it('names the browsed folder by its host path and by its inode', () => {
+        expect(createdIn()).toEqual({
+            folderPath: 'demo.dotcms.com/about-us/',
+            folderInode: 'inode-1'
+        });
+    });
+
+    it('falls back to the site when browsing the root', () => {
+        path.mockReturnValue(undefined);
+        selectedNode.mockReturnValue({ data: { inode: '' } });
+
+        expect(createdIn()).toEqual({
+            folderPath: 'demo.dotcms.com',
+            folderInode: undefined
+        });
+    });
+
+    it('uses the site node inode at the site root', () => {
+        path.mockReturnValue('');
+        selectedNode.mockReturnValue({ data: { type: 'site', inode: 'site-inode' } });
+
+        expect(createdIn()).toEqual({
+            folderPath: 'demo.dotcms.com',
+            folderInode: 'site-inode'
+        });
+    });
+
+    it('names System Host by its identifier, never pasted onto the site hostname', () => {
+        systemHostSelected.set(true);
+
+        expect(createdIn()).toEqual({ folderInode: SYSTEM_HOST.identifier });
     });
 });

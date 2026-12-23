@@ -194,6 +194,102 @@ describe('DotPageApiService', () => {
         });
     });
 
+    describe('getFormIndetifier', () => {
+        const FORM_URL = '/api/v1/containers/form/form-id?containerId=container-id';
+
+        it('should return the identifier of the form already placed in containers', () => {
+            let identifier: string | undefined;
+            spectator.service
+                .getFormIndetifier('container-id', 'form-id')
+                .subscribe((value) => (identifier = value));
+
+            spectator
+                .expectOne(FORM_URL, HttpMethod.GET)
+                .flush({ entity: { content: { identifier: 'existing-widget' } } });
+
+            expect(identifier).toBe('existing-widget');
+        });
+
+        it('should ask for the form to be placed in containers when it has not been yet', () => {
+            let identifier: string | undefined;
+            spectator.service
+                .getFormIndetifier('container-id', 'form-id')
+                .subscribe((value) => (identifier = value));
+
+            spectator
+                .expectOne(FORM_URL, HttpMethod.GET)
+                .flush(null, { status: 404, statusText: 'Not Found' });
+            spectator
+                .expectOne(FORM_URL, HttpMethod.POST)
+                .flush({ entity: { content: { identifier: 'new-widget' } } });
+
+            expect(identifier).toBe('new-widget');
+        });
+
+        it('should report any other failure without asking for the form to be placed', () => {
+            let status: number | undefined;
+            spectator.service.getFormIndetifier('container-id', 'form-id').subscribe({
+                error: (error) => (status = error.status)
+            });
+
+            spectator
+                .expectOne(FORM_URL, HttpMethod.GET)
+                .flush(null, { status: 403, statusText: 'Forbidden' });
+            spectator.controller.expectNone({ method: HttpMethod.POST, url: FORM_URL });
+
+            expect(status).toBe(403);
+        });
+
+        describe('when another request is still placing the form', () => {
+            beforeEach(() => vi.useFakeTimers());
+            afterEach(() => vi.useRealTimers());
+
+            it('should ask again after a moment and return the identifier', () => {
+                let identifier: string | undefined;
+                spectator.service
+                    .getFormIndetifier('container-id', 'form-id')
+                    .subscribe((value) => (identifier = value));
+
+                spectator
+                    .expectOne(FORM_URL, HttpMethod.GET)
+                    .flush(null, { status: 404, statusText: 'Not Found' });
+                spectator
+                    .expectOne(FORM_URL, HttpMethod.POST)
+                    .flush(null, { status: 409, statusText: 'Conflict' });
+
+                vi.advanceTimersByTime(1000);
+
+                spectator
+                    .expectOne(FORM_URL, HttpMethod.POST)
+                    .flush({ entity: { content: { identifier: 'new-widget' } } });
+
+                expect(identifier).toBe('new-widget');
+            });
+
+            it('should report the conflict when it is still there after asking again', () => {
+                let status: number | undefined;
+                spectator.service.getFormIndetifier('container-id', 'form-id').subscribe({
+                    error: (error) => (status = error.status)
+                });
+
+                spectator
+                    .expectOne(FORM_URL, HttpMethod.GET)
+                    .flush(null, { status: 404, statusText: 'Not Found' });
+                spectator
+                    .expectOne(FORM_URL, HttpMethod.POST)
+                    .flush(null, { status: 409, statusText: 'Conflict' });
+
+                vi.advanceTimersByTime(1000);
+
+                spectator
+                    .expectOne(FORM_URL, HttpMethod.POST)
+                    .flush(null, { status: 409, statusText: 'Conflict' });
+
+                expect(status).toBe(409);
+            });
+        });
+    });
+
     describe('getGraphQLPage', () => {
         it('should get the page using graphql if the client send a query', () => {
             const query = 'query { ... }';
@@ -235,6 +331,37 @@ describe('DotPageApiService', () => {
                     'contentlet-id-abc': {
                         'font-size': '16px',
                         color: '#000000'
+                    }
+                }
+            ]);
+        });
+
+        it('should include personaTag in the payload when styling non-default-persona content', () => {
+            const payload = {
+                pageId: 'test-page-123',
+                containerIdentifier: 'container-id-456',
+                containerUUID: 'container-uuid-789',
+                contentletIdentifier: 'contentlet-id-abc',
+                styleProperties: {
+                    'font-size': '16px'
+                },
+                personaTag: 'persona.returning_visitor'
+            };
+
+            spectator.service.saveStyleProperties(payload).subscribe();
+
+            const { request } = spectator.expectOne(
+                '/api/v1/page/test-page-123/styles',
+                HttpMethod.PUT
+            );
+
+            expect(request.body).toEqual([
+                {
+                    identifier: 'container-id-456',
+                    uuid: 'container-uuid-789',
+                    personaTag: 'persona.returning_visitor',
+                    'contentlet-id-abc': {
+                        'font-size': '16px'
                     }
                 }
             ]);

@@ -1,5 +1,3 @@
-<!-- TODO: Move this to iframe-portlet-legacy -->
-<dot-create-contentlet (custom)="onCustomEvent($event)" />
 <dot-message-display />
 
 <div class="grid size-full grid-cols-[auto_1fr] grid-rows-[auto_1fr]">
@@ -24,9 +22,12 @@
 
 <!-- After the router-outlet to make sure always shows up on top of any other dialog in the system -->
 <dot-large-message-display />
-<dot-alert-confirm />
+<!-- No <dot-alert-confirm /> here: app.component.html already renders one at the root,
+     covering every route. Two hosts both subscribe to DotAlertConfirmService, so every
+     alert and confirm in the admin was rendering twice. -->
 <dot-push-publish-dialog />
 <dot-download-bundle-dialog />
 <dot-wizard />
 <dot-generate-secure-password />
 <dot-content-compare-dialog />
+<dot-side-panel-host />

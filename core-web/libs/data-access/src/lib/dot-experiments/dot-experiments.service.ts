@@ -8,6 +8,7 @@ import { catchError, map } from 'rxjs/operators';
 import {
     DotCMSResponse,
     DotExperiment,
+    DotExperimentPatchBody,
     DotExperimentResults,
     DotExperimentStatus,
     Goals,
@@ -16,6 +17,21 @@ import {
     RangeOfDateAndTime,
     TrafficProportion
 } from '@dotcms/dotcms-models';
+
+/**
+ * Shape of `entity` from GET `/api/v1/experiments/health`.
+ * The `health` field drives the analytics gate; `tier`, `freeExperimentUsed`, and `warning`
+ * drive the limited-mode UI in the Experiments portlet.
+ */
+export interface ExperimentsHealthResponse {
+    health: HealthStatusTypes;
+    /** `'full'` when `FEATURE_FLAG_EXPERIMENTS=true`; `'limited'` when `false`. */
+    tier: 'full' | 'limited';
+    /** Present only when `tier='limited'`: whether the one free experiment slot is occupied. */
+    freeExperimentUsed?: boolean | null;
+    /** Present when the Analytics App is not configured for the site. */
+    warning?: 'analytics_disabled';
+}
 
 const API_ENDPOINT = '/api/v1/experiments';
 
@@ -28,25 +44,27 @@ export class DotExperimentsService {
     private readonly http = inject(HttpClient);
 
     /**
-     * returns the connection status with the infrastructure of experiments
-     * @returns Observable<HealthStatusTypes>
-     * @memberof DotExperimentsService
+     * Returns the full health response for the Experiments / Analytics gate.
+     *
+     * The `health` field drives the gate (only `OK` allows the list to load);
+     * `tier`, `freeExperimentUsed`, and `warning` drive the limited-mode UI.
      */
-    healthCheck(): Observable<HealthStatusTypes> {
+    healthCheck(): Observable<ExperimentsHealthResponse> {
         return this.http
-            .get<
-                DotCMSResponseExperiment<{ health: HealthStatusTypes }>
-            >('/api/v1/experiments/health')
-            .pipe(map((x) => x?.entity?.health));
+            .get<DotCMSResponseExperiment<ExperimentsHealthResponse>>('/api/v1/experiments/health')
+            .pipe(map((x) => x.entity));
     }
     /**
-     * Add a new experiment
-     * @param  experiment
-     * @returns Observable<DotExperiment>
-     * @memberof DotExperimentsService
+     * Creates an experiment.
+     *
+     * `trafficAllocation` is optional because the older screen never set it, not because the
+     * endpoint refuses it: `ExperimentForm` carries it, and `createExperimentFromForm` defaults it
+     * to 100 when it arrives below zero. Leaving it out of the call meant a screen that let the
+     * user choose one had to follow every creation with a PATCH to deliver it.
      */
     add(
-        experiment: Pick<DotExperiment, 'pageId' | 'name' | 'description'>
+        experiment: Pick<DotExperiment, 'pageId' | 'name' | 'description'> &
+            Partial<Pick<DotExperiment, 'trafficAllocation'>>
     ): Observable<DotExperiment> {
         return this.http
             .post<DotCMSResponseExperiment<DotExperiment>>(API_ENDPOINT, experiment)
@@ -62,6 +80,21 @@ export class DotExperimentsService {
     getAll(pageId: string): Observable<DotExperiment[]> {
         return this.http
             .get<DotCMSResponseExperiment<DotExperiment[]>>(`${API_ENDPOINT}?pageId=${pageId}`)
+            .pipe(map((x) => x?.entity));
+    }
+
+    /**
+     * Get every experiment, across all pages and sites
+     *
+     * Interim contract: the endpoint answers with the full set when no params are sent, so
+     * paging, sorting and filtering are computed client-side until #36823 lands the
+     * server-side contract. Keep this method as the single swap point for that change.
+     * @returns Observable<DotExperiment[]>
+     * @memberof DotExperimentsService
+     */
+    getAllUnfiltered(): Observable<DotExperiment[]> {
+        return this.http
+            .get<DotCMSResponseExperiment<DotExperiment[]>>(API_ENDPOINT)
             .pipe(map((x) => x?.entity));
     }
 
@@ -245,6 +278,25 @@ export class DotExperimentsService {
             .put<
                 DotCMSResponseExperiment<DotExperiment>
             >(`/api/v1/experiments/${experimentId}/variants/${variantId}/_promote`, {})
+            .pipe(map((x) => x?.entity));
+    }
+
+    /**
+     * Apply several changes to an experiment in one call.
+     *
+     * The endpoint applies every key the body carries in a single atomic update, so an accumulated
+     * diff — a name and a goal edited within the same autosave window, say — reaches the server as
+     * one request instead of one per field. The single-key setters below are the same call with a
+     * fixed body, and are kept for the callers that only ever change one thing.
+     * @param {string} experimentId
+     * @param {DotExperimentPatchBody} body Only the keys that changed; never `pageId` or
+     * `targetingConditions`.
+     * @returns Observable<DotExperiment>
+     * @memberof DotExperimentsService
+     */
+    patch(experimentId: string, body: DotExperimentPatchBody): Observable<DotExperiment> {
+        return this.http
+            .patch<DotCMSResponseExperiment<DotExperiment>>(`${API_ENDPOINT}/${experimentId}`, body)
             .pipe(map((x) => x?.entity));
     }
 

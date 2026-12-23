@@ -1,6 +1,7 @@
 package com.dotcms.rendering.velocity.viewtools.content;
 
 import com.dotcms.IntegrationTestBase;
+import com.dotcms.api.web.HttpServletRequestThreadLocal;
 
 import com.dotcms.contenttype.model.type.BaseContentType;
 import com.dotcms.contenttype.model.type.ContentType;
@@ -16,6 +17,7 @@ import com.dotcms.util.IntegrationTestInitService;
 import com.dotmarketing.beans.Host;
 import com.dotmarketing.business.APILocator;
 import com.dotmarketing.business.CacheLocator;
+import com.dotmarketing.business.web.WebAPILocator;
 import com.dotmarketing.exception.DotDataException;
 import com.dotmarketing.exception.DotSecurityException;
 import com.dotmarketing.portlets.contentlet.model.Contentlet;
@@ -30,6 +32,7 @@ import com.liferay.util.SystemProperties;
 import io.vavr.control.Try;
 import org.apache.velocity.context.Context;
 import org.apache.velocity.runtime.RuntimeConstants;
+import org.junit.After;
 import org.junit.Assert;
 import org.junit.Before;
 import org.junit.BeforeClass;
@@ -47,6 +50,8 @@ import java.util.Arrays;
 import static junit.framework.TestCase.assertEquals;
 
 public class StoryBlockMapTest extends IntegrationTestBase {
+
+    private HttpServletRequest previousThreadRequest;
 
     private static final String JSON =
             "{\"type\":\"doc\",\"content\":[{\"type\":\"paragraph\",\"attrs\":{\"textAlign\":\"left\"}},{\"type\":\"dotContent\",\"attrs\":{\"data\":{\"hostName\":\"default\",\"modDate\":\"2021-12-06 17:14:41.847\",\"publishDate\":\"2021-12-06 17:14:41.847\",\"title\":\"test2\",\"body\":\"<p>test2</p>\",\"baseType\":\"CONTENT\",\"inode\":\"74329a5f-267b-470b-a403-8148dea85238\",\"archived\":false,\"host\":\"8a7d5e23-da1e-420a-b4f0-471e7da8ea2d\",\"working\":true,\"locked\":false,\"stInode\":\"2a3e91e4-fbbf-4876-8c5b-2233c1739b05\",\"contentType\":\"webPageContent\",\"live\":true,\"owner\":\"dotcms.org.1\",\"identifier\":\"2815d82dd8c37c4726479f5d37f47cf7\",\"languageId\":1,\"url\":\"/content.74329a5f-267b-470b-a403-8148dea85238\",\"titleImage\":\"TITLE_IMAGE_NOT_FOUND\",\"modUserName\":\"Admin User\",\"hasLiveVersion\":true,\"folder\":\"SYSTEM_FOLDER\",\"hasTitleImage\":false,\"sortOrder\":0,\"modUser\":\"dotcms.org.1\",\"__icon__\":\"contentIcon\",\"contentTypeIcon\":\"article\"}}},{\"type\":\"dotContent\",\"attrs\":{\"data\":{\"hostName\":\"default\",\"modDate\":\"2021-12-06 17:01:54.913\",\"publishDate\":\"2021-12-06 17:01:54.913\",\"title\":\"test1\",\"body\":\"<p>test1</p>\",\"baseType\":\"CONTENT\",\"inode\":\"0e31365a-30fb-46c9-b5b7-72e5943cb37b\",\"archived\":false,\"host\":\"8a7d5e23-da1e-420a-b4f0-471e7da8ea2d\",\"working\":true,\"locked\":false,\"stInode\":\"2a3e91e4-fbbf-4876-8c5b-2233c1739b05\",\"contentType\":\"webPageContent\",\"live\":true,\"owner\":\"dotcms.org.1\",\"identifier\":\"8be6bc4d1454e179379509c1fa0e9374\",\"languageId\":1,\"url\":\"/content.c3c2c819-730a-4114-8d27-cdc83b82929d\",\"titleImage\":\"TITLE_IMAGE_NOT_FOUND\",\"modUserName\":\"Admin User\",\"hasLiveVersion\":true,\"folder\":\"SYSTEM_FOLDER\",\"hasTitleImage\":false,\"sortOrder\":0,\"modUser\":\"dotcms.org.1\",\"__icon__\":\"contentIcon\",\"contentTypeIcon\":\"article\"}}},{\"type\":\"heading\",\"attrs\":{\"textAlign\":\"left\",\"level\":1},\"content\":[{\"type\":\"text\",\"marks\":[{\"type\":\"bold\"}],\"text\":\"heading 1\"}]},{\"type\":\"paragraph\",\"attrs\":{\"textAlign\":\"left\"}},{\"type\":\"heading\",\"attrs\":{\"textAlign\":\"left\",\"level\":2},\"content\":[{\"type\":\"text\",\"marks\":[{\"type\":\"bold\"},{\"type\":\"underline\"}],\"text\":\"heading 2\"}]},{\"type\":\"paragraph\",\"attrs\":{\"textAlign\":\"left\"}},{\"type\":\"heading\",\"attrs\":{\"textAlign\":\"left\",\"level\":3},\"content\":[{\"type\":\"text\",\"marks\":[{\"type\":\"italic\"},{\"type\":\"underline\"}],\"text\":\"heading 3\"}]},{\"type\":\"paragraph\",\"attrs\":{\"textAlign\":\"left\"}},{\"type\":\"paragraph\",\"attrs\":{\"textAlign\":\"left\"}},{\"type\":\"paragraph\",\"attrs\":{\"textAlign\":\"left\"}},{\"type\":\"orderedList\",\"attrs\":{\"start\":1},\"content\":[{\"type\":\"listItem\",\"content\":[{\"type\":\"paragraph\",\"attrs\":{\"textAlign\":\"left\"},\"content\":[{\"type\":\"text\",\"text\":\"one\"}]}]},{\"type\":\"listItem\",\"content\":[{\"type\":\"paragraph\",\"attrs\":{\"textAlign\":\"left\"},\"content\":[{\"type\":\"text\",\"marks\":[{\"type\":\"bold\"}],\"text\":\"two\"}]}]},{\"type\":\"listItem\",\"content\":[{\"type\":\"paragraph\",\"attrs\":{\"textAlign\":\"left\"},\"content\":[{\"type\":\"text\",\"text\":\"tree\"}]}]}]},{\"type\":\"bulletList\",\"content\":[{\"type\":\"listItem\",\"content\":[{\"type\":\"paragraph\",\"attrs\":{\"textAlign\":\"left\"},\"content\":[{\"type\":\"text\",\"text\":\"1\"}]}]},{\"type\":\"listItem\",\"content\":[{\"type\":\"paragraph\",\"attrs\":{\"textAlign\":\"left\"},\"content\":[{\"type\":\"text\",\"text\":\"2\"}]}]},{\"type\":\"listItem\",\"content\":[{\"type\":\"paragraph\",\"attrs\":{\"textAlign\":\"left\"},\"content\":[{\"type\":\"text\",\"text\":\"3\"}]}]}]},{\"type\":\"paragraph\",\"attrs\":{\"textAlign\":\"left\"}},{\"type\":\"paragraph\",\"attrs\":{\"textAlign\":\"left\"}}],\"render\":\"<p></p><dotcms-contentlet-block data=\\\"[object Object]\\\"></dotcms-contentlet-block><dotcms-contentlet-block data=\\\"[object Object]\\\"></dotcms-contentlet-block><h1><strong>heading 1</strong></h1><p></p><h2><strong><u>heading 2</u></strong></h2><p></p><h3><em><u>heading 3</u></em></h3><p></p><p></p><p></p><ol><li><p>one</p></li><li><p><strong>two</strong></p></li><li><p>tree</p></li></ol><ul><li><p>1</p></li><li><p>2</p></li><li><p>3</p></li></ul><p></p><p></p>\"}";
@@ -70,6 +75,67 @@ public class StoryBlockMapTest extends IntegrationTestBase {
                     + "{\"type\":\"text\",\"marks\":[{\"type\":\"subscript\"}],\"text\":\"sub\"},"
                     + "{\"type\":\"text\",\"text\":\" and \"},"
                     + "{\"type\":\"text\",\"marks\":[{\"type\":\"bold\"},{\"type\":\"superscript\"}],\"text\":\"bold-sup\"}"
+                    + "]}]}";
+
+    /**
+     * A doc as the Block Editor saves it when nothing optional is filled in: every attribute the
+     * issue #38898 lists (table caption/aria, cell colwidth/scope, textAlign) is a JSON null. The
+     * first header cell keeps an editor-set scope, which must still render.
+     */
+    private static final String JSON_NULL_ATTRIBUTES =
+            "{\"type\":\"doc\",\"content\":["
+                    + "{\"type\":\"paragraph\",\"attrs\":{\"textAlign\":null,\"indent\":0},"
+                    + "\"content\":[{\"type\":\"text\",\"text\":\"plain paragraph\"}]},"
+                    + "{\"type\":\"heading\",\"attrs\":{\"textAlign\":null,\"level\":2},"
+                    + "\"content\":[{\"type\":\"text\",\"text\":\"plain heading\"}]},"
+                    + "{\"type\":\"blockquote\",\"attrs\":{\"textAlign\":null},"
+                    + "\"content\":[{\"type\":\"paragraph\",\"attrs\":{\"textAlign\":null},"
+                    + "\"content\":[{\"type\":\"text\",\"text\":\"plain quote\"}]}]},"
+                    + "{\"type\":\"orderedList\",\"attrs\":{\"start\":1,\"textAlign\":null},"
+                    + "\"content\":[{\"type\":\"listItem\",\"attrs\":{\"textAlign\":null},"
+                    + "\"content\":[{\"type\":\"paragraph\",\"attrs\":{\"textAlign\":null},"
+                    + "\"content\":[{\"type\":\"text\",\"text\":\"plain item\"}]}]}]},"
+                    + "{\"type\":\"table\",\"attrs\":{\"caption\":null,\"ariaLabel\":null,\"ariaLabelledby\":null},"
+                    + "\"content\":[{\"type\":\"tableRow\",\"content\":["
+                    + "{\"type\":\"tableHeader\",\"attrs\":{\"colspan\":1,\"rowspan\":1,\"colwidth\":null,\"scope\":\"col\"},"
+                    + "\"content\":[{\"type\":\"paragraph\",\"attrs\":{\"textAlign\":null},"
+                    + "\"content\":[{\"type\":\"text\",\"text\":\"Go\"}]}]},"
+                    + "{\"type\":\"tableHeader\",\"attrs\":{\"colspan\":1,\"rowspan\":1,\"colwidth\":null,\"scope\":null},"
+                    + "\"content\":[{\"type\":\"paragraph\",\"attrs\":{\"textAlign\":null},"
+                    + "\"content\":[{\"type\":\"text\",\"text\":\"Rust\"}]}]},"
+                    + "{\"type\":\"tableCell\",\"attrs\":{\"colspan\":1,\"rowspan\":1,\"colwidth\":null},"
+                    + "\"content\":[{\"type\":\"paragraph\",\"attrs\":{\"textAlign\":null},"
+                    + "\"content\":[{\"type\":\"text\",\"text\":\"text1\"}]}]}"
+                    + "]}]}"
+                    + "]}";
+
+    /**
+     * The same blocks with every optional attribute filled in, including characters that must be
+     * HTML-escaped, to prove the null handling does not drop real values.
+     */
+    private static final String JSON_FILLED_ATTRIBUTES =
+            "{\"type\":\"doc\",\"content\":["
+                    + "{\"type\":\"paragraph\",\"attrs\":{\"textAlign\":\"center\"},"
+                    + "\"content\":[{\"type\":\"text\",\"text\":\"centered\"}]},"
+                    + "{\"type\":\"table\",\"attrs\":{\"caption\":\"Langs & tools\",\"ariaLabel\":\"Say \\\"hi\\\"\",\"ariaLabelledby\":\"table-title\"},"
+                    + "\"content\":[{\"type\":\"tableRow\",\"content\":["
+                    + "{\"type\":\"tableHeader\",\"attrs\":{\"colspan\":1,\"rowspan\":1,\"colwidth\":[200],\"scope\":\"row\"},"
+                    + "\"content\":[{\"type\":\"text\",\"text\":\"Go\"}]},"
+                    + "{\"type\":\"tableCell\",\"attrs\":{\"colspan\":1,\"rowspan\":1,\"colwidth\":[150]},"
+                    + "\"content\":[{\"type\":\"text\",\"text\":\"text1\"}]}"
+                    + "]}]}"
+                    + "]}";
+
+    /**
+     * A paragraph with two links: one with every optional attribute saved as JSON null (the editor
+     * default), one with target, rel, title and aria-label filled in.
+     */
+    private static final String JSON_LINK_MARKS =
+            "{\"type\":\"doc\",\"content\":[{\"type\":\"paragraph\",\"attrs\":{\"textAlign\":null},\"content\":["
+                    + "{\"type\":\"text\",\"marks\":[{\"type\":\"link\",\"attrs\":{\"href\":\"/index\",\"target\":null,"
+                    + "\"rel\":null,\"title\":null,\"aria-label\":null,\"class\":null}}],\"text\":\"plain link\"},"
+                    + "{\"type\":\"text\",\"marks\":[{\"type\":\"link\",\"attrs\":{\"href\":\"https://example.com\",\"target\":\"_blank\","
+                    + "\"rel\":\"noopener\",\"title\":\"Terms & conditions\",\"aria-label\":\"Read the terms\",\"class\":null}}],\"text\":\"filled link\"}"
                     + "]}]}";
 
     private static final String MACRO = "#macro(renderMarks $content)\n" +
@@ -149,13 +215,25 @@ public class StoryBlockMapTest extends IntegrationTestBase {
 
         final Host   host     = Try.of(()->APILocator.getHostAPI().findDefaultHost(
                 APILocator.systemUser(), false)).getOrNull();
-        final String hostname = null == host? host.getHostname():"dotcms.com"; // fake host
+        final String hostname = null != host ? host.getHostname() : "dotcms.com"; // fake host
         final HttpServletRequest requestProxy = new FakeHttpRequest(hostname, null).request();
         final HttpServletResponse responseProxy = new BaseResponse().response();
+
+        // The StoryBlock render path takes the request bound to the thread when there is one, so bind
+        // this test's request (which carries a session) and restore whatever was bound before in @After.
+        previousThreadRequest = HttpServletRequestThreadLocal.INSTANCE.getRequest();
+        HttpServletRequestThreadLocal.INSTANCE.setRequest(requestProxy);
+
         final Context context = VelocityUtil.getInstance().getContext(requestProxy, responseProxy);
         final Reader reader   = new StringReader(MACRO);
         final StringWriter evalResult = new StringWriter();
         com.dotcms.rendering.velocity.util.VelocityUtil.getEngine().evaluate(context, evalResult, StringPool.BLANK, reader);
+    }
+
+    @After
+    public void after () {
+
+        HttpServletRequestThreadLocal.INSTANCE.setRequest(previousThreadRequest);
     }
 
     /**
@@ -187,7 +265,7 @@ public class StoryBlockMapTest extends IntegrationTestBase {
 
         final StoryBlockMap storyBlockMap = new StoryBlockMap(JSON_OLIST);
         final String html = storyBlockMap.toHtml();
-        Assert.assertTrue(html.contains("<ol style=\"text-align: \">"));
+        Assert.assertTrue(html, html.contains("<ol>"));
         Assert.assertTrue(html + ": <li style=\"text-align: left", html.contains("<li style=\"text-align: left"));
         Assert.assertTrue(html.contains("one"));
         Assert.assertTrue(html.contains("two"));
@@ -420,13 +498,55 @@ public class StoryBlockMapTest extends IntegrationTestBase {
         final String html = storyBlockMap.toHtml(storyBlockPath);
 
         // The custom render must be applied to the grid-nested contentlet...
-        Assert.assertTrue("Custom render not applied inside grid. HTML: " + html,
+        Assert.assertTrue("Custom render not applied inside grid. "
+                        + (html.contains("custom-grid-render") ? "" : describeTemplateLookupState(host,
+                        storyBlockPath + fileName, checkinContentlet)) + " HTML: " + html,
                 html.contains("custom-grid-render"));
         Assert.assertTrue("Custom render body missing. HTML: " + html,
                 html.contains("grid-custom-body"));
         // ...instead of the default title-only template.
         Assert.assertFalse("Default title-only template was used inside grid. HTML: " + html,
                 html.contains("<h2") && html.contains("grid title</h2>"));
+    }
+
+    /**
+     * Describes how the lookups that {@code #dotParse} relies on resolve the custom template, so a failed
+     * first attempt reports where the lookup diverged instead of only the rendered HTML. It is only
+     * called when the custom render was not applied; every lookup is wrapped so a failure here cannot
+     * mask the assertion that triggered it.
+     *
+     * @param defaultHost the default site, where the template was created
+     * @param templatePath the full path of the custom template, including the file name
+     * @param template the checked-in template contentlet
+     * @return a one-line description of the request site, the identifier lookups by database and by cache,
+     *         and the template's version info
+     */
+    private static String describeTemplateLookupState(final Host defaultHost, final String templatePath,
+            final Contentlet template) {
+
+        final Host requestHost = Try.of(() -> WebAPILocator.getHostWebAPI()
+                .getHost(HttpServletRequestThreadLocal.INSTANCE.getRequest())).getOrNull();
+        final StringBuilder state = new StringBuilder("Template lookup state: defaultHost=")
+                .append(defaultHost.getHostname()).append('/').append(defaultHost.getIdentifier())
+                .append(", requestHost=").append(null == requestHost ? "unresolved"
+                        : requestHost.getHostname() + "/" + requestHost.getIdentifier());
+        for (final Host site : new Host[] {defaultHost, requestHost}) {
+            if (null == site) {
+                continue;
+            }
+            state.append(", site ").append(site.getHostname())
+                    .append(": identifierFromDb=").append(Try.of(() -> APILocator.getIdentifierAPI()
+                            .find(site, templatePath).getId()).getOrElseGet(Throwable::toString))
+                    .append(", identifierFromCache=").append(Try.of(() -> APILocator.getIdentifierAPI()
+                            .loadFromCache(site, templatePath)).map(id -> null == id ? "none" : id.getId())
+                            .getOrElseGet(Throwable::toString));
+        }
+        return state.append(", templateIdentifier=").append(template.getIdentifier())
+                .append(", versionInfo=").append(Try.of(() -> APILocator.getVersionableAPI()
+                        .getContentletVersionInfo(template.getIdentifier(), template.getLanguageId())
+                        .map(info -> "working=" + info.getWorkingInode() + " live=" + info.getLiveInode())
+                        .orElse("none")).getOrElseGet(Throwable::toString))
+                .toString();
     }
 
     /**
@@ -578,5 +698,114 @@ public class StoryBlockMapTest extends IntegrationTestBase {
                 htmlAfter.contains("heading 1"));
     }
 
+    /**
+     * Method to test: {@link StoryBlockMap#toHtml()}
+     * Given Scenario: Paragraph, heading, blockquote, ordered list and table blocks whose optional
+     *   attributes (textAlign, caption, ariaLabel, ariaLabelledby, colwidth, scope) were saved as
+     *   JSON null, which is what the Block Editor does by default (issue #38898).
+     * ExpectedResult: The default templates leave those attributes and the caption out instead of
+     *   printing the word "null", while the editor-set scope="col" on the first header still renders.
+     */
+    @Test
+    public void test_null_attributes_are_left_out_of_default_render() throws JSONException {
+
+        final String html = new StoryBlockMap(JSON_NULL_ATTRIBUTES).toHtml();
+
+        assertNoNullAttributes(html);
+        Assert.assertTrue(html, html.contains("scope=\"col\""));
+        Assert.assertTrue(html, html.contains("plain paragraph"));
+        Assert.assertTrue(html, html.contains("text1"));
+    }
+
+    /**
+     * Method to test: {@link StoryBlockMap#toHtml(String)}
+     * Given Scenario: The same null-attribute doc is rendered with a custom template path that holds
+     *   no templates, so every block falls back to the default ones.
+     * ExpectedResult: The fallback output also leaves the null attributes out.
+     */
+    @Test
+    public void test_null_attributes_are_left_out_of_fallback_render() throws JSONException {
+
+        final String html = new StoryBlockMap(JSON_NULL_ATTRIBUTES)
+                .toHtml("/application/storyblock-no-custom-templates-" + System.currentTimeMillis() + "/");
+
+        assertNoNullAttributes(html);
+        Assert.assertTrue(html, html.contains("scope=\"col\""));
+    }
+
+    /**
+     * Method to test: {@link StoryBlockMap#toHtml()}
+     * Given Scenario: Table, header, cell and paragraph attributes are filled in, some with
+     *   characters that need escaping.
+     * ExpectedResult: The values still render, and the text ones are HTML-escaped.
+     */
+    @Test
+    public void test_filled_attributes_still_render_escaped() throws JSONException {
+
+        final String html = new StoryBlockMap(JSON_FILLED_ATTRIBUTES).toHtml();
+
+        Assert.assertTrue(html, html.contains("<p style=\"text-align: center;\">"));
+        Assert.assertTrue(html, html.contains("<caption>Langs &amp; tools</caption>"));
+        Assert.assertTrue(html, html.contains("aria-label=\"Say &quot;hi&quot;\""));
+        Assert.assertTrue(html, html.contains("aria-labelledby=\"table-title\""));
+        Assert.assertTrue(html, html.contains("scope=\"row\""));
+        Assert.assertTrue(html, html.contains("colwidth=\"[200]\""));
+        Assert.assertTrue(html, html.contains("colwidth=\"[150]\""));
+    }
+
+    /**
+     * Method to test: {@link StoryBlockMap#toHtml()} with the real renderMarks macro from
+     *   VM_global_library.vm (the @Before of this class registers a simplified copy instead).
+     * Given Scenario: One link whose target, rel, title and aria-label were saved as JSON null, and
+     *   one link with all of them filled in.
+     * ExpectedResult: The first link renders as a bare anchor, so it opens in the same tab and has
+     *   no "null" label; the second keeps every attribute, HTML-escaped.
+     */
+    @Test
+    public void test_link_mark_null_attributes_are_left_out() throws JSONException, IOException {
+
+        registerGlobalRenderMarksMacro();
+
+        final String html = new StoryBlockMap(JSON_LINK_MARKS).toHtml();
+
+        Assert.assertTrue(html, html.contains("<a href=\"/index\">"));
+        Assert.assertFalse(html, html.contains("null"));
+        Assert.assertTrue(html, html.contains("<a href=\"https://example.com\" target=\"_blank\""
+                + " title=\"Terms &amp; conditions\" aria-label=\"Read the terms\" rel=\"noopener\">"));
+    }
+
+    /**
+     * Asserts that none of the attributes issue #38898 reported as printed with a "null" value, nor
+     * an empty caption or style, reach the rendered HTML.
+     *
+     * @param html the rendered Story Block
+     */
+    private static void assertNoNullAttributes(final String html) {
+        Assert.assertFalse(html, html.contains("null"));
+        Assert.assertFalse(html, html.contains("<caption"));
+        Assert.assertFalse(html, html.contains("aria-label"));
+        Assert.assertFalse(html, html.contains("colwidth"));
+        Assert.assertFalse(html, html.contains("style="));
+        Assert.assertTrue(html, html.contains("<table>"));
+        Assert.assertTrue(html, html.contains("<ol>"));
+    }
+
+    /**
+     * Registers the renderMarks macro exactly as shipped in VM_global_library.vm, replacing the
+     * simplified copy the @Before of this class registers (which is put back before the next test).
+     */
+    private static void registerGlobalRenderMarksMacro() throws IOException {
+        final String library = FileUtils.readFileToString(
+                new File(VelocityUtil.getVelocityRootPath(), "VM_global_library.vm"), "UTF-8");
+        final int start = library.indexOf("#macro(renderMarks");
+        final int end = library.indexOf("#macro(editContentlet");
+        Assert.assertTrue("renderMarks must precede editContentlet in VM_global_library.vm",
+                start >= 0 && end > start);
+
+        final HttpServletRequest request = HttpServletRequestThreadLocal.INSTANCE.getRequest();
+        final Context context = VelocityUtil.getInstance().getContext(request, new BaseResponse().response());
+        com.dotcms.rendering.velocity.util.VelocityUtil.getEngine().evaluate(context, new StringWriter(),
+                StringPool.BLANK, new StringReader(library.substring(start, end)));
+    }
 
 }

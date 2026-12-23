@@ -6,6 +6,7 @@ import com.dotcms.datagen.ContentletDataGen;
 import com.dotcms.datagen.EnvironmentDataGen;
 import com.dotcms.datagen.FilterDescriptorDataGen;
 import com.dotcms.datagen.FolderDataGen;
+import com.dotcms.datagen.LayoutDataGen;
 import com.dotcms.datagen.SiteDataGen;
 import com.dotcms.datagen.TestUserUtils;
 import com.dotcms.datagen.UserDataGen;
@@ -25,6 +26,10 @@ import com.dotcms.publisher.util.PusheableAsset;
 import com.dotcms.publishing.FilterDescriptor;
 import com.dotcms.util.IntegrationTestInitService;
 import com.dotmarketing.business.APILocator;
+import com.dotmarketing.business.Layout;
+import com.dotmarketing.util.PortletID;
+import com.dotmarketing.common.db.DotConnect;
+import com.dotmarketing.beans.Permission;
 import com.dotmarketing.business.PermissionAPI;
 import com.dotmarketing.business.Role;
 import com.dotmarketing.exception.DotDataException;
@@ -52,6 +57,7 @@ import com.dotcms.publishing.PublisherConfig.DeliveryStrategy;
 import com.dotcms.rest.exception.BadRequestException;
 import com.dotcms.rest.exception.ConflictException;
 import com.dotcms.rest.exception.NotFoundException;
+import com.dotcms.rest.exception.SecurityException;
 import com.google.common.collect.ImmutableMap;
 import com.google.common.collect.Lists;
 
@@ -87,6 +93,7 @@ public class PublishingResourceIntegrationTest {
     private static List<String> createdEnvironmentIds;
     private static List<String> createdFilterKeys;
     private static List<User> createdUsers;
+    private static List<Layout> createdLayouts;
     private static PublishingResource publishingResource;
     private static HttpServletResponse response;
 
@@ -104,6 +111,7 @@ public class PublishingResourceIntegrationTest {
         createdEnvironmentIds = new ArrayList<>();
         createdFilterKeys = new ArrayList<>();
         createdUsers = new ArrayList<>();
+        createdLayouts = new ArrayList<>();
         publishingResource = new PublishingResource();
         response = new MockHttpResponse();
     }
@@ -136,12 +144,25 @@ public class PublishingResourceIntegrationTest {
             }
         }
 
+        // Cleanup layouts created by tests
+        if (createdLayouts != null) {
+            for (final Layout layout : createdLayouts) {
+                try {
+                    APILocator.getLayoutAPI().removeLayout(
+                            APILocator.getLayoutAPI().findLayout(layout.getId()));
+                } catch (Exception e) {
+                    // Ignore cleanup errors
+                }
+            }
+        }
+
         // Cleanup users created by tests
         if (createdUsers != null) {
             for (final User user : createdUsers) {
                 UserDataGen.remove(user, Boolean.TRUE);
             }
         }
+
 
         // Note: Filters are stored in memory and will be cleared on restart
     }
@@ -971,6 +992,97 @@ public class PublishingResourceIntegrationTest {
      * {@code saveBundleAssets} and stamps a future {@code publish_date} via
      * {@code publishBundleAssets} — without ever creating a publishing_queue_audit row.
      */
+    // =========================================================================
+    // DUE-VS-FUTURE QUEUE TIER (#37449). A queued bundle whose publish date is already due is
+    // reported as BUNDLE_REQUESTED (the first status PublisherQueueJob writes when it picks a
+    // bundle up), with createDate = publish date. Only a future publish date is SCHEDULED.
+    // Before the fix every queue-only bundle was SCHEDULED and createDate was the day the assets
+    // were added to the draft, so a bundle pushed "now" showed as Scheduled with a months-old date.
+    // =========================================================================
+
+    /**
+     * Creates a queue-only bundle whose publish date is {@code publishDate} and whose assets were
+     * added to the draft 60 days earlier (backdated {@code entered_date}).
+     */
+    private String createDueQueuedBundle(final String bundleName, final Date publishDate) throws Exception {
+        final String bundleId = createScheduledBundle(bundleName, 1, publishDate, null);
+        new DotConnect()
+                .setSQL("update publishing_queue set entered_date = ? where bundle_id = ?")
+                .addParam(new Date(System.currentTimeMillis() - 60L * 24L * 3_600_000L))
+                .addParam(bundleId)
+                .loadResult();
+        return bundleId;
+    }
+
+    /**
+     * Given: a bundle whose assets were added 60 days ago, pushed with publishDate = now
+     * When: listing without a status filter, before the job picks it up
+     * Then: status is BUNDLE_REQUESTED, createDate is the push time, no scheduledPublishDate.
+     */
+    @Test
+    public void test_dueQueuedBundle_reportedAsRequested_inList() throws Exception {
+        final Date pushTime = new Date();
+        final String bundleId = createDueQueuedBundle("due-list", pushTime);
+
+        final PublishingJobView job = findJob(callEndpoint(null, null), bundleId);
+
+        assertNotNull("Due queued bundle must be listed", job);
+        assertEquals("A due queued bundle is requested, not scheduled",
+                Status.BUNDLE_REQUESTED, job.status());
+        assertNull("A due bundle carries no scheduledPublishDate", job.scheduledPublishDate());
+        assertNull("statusUpdated stays null until the job picks the bundle up", job.statusUpdated());
+        assertTrue("createDate must be the push time, not the day the assets were added",
+                Math.abs(job.createDate().toEpochMilli() - pushTime.getTime()) < 5_000L);
+    }
+
+    /**
+     * Given: the same due queued bundle
+     * When: reading its detail
+     * Then: BUNDLE_REQUESTED, timestamps.createDate is the push time, no scheduledPublishDate.
+     */
+    @Test
+    public void test_dueQueuedBundle_reportedAsRequested_inDetail() throws Exception {
+        final Date pushTime = new Date();
+        final String bundleId = createDueQueuedBundle("due-detail", pushTime);
+
+        final PublishingJobDetailView detail = publishingResource.getPublishingJobDetails(
+                mockAuthenticatedRequest(), response, bundleId).getEntity();
+
+        assertEquals("Detail status of a due queued bundle is BUNDLE_REQUESTED",
+                Status.BUNDLE_REQUESTED, detail.status());
+        assertNull("Detail carries no scheduledPublishDate for a due bundle", detail.scheduledPublishDate());
+        assertTrue("Detail createDate must be the push time",
+                Math.abs(detail.timestamps().createDate().toEpochMilli() - pushTime.getTime()) < 5_000L);
+    }
+
+    /**
+     * Given: one due queued bundle and one future-dated queued bundle
+     * When: filtering by SCHEDULED, by BUNDLE_REQUESTED, and with no filter
+     * Then: SCHEDULED returns only the future one (with scheduledPublishDate), BUNDLE_REQUESTED
+     *       returns the due one and not the future one, no filter returns both.
+     */
+    @Test
+    public void test_statusFilter_splitsDueAndFuture() throws Exception {
+        final String dueId = createDueQueuedBundle("split-due", new Date());
+        final String futureId = createScheduledBundle("split-future", 1,
+                new Date(System.currentTimeMillis() + 3_600_000L), null);
+
+        final ResponseEntityPublishingJobsView scheduled = callEndpoint(null, "SCHEDULED");
+        final PublishingJobView futureJob = findJob(scheduled, futureId);
+        assertNotNull("SCHEDULED filter must return the future-dated bundle", futureJob);
+        assertNotNull("Future-dated bundle keeps its scheduledPublishDate", futureJob.scheduledPublishDate());
+        assertNull("SCHEDULED filter must not return the due bundle", findJob(scheduled, dueId));
+
+        final ResponseEntityPublishingJobsView requested = callEndpoint(null, "BUNDLE_REQUESTED");
+        assertNotNull("BUNDLE_REQUESTED filter must return the due bundle", findJob(requested, dueId));
+        assertNull("BUNDLE_REQUESTED filter must not return the future-dated bundle",
+                findJob(requested, futureId));
+
+        final ResponseEntityPublishingJobsView all = callEndpoint(null, null);
+        assertNotNull("Unfiltered list must return the due bundle", findJob(all, dueId));
+        assertNotNull("Unfiltered list must return the future-dated bundle", findJob(all, futureId));
+    }
+
     private String createScheduledBundle(final String bundleName, final int assetCount,
             final Date publishDate, final Environment environment) throws Exception {
 
@@ -1205,6 +1317,30 @@ public class PublishingResourceIntegrationTest {
         return mockAuthenticatedRequest(adminUser);
     }
 
+    /**
+     * Creates a non-admin back-end user whose personal role holds a layout with the given portlets.
+     * Pass no portlets for a user with no layout at all. The user and the layout are removed after
+     * the class runs.
+     *
+     * @param portletIds the portlets to put in the user's layout
+     * @return the persisted user
+     */
+    private User createBackendUserWithPortlets(final String... portletIds) throws DotDataException {
+        final User user = new UserDataGen()
+                .roles(APILocator.getRoleAPI().loadBackEndUserRole())
+                .nextPersisted();
+        createdUsers.add(user);
+        if (portletIds.length > 0) {
+            final Layout layout = new LayoutDataGen()
+                    .name("publishing-access-" + System.nanoTime())
+                    .portletIds(portletIds)
+                    .nextPersisted();
+            createdLayouts.add(layout);
+            APILocator.getRoleAPI().addLayoutToRole(layout, APILocator.getRoleAPI().getUserRole(user));
+        }
+        return user;
+    }
+
     private HttpServletRequest mockAuthenticatedRequest(final User user) {
         final MockHeaderRequest request = new MockHeaderRequest(
                 new MockSessionRequest(
@@ -1236,56 +1372,9 @@ public class PublishingResourceIntegrationTest {
             environment = PublisherTestUtil.createEnvironment(adminUser);
             endpoint = PublisherTestUtil.createEndpoint(environment);
 
-            // Create bundle linked to environment
-            bundle = PublisherTestUtil.createBundle(bundleName, adminUser, environment);
+            bundle = PublisherTestUtil.publishedFolderBundle(bundleName, adminUser, environment);
             final String bundleId = bundle.getId();
             createdBundleIds.add(bundleId);
-
-            // Create folder asset (folders are simpler to bundle than contentlets)
-            final var site = new SiteDataGen().nextPersisted();
-            final var folder = new FolderDataGen().site(site).nextPersisted();
-
-            // Setup audit history (required before publish)
-            final PublishAuditHistory historyPojo = new PublishAuditHistory();
-            final Map<String, String> assetsAsMap = new HashMap<>();
-            assetsAsMap.put(folder.getInode(), PusheableAsset.FOLDER.getType());
-            historyPojo.setAssets(assetsAsMap);
-            final PublishAuditStatus auditStatus = new PublishAuditStatus(bundleId);
-            auditStatus.setStatusPojo(historyPojo);
-            publishAuditAPI.insertPublishAuditStatus(auditStatus);
-
-            // Setup queue element and publisher config
-            final PublishQueueElement queueElement = new PublishQueueElement();
-            queueElement.setId(1);
-            queueElement.setOperation(1);
-            queueElement.setAsset(folder.getInode());
-            queueElement.setEnteredDate(new Date());
-            queueElement.setPublishDate(new Date());
-            queueElement.setBundleId(bundleId);
-            queueElement.setType(PusheableAsset.FOLDER.getType());
-
-            final PushPublisherConfig publisherConfig = new PushPublisherConfig();
-            publisherConfig.setId(bundleId);
-            publisherConfig.setOperation(Operation.PUBLISH);
-            publisherConfig.setLanguage(APILocator.getLanguageAPI().getDefaultLanguage().getId());
-            publisherConfig.setAssets(Lists.newArrayList(queueElement));
-            publisherConfig.setLuceneQueries(Lists.newArrayList());
-            publisherConfig.setUser(APILocator.getUserAPI().getSystemUser());
-            publisherConfig.setStartDate(new Date());
-            publisherConfig.setPublishers(Lists.newArrayList(PushPublisher.class));
-
-            // Ensure a default filter descriptor exists (required by DependencyBundler)
-            final String filterKey = bundleName + "-filter.yml";
-            APILocator.getPublisherAPI().addFilterDescriptor(
-                    new FilterDescriptor(filterKey, bundleName + " Filter",
-                            ImmutableMap.of("dependencies", true, "relationships", true),
-                            true, "DOTCMS_BACK_END_USER"));
-
-            // Publish - creates tar.gz with manifest on disk
-            APILocator.getPublisherAPI().publish(publisherConfig);
-
-            // Clear queue so retry doesn't reject as "already in queue"
-            PublisherAPI.getInstance().deleteElementsFromPublishQueueTable(bundleId);
 
             // Set audit status to target status
             publishAuditAPI.updatePublishAuditStatus(
@@ -1306,6 +1395,55 @@ public class PublishingResourceIntegrationTest {
 
             return result.getEntity().get(0);
 
+        } finally {
+            PublisherTestUtil.cleanBundleEndpointEnv(bundle, endpoint, environment);
+        }
+    }
+
+    /**
+     * Given: a published bundle holding a folder, and a back-end user with the publishing tool and
+     *        Use permission on the bundle's environment, but no permission on the folder
+     * When:  the user retries the bundle
+     * Then:  the retry fails, nothing is added to the queue, and the bundle's force flag and its
+     *        number of tries are left as they were
+     */
+    @Test
+    public void test_retryBundles_assetTheUserMayNotAdd_failsAndChangesNothing() throws Exception {
+        final User user = createBackendUserWithPortlets("publishing-queue");
+        final Environment environment = PublisherTestUtil.createEnvironment(adminUser);
+        createdEnvironmentIds.add(environment.getId());
+        APILocator.getPermissionAPI().save(new Permission(environment.getId(),
+                APILocator.getRoleAPI().getUserRole(user).getId(), PermissionAPI.PERMISSION_USE, true),
+                environment, APILocator.systemUser(), false);
+        final PublishingEndPoint endpoint = PublisherTestUtil.createEndpoint(environment);
+        Bundle bundle = null;
+        try {
+            bundle = PublisherTestUtil.publishedFolderBundle(
+                    "retry-refused-asset_" + System.currentTimeMillis(), adminUser, environment);
+            final String bundleId = bundle.getId();
+            createdBundleIds.add(bundleId);
+            final PublishAuditHistory history = new PublishAuditHistory();
+            history.setNumTries(2);
+            publishAuditAPI.updatePublishAuditStatus(bundleId, Status.SUCCESS, history);
+
+            final RetryBundlesForm form = RetryBundlesForm.builder()
+                    .bundleIds(List.of(bundleId))
+                    .forcePush(false)
+                    .deliveryStrategy(DeliveryStrategy.ALL_ENDPOINTS)
+                    .build();
+            final ResponseEntityRetryBundlesView result = publishingResource.retryBundles(
+                    mockAuthenticatedRequest(user), response, form);
+
+            assertEquals(1, result.getEntity().size());
+            assertFalse("The retry should fail", result.getEntity().get(0).success());
+            assertTrue("Nothing should be added to the queue", PublisherAPI.getInstance()
+                    .getQueueElementsByBundleId(bundleId).isEmpty());
+            assertFalse("The bundle's force flag should be left as it was",
+                    APILocator.getBundleAPI().getBundleById(bundleId).isForcePush());
+            assertEquals("The bundle's number of tries should be left as it was", 2,
+                    PublishAuditHistory.getObjectFromString(publishAuditAPI
+                            .getPublishAuditStatus(bundleId).getStatusPojo().getSerialized())
+                            .getNumTries());
         } finally {
             PublisherTestUtil.cleanBundleEndpointEnv(bundle, endpoint, environment);
         }
@@ -1463,6 +1601,130 @@ public class PublishingResourceIntegrationTest {
     }
 
     /**
+     * Given: a back-end user with no layout
+     * When:  the user lists publishing jobs
+     * Then:  the request is refused because the Publishing Queue portlet is required
+     */
+    @Test
+    public void test_listPublishingJobs_userWithoutPublishingQueuePortlet_isRejected() throws Exception {
+        final User user = createBackendUserWithPortlets();
+
+        assertThrows(SecurityException.class, () -> publishingResource.listPublishingJobs(
+                mockAuthenticatedRequest(user), response, 1, 50, null, null));
+    }
+
+    /**
+     * Given: a bundle and a back-end user with no layout
+     * When:  the user reads the bundle's publishing job details
+     * Then:  the request is refused because the Publishing Queue portlet is required
+     */
+    @Test
+    public void test_getPublishingJobDetails_userWithoutPublishingQueuePortlet_isRejected() throws Exception {
+        final String bundleId = createBundleWithStatus("detail-portlet-required", Status.SUCCESS);
+        final User user = createBackendUserWithPortlets();
+
+        assertThrows(SecurityException.class, () -> publishingResource.getPublishingJobDetails(
+                mockAuthenticatedRequest(user), response, bundleId));
+    }
+
+    /**
+     * Given: a bundle and a back-end user with no layout
+     * When:  the user deletes the bundle's publishing job
+     * Then:  the request is refused because the Publishing Queue portlet is required, and the
+     *        bundle is still there
+     */
+    @Test
+    public void test_deletePublishingJob_userWithoutPublishingQueuePortlet_isRejected() throws Exception {
+        final String bundleId = createBundleWithStatus("delete-portlet-required", Status.SUCCESS);
+        final User user = createBackendUserWithPortlets();
+
+        assertThrows(SecurityException.class, () -> publishingResource.deletePublishingJob(
+                mockAuthenticatedRequest(user), response, bundleId));
+        assertNotNull(APILocator.getBundleAPI().getBundleById(bundleId));
+    }
+
+    /**
+     * Given: a failed bundle and a back-end user with no layout
+     * When:  the user retries the bundle
+     * Then:  the request is refused because the Publishing Queue portlet is required
+     */
+    @Test
+    public void test_retryBundles_userWithoutPublishingQueuePortlet_isRejected() throws Exception {
+        final String bundleId = createBundleWithStatus("retry-portlet-required", Status.FAILED_TO_PUBLISH);
+        final User user = createBackendUserWithPortlets();
+        final RetryBundlesForm form = RetryBundlesForm.builder()
+                .bundleIds(List.of(bundleId))
+                .forcePush(false)
+                .deliveryStrategy(DeliveryStrategy.ALL_ENDPOINTS)
+                .build();
+
+        assertThrows(SecurityException.class, () -> publishingResource.retryBundles(
+                mockAuthenticatedRequest(user), response, form));
+    }
+
+    /**
+     * Given: a bundle and a back-end user with no layout
+     * When:  the user pushes the bundle
+     * Then:  the request is refused because the Publishing Queue portlet is required
+     */
+    @Test
+    public void test_pushBundle_userWithoutPublishingQueuePortlet_isRejected() throws Exception {
+        final String bundleId = createBundleWithStatus("push-portlet-required", Status.SUCCESS);
+        final User user = createBackendUserWithPortlets();
+
+        assertThrows(SecurityException.class, () -> publishingResource.pushBundle(
+                mockAuthenticatedRequest(user), response, bundleId, null));
+    }
+
+    /**
+     * Given: a bundle and a back-end user with no layout
+     * When:  the user purges publishing jobs
+     * Then:  the request is refused because the Publishing Queue portlet is required, and the
+     *        bundle is still there
+     */
+    @Test
+    public void test_purgePublishingJobs_userWithoutPublishingQueuePortlet_isRejected() throws Exception {
+        final String bundleId = createBundleWithStatus("purge-portlet-required", Status.SUCCESS);
+        final User user = createBackendUserWithPortlets();
+
+        assertThrows(SecurityException.class, () -> publishingResource.purgePublishingJobs(
+                mockAuthenticatedRequest(user), response, null));
+        assertNotNull(APILocator.getBundleAPI().getBundleById(bundleId));
+    }
+
+    /**
+     * Given: a back-end user whose layout holds a portlet other than the Publishing Queue
+     * When:  the user lists publishing jobs
+     * Then:  the request is refused because the Publishing Queue portlet is required
+     */
+    @Test
+    public void test_listPublishingJobs_userWithOtherPortletOnly_isRejected() throws Exception {
+        final User user = createBackendUserWithPortlets(PortletID.CONTENT.toString());
+
+        assertThrows(SecurityException.class, () -> publishingResource.listPublishingJobs(
+                mockAuthenticatedRequest(user), response, 1, 50, null, null));
+    }
+
+    /**
+     * Given: a bundle and a non-admin back-end user whose layout holds only the new Publishing Queue UI
+     * When:  the user lists publishing jobs and reads the bundle's details
+     * Then:  both calls succeed
+     */
+    @Test
+    public void test_publishingJobs_userWithPublishingQueueBetaPortlet_isAllowed() throws Exception {
+        final String bundleId = createBundleWithStatus("beta-portlet-allowed", Status.SUCCESS);
+        final User user = createBackendUserWithPortlets("publishing-queue-beta");
+
+        final ResponseEntityPublishingJobsView list = publishingResource.listPublishingJobs(
+                mockAuthenticatedRequest(user), response, 1, 50, null, null);
+        assertNotNull(list.getEntity());
+
+        final ResponseEntityPublishingJobDetailView detail = publishingResource.getPublishingJobDetails(
+                mockAuthenticatedRequest(user), response, bundleId);
+        assertEquals(bundleId, detail.getEntity().bundleId());
+    }
+
+    /**
      * Reproduces the authorization gap in issue #36414.
      *
      * <p>Retry re-sends a bundle to every environment it targets. Before the fix, the endpoint
@@ -1493,11 +1755,8 @@ public class PublishingResourceIntegrationTest {
         publishAuditAPI.insertPublishAuditStatus(auditStatus);
         publishAuditAPI.updatePublishAuditStatus(bundleId, Status.FAILED_TO_PUBLISH, history);
 
-        // A non-admin backend user with no permission on the environment
-        final User limitedUser = new UserDataGen()
-                .roles(APILocator.getRoleAPI().loadBackEndUserRole())
-                .nextPersisted();
-        createdUsers.add(limitedUser);
+        // A non-admin backend user with the Publishing Queue portlet but no permission on the environment
+        final User limitedUser = createBackendUserWithPortlets("publishing-queue");
 
         final RetryBundlesForm form = RetryBundlesForm.builder()
                 .bundleIds(List.of(bundleId))
@@ -1663,8 +1922,78 @@ public class PublishingResourceIntegrationTest {
 
         final RetryBundleResultView bundleResult = result.getEntity().get(0);
         assertFalse("Should fail for non-existent bundle", bundleResult.success());
-        assertTrue("Message should indicate bundle not found",
-                bundleResult.message().toLowerCase().contains("not found"));
+        assertEquals("Bundle not found", bundleResult.message());
+    }
+
+    /**
+     * Given: a bundle pushed with a future publish date (SCHEDULED, no audit row yet)
+     * When: Retry request made
+     * Then: the failure names the bundle and says it hasn't been sent yet, without internals
+     */
+    @Test
+    public void test_retryBundles_scheduledBundle_saysNotSentYet() throws Exception {
+        final Date publishDate = new Date(System.currentTimeMillis() + 3_600_000L);
+        final Environment environment = createEnvironmentWithPermission("retry-sched-env");
+        final String bundleId = createScheduledBundle("retry-sched", 1, publishDate, environment);
+        final String bundleName = APILocator.getBundleAPI().getBundleById(bundleId).getName();
+
+        final RetryBundleResultView bundleResult = retrySingle(bundleId);
+
+        assertFalse("A scheduled bundle can't be retried", bundleResult.success());
+        assertEquals(String.format(
+                        "'%s' is scheduled and hasn't been sent yet, so there is nothing to retry.", bundleName),
+                bundleResult.message());
+    }
+
+    /**
+     * Given: a bundle whose publish date is already due but the publishing job hasn't picked it up
+     * When: Retry request made
+     * Then: the failure names the bundle and says it is waiting to be sent
+     */
+    @Test
+    public void test_retryBundles_dueQueuedBundle_saysWaitingToBeSent() throws Exception {
+        final String bundleId = createDueQueuedBundle("retry-due",
+                new Date(System.currentTimeMillis() - 60_000L));
+        final String bundleName = APILocator.getBundleAPI().getBundleById(bundleId).getName();
+
+        final RetryBundleResultView bundleResult = retrySingle(bundleId);
+
+        assertFalse(bundleResult.success());
+        assertEquals(String.format("'%s' is waiting to be sent, so there is nothing to retry.", bundleName),
+                bundleResult.message());
+    }
+
+    /**
+     * Given: a bundle that exists but was never pushed (no queue rows with a date, no audit row)
+     * When: Retry request made
+     * Then: the failure names the bundle and says it hasn't been sent yet
+     */
+    @Test
+    public void test_retryBundles_unsentBundle_saysNotSentYet() throws Exception {
+        final String bundleId = createBundleForPush("retry-unsent");
+        final String bundleName = APILocator.getBundleAPI().getBundleById(bundleId).getName();
+
+        final RetryBundleResultView bundleResult = retrySingle(bundleId);
+
+        assertFalse(bundleResult.success());
+        assertEquals(String.format("'%s' hasn't been sent yet, so there is nothing to retry.", bundleName),
+                bundleResult.message());
+        assertFalse(bundleResult.message().contains("audit history"));
+    }
+
+    /**
+     * Retries one bundle with default options and returns its result row.
+     */
+    private RetryBundleResultView retrySingle(final String bundleId) throws Exception {
+        final RetryBundlesForm form = RetryBundlesForm.builder()
+                .bundleIds(List.of(bundleId))
+                .forcePush(false)
+                .deliveryStrategy(DeliveryStrategy.ALL_ENDPOINTS)
+                .build();
+        final ResponseEntityRetryBundlesView result = publishingResource.retryBundles(
+                mockAuthenticatedRequest(), response, form);
+        assertEquals(1, result.getEntity().size());
+        return result.getEntity().get(0);
     }
 
     /**
@@ -1844,6 +2173,43 @@ public class PublishingResourceIntegrationTest {
         assertNull("expireDate should be null", entity.expireDate());
         assertEquals("filterKey should match", filter.getKey(), entity.filterKey());
         assertTrue("environments should contain our env", entity.environments().contains(env.getId()));
+    }
+
+    /**
+     * Given: an administrator's bundle holding a user record, and a back-end user with the
+     *        publishing tool and Use on an environment, but without the Users tool
+     * When:  that user sends the bundle with the "publishexpire" operation
+     * Then:  the request fails and the bundle is left as it was: no environment, and its dates
+     *        unchanged
+     */
+    @Test
+    public void test_pushBundle_publishExpireWithAnAssetTheUserMayNotAdd_failsAndChangesNothing()
+            throws Exception {
+        final User user = createBackendUserWithPortlets("publishing-queue");
+        final Environment env = createEnvironmentWithPermission("push-refused-env");
+        APILocator.getPermissionAPI().save(new Permission(env.getId(),
+                APILocator.getRoleAPI().getUserRole(user).getId(), PermissionAPI.PERMISSION_USE, true),
+                env, APILocator.systemUser(), false);
+        final FilterDescriptor filter = createFilter("push-refused-filter");
+        final String bundleId = createBundleForPush("push-refused-bundle");
+        PublisherAPI.getInstance().addContentsToPublish(List.of("user_" + user.getUserId()),
+                bundleId, new Date(), adminUser);
+        final Bundle before = APILocator.getBundleAPI().getBundleById(bundleId);
+        final PushBundleForm form = new PushBundleForm("publishexpire",
+                formatISO8601(Instant.now().plusSeconds(3600)),
+                formatISO8601(Instant.now().plusSeconds(7200)),
+                List.of(env.getId()), filter.getKey());
+
+        assertThrows(Exception.class, () -> publishingResource.pushBundle(
+                mockAuthenticatedRequest(user), response, bundleId, form));
+
+        assertTrue("The bundle should target no environment", APILocator.getEnvironmentAPI()
+                .findEnvironmentsByBundleId(bundleId).isEmpty());
+        final Bundle bundle = APILocator.getBundleAPI().getBundleById(bundleId);
+        assertEquals("The bundle's publish date should be left as it was",
+                before.getPublishDate(), bundle.getPublishDate());
+        assertEquals("The bundle's expire date should be left as it was",
+                before.getExpireDate(), bundle.getExpireDate());
     }
 
     /**
@@ -2262,6 +2628,75 @@ public class PublishingResourceIntegrationTest {
 
         // Verify - operation normalized to lowercase
         assertEquals("operation should be lowercase", "publish", result.getEntity().operation());
+    }
+
+    /**
+     * Given: a Publish &amp; Expire whose expire date equals its publish date
+     * When: pushBundle called
+     * Then: 400 saying the expire date must be after the publish date, and nothing is queued
+     */
+    @Test
+    public void test_pushBundle_publishExpire_expireEqualToPublish_returns400AndNotQueued() throws Exception {
+        final Environment env = createEnvironmentWithPermission("push-pubexp-eq-env");
+        final FilterDescriptor filter = createFilter("push-pubexp-eq-filter");
+        final String bundleId = createBundleForPush("push-pubexp-eq-bundle");
+        final String date = formatISO8601(Instant.now().plusSeconds(3600));
+
+        final PushBundleForm form = new PushBundleForm(
+                "publishexpire", date, date, List.of(env.getId()), filter.getKey());
+
+        final BadRequestException error = assertThrows(BadRequestException.class,
+                () -> publishingResource.pushBundle(mockAuthenticatedRequest(), response, bundleId, form));
+
+        final String message = error.getResponse().getEntity() + " "
+                + error.getResponse().getHeaderString("error-message");
+        assertTrue(message, message.contains("must be after publishDate"));
+        assertTrue("Nothing may be queued for a rejected push",
+                PublisherAPI.getInstance().getQueueElementsByBundleId(bundleId).isEmpty());
+    }
+
+    /**
+     * Given: a Publish &amp; Expire whose expire instant is before the publish instant, although its
+     *        wall-clock time is later (different offsets)
+     * When: pushBundle called
+     * Then: 400, because the dates are compared as instants
+     */
+    @Test
+    public void test_pushBundle_publishExpire_expireBeforePublishAcrossOffsets_returns400() throws Exception {
+        final Environment env = createEnvironmentWithPermission("push-pubexp-before-env");
+        final FilterDescriptor filter = createFilter("push-pubexp-before-filter");
+        final String bundleId = createBundleForPush("push-pubexp-before-bundle");
+
+        // 12:00 at -05:00 is 17:00 UTC; 13:00 at +00:00 is 13:00 UTC, four hours earlier.
+        final PushBundleForm form = new PushBundleForm(
+                "publishexpire", "2099-03-15T12:00:00-05:00", "2099-03-15T13:00:00+00:00",
+                List.of(env.getId()), filter.getKey());
+
+        assertThrows(BadRequestException.class,
+                () -> publishingResource.pushBundle(mockAuthenticatedRequest(), response, bundleId, form));
+        assertTrue(PublisherAPI.getInstance().getQueueElementsByBundleId(bundleId).isEmpty());
+    }
+
+    /**
+     * Given: a Remove (expire) with a date in the past
+     * When: pushBundle called
+     * Then: it is still accepted; only Publish &amp; Expire compares its two dates
+     */
+    @Test
+    public void test_pushBundle_expireOperation_pastDate_isAccepted() throws Exception {
+        final Environment env = createEnvironmentWithPermission("push-expire-past-env");
+        final FilterDescriptor filter = createFilter("push-expire-past-filter");
+        final String bundleId = createBundleForPush("push-expire-past-bundle");
+        final String expireDate = formatISO8601(Instant.now().minusSeconds(3600));
+
+        final PushBundleForm form = new PushBundleForm(
+                "expire", null, expireDate, List.of(env.getId()), filter.getKey());
+
+        final PushBundleResultView entity = publishingResource.pushBundle(
+                mockAuthenticatedRequest(), response, bundleId, form).getEntity();
+
+        assertEquals("expire", entity.operation());
+        assertEquals(expireDate, entity.expireDate());
     }
 
     // =========================================================================

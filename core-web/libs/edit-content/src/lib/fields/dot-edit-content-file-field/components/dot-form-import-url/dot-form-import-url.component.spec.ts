@@ -1,6 +1,13 @@
 import { patchState } from '@ngrx/signals';
-import { Spectator, SpyObject, createComponentFactory, mockProvider } from '@openng/spectator/jest';
+import {
+    Spectator,
+    SpyObject,
+    byTestId,
+    createComponentFactory,
+    mockProvider
+} from '@openng/spectator/vitest';
 import { of } from 'rxjs';
+import { vi } from 'vitest';
 
 import { provideHttpClient } from '@angular/common/http';
 import { ReactiveFormsModule } from '@angular/forms';
@@ -76,8 +83,8 @@ describe('DotFormImportUrlComponent', () => {
 
         it('should disable and enable the form when isLoading is truthy', () => {
             spectator.detectChanges();
-            const disableSpy = jest.spyOn(spectator.component.form, 'disable');
-            const enableSpy = jest.spyOn(spectator.component.form, 'enable');
+            const disableSpy = vi.spyOn(spectator.component.form, 'disable');
+            const enableSpy = vi.spyOn(spectator.component.form, 'enable');
 
             patchState(store, {
                 status: ComponentStatus.LOADING
@@ -99,7 +106,7 @@ describe('DotFormImportUrlComponent', () => {
 
     describe('ngOnInit', () => {
         it('should set upload type and accepted files', () => {
-            const initSetupSpy = jest.spyOn(store, 'initSetup');
+            const initSetupSpy = vi.spyOn(store, 'initSetup');
 
             spectator.detectChanges();
 
@@ -112,7 +119,7 @@ describe('DotFormImportUrlComponent', () => {
 
     describe('onSubmit', () => {
         it('should not call uploadFileByUrl when form is invalid', () => {
-            const uploadFileByUrlSpy = jest.spyOn(store, 'uploadFileByUrl');
+            const uploadFileByUrlSpy = vi.spyOn(store, 'uploadFileByUrl');
 
             spectator.detectChanges();
             spectator.component.form.get('url').setValue('');
@@ -123,7 +130,7 @@ describe('DotFormImportUrlComponent', () => {
         });
 
         it('should call uploadFileByUrl when form is valid', () => {
-            const uploadFileByUrlSpy = jest.spyOn(store, 'uploadFileByUrl');
+            const uploadFileByUrlSpy = vi.spyOn(store, 'uploadFileByUrl');
             uploadService.uploadFile.mockReturnValue(
                 of({ source: 'contentlet', file: NEW_FILE_MOCK.entity })
             );
@@ -134,6 +141,68 @@ describe('DotFormImportUrlComponent', () => {
             spectator.component.onSubmit();
 
             expect(uploadFileByUrlSpy).toHaveBeenCalled();
+        });
+    });
+
+    describe('Import button', () => {
+        const importButton = () =>
+            spectator.query<HTMLButtonElement>('[data-testid="import-button"] button');
+
+        beforeEach(() => spectator.detectChanges());
+
+        it('should be disabled while the URL is empty', () => {
+            expect(spectator.component.$canImport()).toBe(false);
+            expect(importButton()?.disabled).toBe(true);
+        });
+
+        it('should be disabled while the URL is not valid', () => {
+            spectator.typeInElement('not a url', '[data-testid="url-input"]');
+            spectator.detectChanges();
+
+            expect(spectator.component.$canImport()).toBe(false);
+            expect(importButton()?.disabled).toBe(true);
+        });
+
+        it('should be enabled once the URL is valid', () => {
+            spectator.typeInElement('https://example.com/file.png', '[data-testid="url-input"]');
+            spectator.detectChanges();
+
+            expect(spectator.component.$canImport()).toBe(true);
+            expect(importButton()?.disabled).toBe(false);
+        });
+
+        it('should be disabled while the file is importing', () => {
+            spectator.typeInElement('https://example.com/file.png', '[data-testid="url-input"]');
+            patchState(store, { status: ComponentStatus.LOADING });
+            spectator.detectChanges();
+
+            expect(spectator.component.$canImport()).toBe(false);
+            expect(importButton()?.disabled).toBe(true);
+        });
+    });
+
+    describe('Server error', () => {
+        const urlInput = () => spectator.query<HTMLInputElement>('[data-testid="url-input"]');
+
+        beforeEach(() => {
+            spectator.detectChanges();
+            spectator.typeInElement('https://example.com/file.png', '[data-testid="url-input"]');
+            patchState(store, { error: 'Invalid url', status: ComponentStatus.ERROR });
+            spectator.detectChanges();
+        });
+
+        it('should show the message and give the URL input the invalid style', () => {
+            expect(spectator.query(byTestId('error-msg'))).toExist();
+            expect(urlInput()).toHaveClass('p-invalid');
+        });
+
+        it('should clear the message and the invalid style once the URL is edited', () => {
+            spectator.typeInElement('https://example.com/other.png', '[data-testid="url-input"]');
+            spectator.detectChanges();
+
+            expect(store.error()).toBeNull();
+            expect(spectator.query(byTestId('error-msg'))).toBeNull();
+            expect(urlInput()).not.toHaveClass('p-invalid');
         });
     });
 
@@ -175,7 +244,7 @@ describe('DotFormImportUrlComponent without data', () => {
 
     describe('ngOnInit', () => {
         it('should set upload type and accepted files', () => {
-            const initSetupSpy = jest.spyOn(store, 'initSetup');
+            const initSetupSpy = vi.spyOn(store, 'initSetup');
 
             spectator.detectChanges();
 
@@ -221,7 +290,7 @@ describe('DotFormImportUrlComponent Binary input type', () => {
 
     describe('ngOnInit', () => {
         it('should set upload type and accepted files', () => {
-            const initSetupSpy = jest.spyOn(store, 'initSetup');
+            const initSetupSpy = vi.spyOn(store, 'initSetup');
 
             spectator.detectChanges();
 

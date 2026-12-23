@@ -27,6 +27,16 @@
 		<filter-class>com.dotcms.filters.NormalizationFilter</filter-class>
 		<async-supported>true</async-supported>
 	</filter>
+	<filter>
+		<filter-name>WebDavAuthenticationFilter</filter-name>
+		<filter-class>com.dotcms.filters.WebDavAuthenticationFilter</filter-class>
+		<async-supported>true</async-supported>
+	</filter>
+	<filter>
+		<filter-name>WebDavXmlValidationFilter</filter-name>
+		<filter-class>com.dotcms.filters.WebDavXmlValidationFilter</filter-class>
+		<async-supported>true</async-supported>
+	</filter>
     <filter>
         <filter-name>RequestCostFilter</filter-name>
         <filter-class>com.dotcms.cost.RequestCostFilter</filter-class>
@@ -37,6 +47,16 @@
 		<filter-class>com.dotcms.filters.RequestTrackingFilter</filter-class>
 		<async-supported>true</async-supported>
 	</filter>
+    <filter>
+        <filter-name>AdminSiteRequestFilter</filter-name>
+        <filter-class>com.dotcms.adminsite.AdminSiteRequestFilter</filter-class>
+        <async-supported>true</async-supported>
+    </filter>
+	<filter>
+		<filter-name>InteractiveIdentityFilter</filter-name>
+		<filter-class>com.dotcms.auth.InteractiveIdentityFilter</filter-class>
+		<async-supported>true</async-supported>
+	</filter>
 	<filter>
 		<filter-name>InterceptorFilter</filter-name>
 		<filter-class>com.dotmarketing.filters.InterceptorFilter</filter-class>
@@ -44,12 +64,8 @@
 	</filter>
     <filter>
         <filter-name>HttpHeaderSecurityFilter</filter-name>
-        <filter-class>org.apache.catalina.filters.HttpHeaderSecurityFilter</filter-class>
+        <filter-class>com.dotcms.filters.DotHttpHeaderSecurityFilter</filter-class>
         <async-supported>true</async-supported>
-        <init-param>
-            <param-name>hstsMaxAgeSeconds</param-name>
-            <param-value>3600</param-value>
-        </init-param>
         <init-param>
             <param-name>hstsIncludeSubDomains</param-name>
             <param-value>true</param-value>
@@ -148,6 +164,20 @@
 		<url-pattern>/*</url-pattern>
 	</filter-mapping>
 
+	<!-- Runs early and only on /webdav/*: requires credentials before the WebDAV servlet handles
+	     anything. Covers all four /webdav/ servlet mappings. -->
+	<filter-mapping>
+		<filter-name>WebDavAuthenticationFilter</filter-name>
+		<url-pattern>/webdav/*</url-pattern>
+	</filter-mapping>
+
+	<!-- Runs after authentication and only on /webdav/*: validates XML request bodies before the
+	     WebDAV servlet parses them. Covers all four /webdav/ servlet mappings. -->
+	<filter-mapping>
+		<filter-name>WebDavXmlValidationFilter</filter-name>
+		<url-pattern>/webdav/*</url-pattern>
+	</filter-mapping>
+
     <filter-mapping>
         <filter-name>RequestCostFilter</filter-name>
         <url-pattern>/*</url-pattern>
@@ -183,15 +213,23 @@
 		<url-pattern>/dotmgt/*</url-pattern>
 	</filter-mapping>
 
+    <filter-mapping>
+        <filter-name>AdminSiteRequestFilter</filter-name>
+        <url-pattern>/*</url-pattern>
+    </filter-mapping>
+
 	<filter-mapping>
 		<filter-name>CharsetEncodingFilter</filter-name>
 		<url-pattern>/*</url-pattern>
 	</filter-mapping>
-	
 
-	
 	<filter-mapping>
 		<filter-name>ThreadNameFilter</filter-name>
+		<url-pattern>/*</url-pattern>
+	</filter-mapping>
+
+	<filter-mapping>
+		<filter-name>InteractiveIdentityFilter</filter-name>
 		<url-pattern>/*</url-pattern>
 	</filter-mapping>
 
@@ -324,10 +362,6 @@
 		<servlet-name>ShortyServlet</servlet-name>
 		<servlet-class>com.dotmarketing.servlets.ShortyServlet</servlet-class>
 	</servlet>    
-	<servlet>
-		<servlet-name>CategoriesServlet</servlet-name>
-		<servlet-class>com.dotmarketing.servlets.JSONCategoriesServlet</servlet-class>
-	</servlet>
     
     <servlet>
         <servlet-name>login_edit_mode</servlet-name>
@@ -392,7 +426,7 @@
     </servlet>
 	<servlet>
 		<servlet-name>WebDav</servlet-name>
-		<servlet-class>com.bradmcevoy.http.MiltonServlet</servlet-class>
+		<servlet-class>com.dotmarketing.webdav.DotWebdavServlet</servlet-class>
 		<init-param>
 				<param-name>resource.factory.class</param-name>
 				<param-value>com.dotmarketing.webdav.ResourceFactoryImpl</param-value>
@@ -410,11 +444,6 @@
 		<servlet-class>com.dotmarketing.servlets.ajax.AjaxDirectorServlet</servlet-class>
 	</servlet>
 	
-	 <servlet>
-		<servlet-name>JSONTagsServlet</servlet-name>
-		<servlet-class>com.dotmarketing.servlets.JSONTagsServlet</servlet-class>
-	</servlet>
-    
     <servlet>
     	<servlet-name>CSSPreProcessServlet</servlet-name>
     	<servlet-class>com.dotcms.csspreproc.CSSPreProcessServlet</servlet-class>
@@ -444,6 +473,11 @@
 		<servlet-name>HealthProbeServlet</servlet-name>
 		<servlet-class>com.dotcms.health.servlet.HealthProbeServlet</servlet-class>
 		<load-on-startup>1</load-on-startup>
+	</servlet>
+
+	<servlet>
+		<servlet-name>ManagementMetricsServlet</servlet-name>
+		<servlet-class>com.dotcms.metrics.servlet.ManagementMetricsServlet</servlet-class>
 	</servlet>
 
     
@@ -564,15 +598,6 @@
 	</servlet-mapping>
 	
 	<servlet-mapping>
-		<servlet-name>CategoriesServlet</servlet-name>
-		<url-pattern>/categoriesServlet</url-pattern>
-	</servlet-mapping>
-	
-	<servlet-mapping>
-		<servlet-name>JSONTagsServlet</servlet-name>
-		<url-pattern>/JSONTags/*</url-pattern>
-	</servlet-mapping>
-	<servlet-mapping>
 		<servlet-name>DotGraphQLHttpServlet</servlet-name>
 		<url-pattern>/api/v1/graphql</url-pattern>
 	</servlet-mapping>
@@ -597,6 +622,11 @@
 	<servlet-mapping>
 		<servlet-name>HealthProbeServlet</servlet-name>
 		<url-pattern>/dotmgt/health</url-pattern>
+	</servlet-mapping>
+
+	<servlet-mapping>
+		<servlet-name>ManagementMetricsServlet</servlet-name>
+		<url-pattern>/dotmgt/metrics</url-pattern>
 	</servlet-mapping>
 
 

@@ -5,19 +5,27 @@ import {
     DotContainerMap,
     DotDevice,
     DotExperiment,
-    DotExperimentStatus
+    EXPERIMENT_RETURN_PARAM
 } from '@dotcms/dotcms-models';
+import { DotEditContentRequest } from '@dotcms/edit-content';
 import {
     DotCMSPage,
     DotCMSPageAssetContainers,
+    DotCMSSite,
     DotCMSURLContentMap,
     DotCMSVanityUrl,
     DotCMSViewAsPersona
 } from '@dotcms/types';
 
 import { EmaDragItem } from '../edit-ema-editor/components/ema-page-dropzone/types';
-import { DotPageApiParams } from '../services/dot-page-api/dot-page-api.service';
-import { COMMON_ERRORS, DEFAULT_PERSONA, PERSONA_KEY } from '../shared/consts';
+import { DotPageApiParams, DotPageAssetKeys } from '../services/dot-page-api/dot-page-api.service';
+import {
+    COMMON_ERRORS,
+    CONTENTLET_SELECTOR_URL,
+    DEFAULT_PERSONA,
+    LAYOUT_URL,
+    PERSONA_KEY
+} from '../shared/consts';
 import { CONTAINER_INSERT_ERROR } from '../shared/enums';
 import {
     ActionPayload,
@@ -26,7 +34,8 @@ import {
     ContentTypeDragPayload,
     DotPageAssetParams,
     DragDatasetItem,
-    PageContainer
+    PageContainer,
+    SelectedContentlet
 } from '../shared/models';
 import { IframeAccessMode, Orientation } from '../store/models';
 
@@ -122,6 +131,65 @@ export function getHrefFromClickTarget(target: EventTarget | null): string | nul
     }
 
     return maybeTarget.closest?.('a')?.href ?? null;
+}
+
+/**
+ * Resolves the anchor a click is meant for, even when the hit-tested
+ * `target` isn't the anchor itself.
+ *
+ * Checks ancestors first (`target.closest('a')`), same as a normal click. If
+ * that finds nothing, falls back to a descendant anchor — but only when
+ * there's exactly one inside `target`, AND that anchor has
+ * `pointer-events: none`. This covers a real pattern: an anchor styled that
+ * way, wrapped in a container a page's own script makes clickable instead
+ * (e.g. a "clickable card"). Hit-testing a `pointer-events: none` element
+ * always resolves to whatever is behind it — here, its own containing
+ * wrapper — so `target.closest('a')` can never find it no matter how
+ * precisely the click lands; `pointer-events: none` is also the only reason
+ * hit-testing could have skipped a real, clickable anchor to land on `target`
+ * in the first place, so it's what tells this apart from a click that merely
+ * landed somewhere else inside a large, unrelated container that happens to
+ * contain one ordinary link.
+ *
+ * Multiple descendant anchors are left alone (returns `null`): picking one
+ * would be a guess, and guessing wrong risks navigating somewhere the user
+ * didn't click.
+ */
+export function resolveClickedAnchor(target: HTMLElement): HTMLAnchorElement | null {
+    const ancestorAnchor = target.closest('a');
+
+    if (ancestorAnchor) {
+        return ancestorAnchor;
+    }
+
+    const descendantAnchors = target.querySelectorAll('a');
+
+    if (descendantAnchors.length !== 1) {
+        return null;
+    }
+
+    const [onlyAnchor] = descendantAnchors;
+
+    return getComputedStyle(onlyAnchor).pointerEvents === 'none' ? onlyAnchor : null;
+}
+
+/**
+ * Whether an `href` points somewhere the browser would actually navigate to.
+ *
+ * `#…` (same-page scroll) and `javascript:…` (a page's own click handler,
+ * invoked via the pseudo-protocol instead of a real `onclick`/listener) never
+ * navigate anywhere — a page's own UI commonly uses both as an `<a>`-shaped
+ * button (accordions, tabs, Bootstrap-style `data-toggle` collapses). Treating
+ * them as a real link caused dotCMS/core#37961's second QA regression: the
+ * editor took over (and thus `stopPropagation()`-blocked) clicks on these
+ * non-navigating anchors, so the page's own handler for them never ran.
+ */
+export function isNavigableHref(href: string | null | undefined): boolean {
+    if (!href) {
+        return false;
+    }
+
+    return !href.startsWith('#') && !/^\s*javascript:/i.test(href);
 }
 
 /**
@@ -328,20 +396,87 @@ export function deleteContentletFromContainer(action: ActionPayload): {
 }
 
 /**
- * Check if two containers are equals
+ * Whether moving a contentlet next to a pivot in the container it already sits in changes the
+ * container's order. It does not when the pivot is the moved contentlet itself, when the drop is
+ * right after the contentlet above it or right before the one below it, or when the pivot is not
+ * in the container, so there is nothing to place it next to.
  *
- * @param {PageContainer} currentContainer
- * @param {ContainerPayload} containerToFind
+ * @param contentletsId the container's contentlets, in order, before the move
+ * @param contentletId the contentlet being moved
+ * @param pivotId the contentlet it is dropped next to
+ * @param position which side of the pivot it is dropped on
+ * @returns true when the move leaves a different order
+ */
+export function doesMoveChangeOrder({
+    contentletsId,
+    contentletId,
+    pivotId,
+    position
+}: {
+    contentletsId: string[];
+    contentletId: string;
+    pivotId: string | undefined;
+    position: 'before' | 'after' | undefined;
+}): boolean {
+    const remaining = contentletsId.filter((id) => id !== contentletId);
+    const pivotIndex = pivotId === undefined ? -1 : remaining.indexOf(pivotId);
+
+    if (pivotIndex === -1) {
+        return false;
+    }
+
+    const offset = position === 'before' ? pivotIndex : pivotIndex + 1;
+    const moved = [...remaining.slice(0, offset), contentletId, ...remaining.slice(offset)];
+
+    return moved.some((id, index) => id !== contentletsId[index]);
+}
+
+/**
+ * Check if two containers are equals: the same container, by identifier, in the same place on
+ * the page, by uuid. Takes a page container or a container payload on either side.
+ *
+ * @param {Pick<PageContainer, 'identifier' | 'uuid'>} currentContainer
+ * @param {Pick<ContainerPayload, 'identifier' | 'uuid'>} containerToFind
  * @return {*}  {boolean}
  */
 export function areContainersEquals(
-    currentContainer: PageContainer,
-    containerToFind?: ContainerPayload
+    currentContainer: Pick<PageContainer, 'identifier' | 'uuid'>,
+    containerToFind?: Pick<ContainerPayload, 'identifier' | 'uuid'>
 ): boolean {
     return (
         currentContainer.identifier === containerToFind?.identifier &&
         currentContainer.uuid === containerToFind?.uuid
     );
+}
+
+/**
+ * Whether the selected contentlet is gone from the container it was selected in, once the page's
+ * containers become `pageContainers`. False when no contentlet is selected.
+ *
+ * @param {SelectedContentlet | null} selected - The editor's selection.
+ * @param {PageContainer[]} pageContainers - The page's containers after a change.
+ * @return {boolean} True when the selection points at a contentlet that is no longer there.
+ */
+export function isSelectedContentletGone(
+    selected: SelectedContentlet | null,
+    pageContainers: PageContainer[]
+): boolean {
+    const payload = selected?.payload;
+
+    if (!payload?.contentlet?.identifier) {
+        return false;
+    }
+
+    const selectedContentletId = payload.contentlet.identifier;
+
+    return !pageContainers.some((container) => {
+        // For now, if is not the same container, we deactivate the active contentlet
+        // This can be improved in the future to check if the contentlet was moved, but we need to implement optimistic updates in UVE first
+        // Because moving contentlets change the container structure, and we need to have a rollback mechanism in case the update fails
+        const isSameContainer = areContainersEquals(container, payload.container);
+
+        return container.contentletsId?.includes(selectedContentletId) && isSameContainer;
+    });
 }
 
 /**
@@ -397,14 +532,21 @@ function insertPositionedContentletInContainer(payload: ActionPayload): {
                 return pageContainer;
             }
 
-            const index = pageContainer.contentletsId.indexOf(contentlet.identifier);
+            const pivotId = contentlet?.identifier;
+            const index = pivotId === undefined ? -1 : pageContainer.contentletsId.indexOf(pivotId);
 
             if (index !== -1) {
                 const offset = position === 'before' ? index : index + 1;
                 pageContainer.contentletsId.splice(offset, 0, newContentletId);
 
                 didInsert = true;
+            } else if (pivotId !== undefined && pivotId === newContentletId) {
+                // A moved contentlet dropped next to itself: its place left with the move, so
+                // there is nothing to place it next to, and it is not appended to the end (#38575).
+                errorCode = CONTAINER_INSERT_ERROR.PIVOT_NOT_FOUND;
             } else {
+                // The pivot is gone, as when someone removed it while new content was being
+                // created: the contentlet still goes in, at the end.
                 pageContainer.contentletsId.push(newContentletId);
                 didInsert = true;
             }
@@ -621,6 +763,12 @@ export function createFullURL(params: DotPageApiParams, siteId?: string): string
     delete paramsCopy?.clientHost;
     delete paramsCopy?.url;
 
+    // A param set to `undefined` has been cleared (a removed filter, a reset
+    // publish date). URLSearchParams would print it as "key=undefined".
+    Object.keys(paramsCopy).forEach(
+        (key) => paramsCopy[key] === undefined && delete paramsCopy[key]
+    );
+
     const searchParams = new URLSearchParams(paramsCopy);
 
     const pureURL = new URL(`${url}?${searchParams.toString()}`, clientHost);
@@ -661,7 +809,9 @@ export function computeIsPageLocked(page: DotCMSPage, currentUser: CurrentUser):
  * Editing is allowed when ALL of the following are true:
  * - User has edit permission on the page
  * - Page is not locked (or locked by current user with feature flag enabled)
- * - No experiment is running or scheduled
+ *
+ * A running or scheduled experiment no longer blocks editing (#37308). The `experiment` argument
+ * is kept so callers and tests can show it is ignored.
  *
  * @param {DotCMSPage} page - The page to check
  * @param {CurrentUser} currentUser - The current user
@@ -677,12 +827,7 @@ export function computeCanEditPage(
 ): boolean {
     const hasEditPermission = !!page?.canEdit;
 
-    const isBlockedByExperiment = [
-        DotExperimentStatus.RUNNING,
-        DotExperimentStatus.SCHEDULED
-    ].includes(experiment?.status);
-
-    if (!hasEditPermission || isBlockedByExperiment) {
+    if (!hasEditPermission) {
         return false;
     }
 
@@ -937,6 +1082,135 @@ export const createReorderMenuURL = ({
     return urlObject.toString();
 };
 
+/** The page an editor request is opened from, as {@link withPageContext} reads it. */
+export interface EditPageRequestContext {
+    /** The experiment variant the page is on. */
+    variantId: string;
+    /** The page's site, if it has one. */
+    siteId: string | undefined;
+    /** The page's language, for content that names none. */
+    languageId: number;
+}
+
+/** What {@link pageRequestContext} reads from the page editor's store. */
+export interface EditPageContextSource {
+    pageVariantId: () => string;
+    pageAsset: () => { site?: { identifier?: string } | null } | null | undefined;
+    pageLanguageId: () => number;
+}
+
+/**
+ * The page an editor request is opened from, as the page editor's store holds it: its variant,
+ * site and language. The one place every editor entry point reads it, for {@link withPageContext}.
+ *
+ * @param uveStore The page editor's store.
+ * @returns The context a request is completed with.
+ */
+export function pageRequestContext(uveStore: EditPageContextSource): EditPageRequestContext {
+    return {
+        variantId: uveStore.pageVariantId(),
+        siteId: uveStore.pageAsset()?.site?.identifier,
+        languageId: uveStore.pageLanguageId()
+    };
+}
+
+/**
+ * Completes a request the page editor opens in the side panel with the page it is opened from: the
+ * page editor as the portlet, the site, the page's language when the content names none, and the
+ * experiment variant when the page is not on the default one (#38303, FR-022). The one rule every
+ * editor entry point and SDK action shares.
+ *
+ * @param request The content to open: an inode to edit or a content type to create.
+ * @param page The page it is opened from.
+ * @returns The request, completed, without keys it leaves unset.
+ */
+export function withPageContext(
+    request: DotEditContentRequest,
+    page: EditPageRequestContext
+): DotEditContentRequest {
+    const completed: DotEditContentRequest = {
+        ...request,
+        languageId: request.languageId ?? page.languageId,
+        siteId: page.siteId,
+        portletId: 'edit-page',
+        variantName:
+            page.variantId && page.variantId !== DEFAULT_VARIANT_ID ? page.variantId : undefined
+    };
+
+    return Object.fromEntries(
+        Object.entries(completed).filter(([, value]) => value !== undefined)
+    ) as unknown as DotEditContentRequest;
+}
+
+/**
+ * Builds the URL of the legacy content selector a container's "+" opens in the side panel: the
+ * contents (or widgets) a container accepts, in a language, for an experiment variant (#38303).
+ *
+ * @param containerId The container the selection goes in.
+ * @param acceptTypes The content types the container accepts, `WIDGET` for widgets, `*` for any.
+ * @param languageId The language to list content in.
+ * @param variantName The experiment variant the page is on.
+ * @returns The selector's same-origin URL.
+ */
+export function createAddContentletUrl(
+    containerId: string,
+    acceptTypes: string,
+    languageId: string,
+    variantName: string
+): string {
+    const queryParams = new URLSearchParams({
+        ng: 'true',
+        container_id: containerId,
+        add: acceptTypes,
+        language_id: languageId,
+        variantName
+    });
+
+    return `${CONTENTLET_SELECTOR_URL}?${queryParams.toString()}`;
+}
+
+/**
+ * Builds the URL of the legacy screen that creates a page's translation into another language,
+ * opened in the side panel when the page editor switches to a language the page lacks (#38303).
+ *
+ * @param page The page to translate; its working inode when it is a working version.
+ * @param newLanguage The language to translate into.
+ * @param variantName The experiment variant the page is on.
+ * @param siteId The page's site, sent as `host_id` when there is one.
+ * @returns The translate screen's same-origin URL.
+ */
+export function createTranslatePageUrl(
+    page: DotCMSPage,
+    newLanguage: number | string,
+    variantName: string,
+    siteId: string | undefined
+): string {
+    const { working, workingInode, inode } = page;
+    const pageInode = working ? workingInode : inode;
+    const queryParams = new URLSearchParams({
+        p_p_id: 'content',
+        p_p_action: '1',
+        p_p_state: 'maximized',
+        angularCurrentPortlet: 'edit-page',
+        _content_sibbling: pageInode,
+        _content_cmd: 'edit',
+        p_p_mode: 'view',
+        _content_sibblingStructure: pageInode,
+        _content_struts_action: '/ext/contentlet/edit_contentlet',
+        inode: '',
+        lang: newLanguage.toString(),
+        populateaccept: 'true',
+        reuseLastLang: 'true',
+        variantName
+    });
+
+    if (siteId) {
+        queryParams.set('host_id', siteId);
+    }
+
+    return `${LAYOUT_URL}?${queryParams.toString()}`;
+}
+
 /**
  * Check if the clientHost is in the whitelist provided by the app
  *
@@ -968,25 +1242,108 @@ export const checkClientHostAccess = (
  * Otherwise, it falls back to the URL extracted from the event.
  *
  * @param {string | undefined} url - The URL extracted from the event.
+ * @param {DotCMSURLContentMap | undefined} urlContentMap - The page's URL map, when it has one.
  * @returns {string | undefined} - The final target URL for navigation, or undefined if none.
  */
 export function getTargetUrl(
     url: string | undefined,
-    urlContentMap: DotCMSURLContentMap
+    urlContentMap: DotCMSURLContentMap | undefined
 ): string | undefined {
     // Return URL from content map or fallback to the provided URL
     return urlContentMap?.URL_MAP_FOR_CONTENT || url;
 }
 
 /**
- * Determines whether navigation to a new URL is necessary.
+ * Whether a URL is somewhere other than the current page.
  *
- * @param {string | undefined} targetUrl - The target URL for navigation.
- * @returns {boolean} - True if the current URL differs from the target URL and navigation is required.
+ * @param targetUrl The URL to go to. Anything but a non-empty string is nowhere: a saved
+ * contentlet's `URL_MAP_FOR_CONTENT` is `null` for a type with no detail page.
+ * @param currentUrl The current page's URL.
+ * @returns True when `targetUrl` is a URL and a different one from `currentUrl`.
  */
-export function shouldNavigate(targetUrl: string | undefined, currentUrl: string): boolean {
-    // Navigate if the target URL is defined and different from the current URL
-    return targetUrl !== undefined && !compareUrlPaths(targetUrl, currentUrl);
+export function shouldNavigate(targetUrl: unknown, currentUrl: string): boolean {
+    // Only a non-empty URL other than the current one is somewhere to go. A saved contentlet's
+    // `URL_MAP_FOR_CONTENT` is `null` for a type with no detail page (#38303).
+    return (
+        typeof targetUrl === 'string' && targetUrl !== '' && !compareUrlPaths(targetUrl, currentUrl)
+    );
+}
+
+/**
+ * The language parameter of sites built before `language_id`, still common in their language
+ * switch links (`?com.dotmarketing.htmlpage.language=2`). The server reads it before
+ * `language_id`.
+ */
+export const LEGACY_LANGUAGE_PARAM = 'com.dotmarketing.htmlpage.language';
+
+/**
+ * Turns the legacy language parameter into `language_id`, so the editor holds a single language.
+ *
+ * While the legacy parameter sat in the editor's params, every load rendered its language,
+ * because the server reads it first: switching to another language reloaded the legacy one instead
+ * (#38902, where declining the old "create a new language version" prompt asked again, forever).
+ * The id of a system language wins over
+ * a `language_id` in the same params, as on the server, since it is what the site's language link
+ * asked for. Any other value is dropped and the `language_id` of the params, if any, stays: the
+ * server ignores a legacy id that is not a language, but answers the same id as `language_id` with
+ * an error.
+ *
+ * @param params the params a page load was asked for
+ * @param languageIds the ids of the system languages; empty when they could not be read
+ * @returns the same params without the legacy parameter, with its language as `language_id`
+ */
+export function normalizeLegacyLanguageParam<T extends Record<string, unknown>>(
+    params: T,
+    languageIds: number[]
+): T {
+    if (!(LEGACY_LANGUAGE_PARAM in params)) {
+        return params;
+    }
+
+    const { [LEGACY_LANGUAGE_PARAM]: legacyLanguage, ...rest } = params;
+    // Read as the server reads it (`Long.parseLong`): `02` and `+2` are language 2.
+    const raw = String(legacyLanguage ?? '').trim();
+    const languageId = Number(raw);
+    const isLanguage =
+        /^\+?\d+$/.test(raw) &&
+        Number.isSafeInteger(languageId) &&
+        languageId > 0 &&
+        languageIds.includes(languageId);
+
+    return isLanguage
+        ? ({ ...rest, language_id: String(languageId) } as unknown as T)
+        : (rest as T);
+}
+
+/**
+ * The page to load after the legacy editor saved a page in a new language. The language comes from
+ * the `htmlPageReferer` the editor reports; the URL is added only when that page is not the one on
+ * screen. A URL-mapped page is compared by its URL map, since its referer is the detail page.
+ *
+ * @param {string} htmlPageReferer - The page URL the legacy editor reports, relative or absolute.
+ * @param {string} options.origin - Where a relative referer resolves from.
+ * @param {DotCMSURLContentMap | undefined} options.urlContentMap - The URL map of the page on screen, if any.
+ * @param {string} options.currentUrl - The URL of the page on screen.
+ * @returns The params for `pageLoad`: the language, plus the URL when the page moved. The language
+ * is `undefined` when the referer carries none, which the legacy editor never sends.
+ */
+export function getLanguageChangePageParams(
+    htmlPageReferer: string,
+    {
+        origin,
+        urlContentMap,
+        currentUrl
+    }: { origin: string; urlContentMap: DotCMSURLContentMap | undefined; currentUrl: string }
+): { url?: string; language_id?: string } {
+    const url = new URL(htmlPageReferer, origin); // Add base for relative URLs
+    const targetUrl = getTargetUrl(url.pathname, urlContentMap);
+    const language_id = url.searchParams.get(LEGACY_LANGUAGE_PARAM) ?? undefined;
+
+    if (shouldNavigate(targetUrl, currentUrl)) {
+        return { url: targetUrl, language_id };
+    }
+
+    return { language_id };
 }
 
 /**
@@ -1167,4 +1524,181 @@ export const isSamePageNavigation = (incomingUrl: string, currentUrl: string): b
     const target = new URL(incomingUrl, current.href);
 
     return target.pathname === current.pathname;
+};
+
+/**
+ * Tells whether a link's hostname points at the site of the page being edited.
+ *
+ * Pages often link to their own site with an absolute URL
+ * (`https://www.site.com/news?year=2025`), and the admin usually runs on a
+ * different host than the site. Those links must load inside the editor like
+ * relative ones, so the site's hostname and aliases count as internal, as
+ * well as the admin host itself.
+ *
+ * @param {string} hostname - Hostname of the clicked link
+ * @param {Pick<DotCMSSite, 'hostname' | 'aliases'> | undefined} site - Site of the edited page
+ * @param {string} adminHostname - Hostname the admin runs on
+ * @returns {boolean} `true` when the link belongs to the edited site
+ */
+export function isPageSiteHost(
+    hostname: string,
+    site: Pick<DotCMSSite, 'hostname' | 'aliases'> | undefined,
+    adminHostname: string
+): boolean {
+    // Aliases are stored one per line, but commas are accepted too.
+    const aliases = (site?.aliases ?? '').split(/[\s,]+/);
+    const siteHosts = [adminHostname, site?.hostname, ...aliases];
+
+    return siteHosts.some((host) => !!host && host.toLowerCase() === hostname.toLowerCase());
+}
+
+/**
+ * Returns the query params of the current page that the editor does not own,
+ * such as a filter a page link added.
+ *
+ * `pageLoad` merges new params over the current ones, so these would otherwise
+ * survive every later link navigation. Setting them to `undefined` clears
+ * them: `undefined` values are left out of both the Page API request and the
+ * admin URL. Editor params (language, persona, mode, variant, device…) are not
+ * returned, so they still follow the editor.
+ *
+ * @param {DotPageAssetParams | null} pageParams - Params of the current page
+ * @returns {string[]} The keys of the page-owned params
+ */
+export function getPageOwnedParamKeys(pageParams: DotPageAssetParams | null): string[] {
+    const editorKeys = new Set<string>([
+        ...Object.values(DotPageAssetKeys),
+        EXPERIMENT_RETURN_PARAM,
+        'device',
+        'orientation',
+        'seo'
+    ]);
+
+    return Object.keys(pageParams ?? {}).filter((key) => !editorKeys.has(key));
+}
+
+/**
+ * Scrolls a traditional page's iframe to the element a URL fragment points at.
+ *
+ * Traditional pages render through `srcdoc`, whose base URL is the admin's, so a
+ * browser-handled `#section` link resolves to the admin URL and loads the admin
+ * inside the canvas instead of scrolling. Callers cancel the click and scroll
+ * here instead. The target follows the HTML rules: the element with that id,
+ * else the first element with that name, and the top of the page for `#` or
+ * `#top`. An unknown fragment does nothing, as in a browser.
+ *
+ * Scrolls the iframe's own window rather than calling `scrollIntoView`, which
+ * would also scroll the editor's canvas around the iframe.
+ *
+ * @param {Window | null} win - The iframe's window
+ * @param {string} hash - The fragment, with or without the leading `#`
+ */
+export function scrollIframeToFragment(win: Window | null, hash: string): void {
+    if (!win) {
+        return;
+    }
+
+    const fragment = hash.replace(/^#/, '');
+    let id = fragment;
+
+    try {
+        id = decodeURIComponent(fragment);
+    } catch {
+        // A malformed escape is looked up as written.
+    }
+
+    const doc = win.document;
+    const target = id ? (doc.getElementById(id) ?? doc.getElementsByName(id)[0]) : undefined;
+
+    if (target) {
+        win.scrollTo({ top: target.getBoundingClientRect().top + (win.scrollY || 0), left: 0 });
+
+        return;
+    }
+
+    if (!id || id.toLowerCase() === 'top') {
+        win.scrollTo({ top: 0, left: 0 });
+    }
+}
+
+/** dotCMS path prefixes that stream a binary asset instead of rendering a page. */
+const ASSET_PATH_PREFIXES = ['/dA/', '/dotAsset/', '/contentAsset/'];
+
+/**
+ * Extensions that still resolve to an HTMLPage. Only `html`, the shipped
+ * `VELOCITY_PAGE_EXTENSION` (`dotmarketing-config.properties:91`).
+ *
+ * Deliberately excludes two extensions that look like candidates. `htm` is an
+ * ordinary file asset in dotCMS, never a page. `dot` is only the fallback
+ * `Config.getStringProperty("VELOCITY_PAGE_EXTENSION", "dot")` reaches for when
+ * the property is absent, which it never is in a standard install, and it is a
+ * real upload type (the Word 97-2003 template), so listing it would send those
+ * files to the Page API.
+ *
+ * `VELOCITY_PAGE_EXTENSION` is configurable and its value is not exposed to the
+ * client, so a site that overrides it sees its page links open in a new tab.
+ * That is the mild failure of the two, consistent with the bias documented on
+ * `isAssetPath`.
+ */
+const PAGE_PATH_EXTENSIONS = new Set(['html']);
+
+/**
+ * Matches a plausible file extension: 1-8 alphanumerics containing at least one
+ * letter. The letter requirement is what guards URL-map slugs such as
+ * `/blog/release-v1.2` and `/news/2024.10`, whose all-digit trailing token must
+ * not be mistaken for a file extension. Digit-initial extensions such as `7z`
+ * and `3gp` are real and must still match.
+ */
+const FILE_EXTENSION_PATTERN = /^(?=.*[a-z])[a-z0-9]{1,8}$/;
+
+/**
+ * Checks whether a pathname targets a file asset rather than an HTMLPage.
+ *
+ * No extension (or the page extension) means a page; any other real extension
+ * means a file. This is a client-side approximation: the backend resolves the
+ * two by identifier lookup (`CMSUrlUtil#resolveResourceType`), not by
+ * extension, so an authoritative answer would cost a round-trip per link click.
+ *
+ * Known limitation: a page whose last segment carries a dot followed by a short
+ * alpha token is read as a file, so `/store/product.detail` opens in a new tab
+ * instead of navigating. Reachable through author-controlled slugs, since the
+ * page `url` is a plain text field (`HTMLPageAssetAPIImpl`).
+ *
+ * That direction is deliberate. Reading a page as a file opens it in a new tab,
+ * which is visible and recoverable; reading a file as a page hands it to the
+ * Page API and strands the editor on "Page not found", the defect this guards
+ * against. So the extension test stays permissive rather than matching against
+ * a known-extension allowlist, which would invert the bias and make every
+ * uncommon file type fail the worse way.
+ *
+ * @param {string} pathname - The pathname to check (query and hash excluded)
+ * @returns {boolean} True when the pathname points at a file asset
+ *
+ * @example
+ * isAssetPath('/application/files/doc.pdf')  // true
+ * isAssetPath('/dA/abc123/asset/doc.pdf')    // true
+ * isAssetPath('/backups/archive.7z')         // true
+ * isAssetPath('/about-us/index')             // false
+ * isAssetPath('/about-us/index.html')        // false
+ * isAssetPath('/blog/release-v1.2')          // false
+ */
+export const isAssetPath = (pathname: string): boolean => {
+    if (!pathname) {
+        return false;
+    }
+
+    if (ASSET_PATH_PREFIXES.some((prefix) => pathname.startsWith(prefix))) {
+        return true;
+    }
+
+    const lastSegment = pathname.slice(pathname.lastIndexOf('/') + 1);
+    const dotIndex = lastSegment.lastIndexOf('.');
+
+    if (dotIndex === -1) {
+        return false;
+    }
+
+    const extension = lastSegment.slice(dotIndex + 1).toLowerCase();
+
+    return FILE_EXTENSION_PATTERN.test(extension) && !PAGE_PATH_EXTENSIONS.has(extension);
 };

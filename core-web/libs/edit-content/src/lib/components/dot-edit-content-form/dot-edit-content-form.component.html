@@ -1,3 +1,6 @@
+<!-- The loading skeleton (dot-edit-content-skeleton) copies this form's tab bar and field column.
+     If you change their layout, update the skeleton in the same change.
+     See libs/edit-content/CLAUDE.md. -->
 @let contentType = $store.contentType();
 @let contentlet = $store.contentlet();
 @let showSidebar = $store.isSidebarOpen();
@@ -6,7 +9,12 @@
 
 <!-- TODO: Handle the error, no form -->
 @if (form) {
-    <form [formGroup]="form" data-testId="edit-content-form" class="p-fluid h-full">
+    <!-- The tab bar is fixed and the tab panels are the only scroll container, so the
+         scrollbar runs alongside the fields, not alongside the Content / SEO tabs. -->
+    <form
+        [formGroup]="form"
+        data-testId="edit-content-form"
+        class="form flex h-full min-h-0 flex-col">
         <p-tabs
             [scrollable]="true"
             data-testId="edit-content-multiple-tabs"
@@ -14,7 +22,7 @@
             (valueChange)="onActiveIndexChange($event)"
             [value]="activeIndex"
             scrollable="false"
-            class="dot-edit-content-tabview">
+            class="dot-edit-content-tabview flex min-h-0 flex-1 flex-col">
             <!-- Add prepend and append areas to the tabs -->
             <ng-template
                 dotTabViewInsert
@@ -22,21 +30,46 @@
                 [dotTabViewAppendContext]="$appendContext()" />
 
             <p-tablist
-                class="min-h-[53px] border-b border-surface-200 px-8 [&_.p-tab]:h-full [&_.p-tablist-tab-list]:h-full">
+                class="min-h-[53px] shrink-0 border-b border-surface-200 px-8 [&_.p-tab]:h-full [&_.p-tablist-tab-list]:h-full">
                 <!--
                 WARNING: TABS MUST NOT BE LAZY!
                 Custom fields need to execute code that doesn't depend on whether the tab is active or not.
                 They must load earlier, not lazy. Making tabs lazy will break custom fields functionality.
                 -->
+                @let tabErrorCounts = $tabErrorCounts();
                 @for (tab of tabs; track tab; let i = $index) {
-                    <p-tab [value]="i" [@fadeIn]>
+                    <!-- A centred row: the error tag is taller than the title's line (#38655). -->
+                    <p-tab
+                        class="flex items-center"
+                        [value]="i"
+                        [@fadeIn]
+                        [attr.data-testid]="'edit-content-tab-' + i">
                         {{ tab.title }}
+                        <!-- Shown after a save attempt on every tab with errors, with their count
+                             (#38655): the theme's soft-red danger tag. It is visual only; screen
+                             readers get the text. -->
+                        @let errorCount = tabErrorCounts.get(i);
+                        @if (errorCount) {
+                            <p-tag
+                                severity="danger"
+                                class="ml-2"
+                                [value]="errorCount.toString()"
+                                aria-hidden="true"
+                                data-testid="edit-content-tab-error-tag" />
+                            <span class="sr-only" data-testid="edit-content-tab-error-label">
+                                {{ 'edit.content.tab.errors' | dm: [errorCount.toString()] }}
+                            </span>
+                        }
                     </p-tab>
                 }
             </p-tablist>
-            <!-- Zero the tabpanel's own padding; the inner content div (p-4) is the single
-                 source of content padding, so the panel doesn't double-pad. -->
-            <p-tabpanels class="[&_.p-tabpanel]:p-0!">
+            <!-- The fields sit inside two paddings: the theme's, on `p-tabpanels` itself, and the
+                 content div's `p-4`. Only the inner `p-tabpanel`'s padding is zeroed. The loading
+                 skeleton (dot-edit-content-skeleton) uses the same panels, so it follows any
+                 change here. -->
+            <p-tabpanels
+                class="min-h-0 flex-1 overflow-y-auto [&_.p-tabpanel]:p-0!"
+                data-testid="edit-content-form-scroll">
                 @for (tab of tabs; track tab; let i = $index) {
                     <p-tabpanel [value]="i">
                         <ng-container *ngTemplateOutlet="tabPanelTemplate; context: { tab: tab }" />
@@ -48,38 +81,46 @@
         <!-- Template for the tab tabPanel -->
         <ng-template #tabPanelTemplate let-tab="tab">
             @let hiddenFields = $store.hiddenFields();
+            @let isSingleColumnTab = isSingleColumnLayout(tab.layout);
             <div class="p-4">
-                @for (row of tab.layout; track row) {
-                    <div
-                        class="mb-4 grid auto-cols-fr grid-flow-col gap-4 last:mb-0"
-                        [class.hidden]="row.columns.some(c => c.fields.length > 0) && row.columns.every(c => c.fields.every(f => hiddenFields[f.variable]))"
-                        data-testId="row">
-                        @for (column of row.columns; track column) {
-                            <div
-                                class="flex flex-col gap-4"
-                                [class.hidden]="column.fields.length > 0 && column.fields.every(f => hiddenFields[f.variable])"
-                                data-testId="column">
-                                @for (field of column.fields; track field) {
-                                    @if (
-                                        isPreservedField(field.fieldType)
-                                            ? $shouldRenderPreservedFields()
-                                            : $shouldRenderFields()
-                                    ) {
-                                        <dot-edit-content-field
-                                            [contentType]="contentType"
-                                            [contentlet]="contentlet"
-                                            [field]="field"
-                                            [class.hidden]="hiddenFields[field.variable]"
-                                            (disabledWYSIWYGChange)="
-                                                onDisabledWYSIWYGChange($event)
-                                            "
-                                            data-testId="field" />
+                <div
+                    [class]="
+                        isSingleColumnTab ? 'fields mx-auto max-w-206' : 'fields mx-auto max-w-343'
+                    "
+                    data-testId="tab-layout-container">
+                    @for (row of tab.layout; track row) {
+                        <div
+                            class="grid auto-cols-fr grid-flow-col gap-5"
+                            [class.hidden]="row.columns.some(c => c.fields.length > 0) && row.columns.every(c => c.fields.every(f => hiddenFields[f.variable]))"
+                            data-testId="row">
+                            @for (column of row.columns; track column) {
+                                <div
+                                    class="fields flex flex-col"
+                                    [class.hidden]="column.fields.length > 0 && column.fields.every(f => hiddenFields[f.variable])"
+                                    data-testId="column">
+                                    @for (field of column.fields; track field) {
+                                        @if (
+                                            isPreservedField(field.fieldType)
+                                                ? $shouldRenderPreservedFields()
+                                                : $shouldRenderFields()
+                                        ) {
+                                            <dot-edit-content-field
+                                                [contentType]="contentType"
+                                                [contentlet]="contentlet"
+                                                [field]="field"
+                                                [attr.data-field-variable]="field.variable"
+                                                [class.hidden]="hiddenFields[field.variable]"
+                                                (disabledWYSIWYGChange)="
+                                                    onDisabledWYSIWYGChange($event)
+                                                "
+                                                data-testId="field" />
+                                        }
                                     }
-                                }
-                            </div>
-                        }
-                    </div>
-                }
+                                </div>
+                            }
+                        </div>
+                    }
+                </div>
             </div>
         </ng-template>
     </form>
@@ -127,7 +168,13 @@
             }
         }
 
-        <!-- Sidebar toggle: always visible, icon reflects open/closed state (matches UVE pattern) -->
+        <!-- Sidebar toggle: always visible. Single `dock_to_left` glyph, rendered as-is (NOT
+             mirrored — the previous SVG pair carried a `-scale-x-100` flip that pointed it the wrong
+             way). The glyph no longer changes per state, so the open/closed cue lives on the
+             accessible name — `aria-hidden` keeps screen readers off the ligature text.
+             The name MUST go through PrimeNG's `[ariaLabel]` input, not `[attr.aria-label]`: the
+             latter lands on the non-focusable `<p-button>` host, leaving the real `<button>` (whose
+             only content is the aria-hidden icon) with no accessible name at all. -->
         <div
             class="-mr-4 flex min-h-[52px] shrink-0 items-center justify-center"
             data-testId="sidebar-toggle">
@@ -135,22 +182,17 @@
                 [rounded]="true"
                 [text]="true"
                 (click)="$store.toggleSidebar()"
+                [ariaLabel]="
+                    (showSidebar ? 'edit.content.sidebar.close' : 'edit.content.sidebar.open') | dm
+                "
                 size="small"
                 data-testId="sidebar-toggle-button">
-                <img
-                    src="/dotAdmin/assets/edit-uve-toolbar/left_panel_open.svg"
-                    [alt]="'edit.content.sidebar.close' | dm"
-                    [class.hidden]="!showSidebar"
-                    class="-scale-x-100"
-                    draggable="false"
-                    data-testId="sidebar-open-icon" />
-                <img
-                    src="/dotAdmin/assets/edit-uve-toolbar/left_panel_close.svg"
-                    [alt]="'edit.content.sidebar.open' | dm"
-                    [class.hidden]="showSidebar"
-                    class="-scale-x-100"
-                    draggable="false"
-                    data-testId="sidebar-close-icon" />
+                <i
+                    class="material-symbols-outlined"
+                    aria-hidden="true"
+                    data-testId="sidebar-toggle-icon">
+                    dock_to_left
+                </i>
             </p-button>
         </div>
     </div>

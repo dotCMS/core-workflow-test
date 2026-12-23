@@ -13,9 +13,11 @@ import org.apache.commons.lang.StringUtils;
 import com.dotcms.content.index.domain.ClusterIndexHealth;
 import com.dotcms.content.index.domain.ClusterStats;
 import com.dotcms.content.index.domain.CreateIndexStatus;
+import com.dotcms.content.index.domain.SearchClusterHealth;
 import com.dotmarketing.business.APILocator;
 import com.dotmarketing.business.DotStateException;
 import com.dotmarketing.exception.DotDataException;
+import com.dotmarketing.exception.DotRuntimeException;
 import com.dotmarketing.util.AdminLogger;
 import com.dotcms.content.index.IndexConfigHelper;
 import com.dotcms.content.index.IndexConfigHelper.MigrationPhase;
@@ -41,11 +43,15 @@ import java.util.Map;
 import java.util.Objects;
 import java.util.Optional;
 import java.util.Set;
+import java.util.regex.Pattern;
 import java.util.stream.Collectors;
 import jakarta.json.stream.JsonParser;
+import org.apache.hc.client5.http.config.RequestConfig;
+import org.apache.hc.core5.util.Timeout;
 import org.opensearch.client.json.JsonpMapper;
 import org.opensearch.client.opensearch._types.ExpandWildcard;
 import org.opensearch.client.opensearch._types.Time;
+import org.opensearch.client.transport.httpclient5.ApacheHttpClient5Options;
 import org.opensearch.client.opensearch.indices.ClearCacheRequest;
 import org.opensearch.client.opensearch.indices.ClearCacheResponse;
 import org.opensearch.client.opensearch.indices.CreateIndexRequest;
@@ -54,6 +60,8 @@ import org.opensearch.client.opensearch.indices.DeleteIndexRequest;
 import org.opensearch.client.opensearch.indices.ExistsRequest;
 import org.opensearch.client.opensearch.indices.ForcemergeRequest;
 import org.opensearch.client.opensearch.indices.ForcemergeResponse;
+import com.google.common.collect.Lists;
+import org.opensearch.client.opensearch._types.OpenSearchException;
 import org.opensearch.client.opensearch.indices.GetAliasRequest;
 import org.opensearch.client.opensearch.indices.GetAliasResponse;
 import org.opensearch.client.opensearch.indices.PutIndicesSettingsRequest;
@@ -271,9 +279,29 @@ public class OSIndexAPIImpl implements IndexAPI {
             final var response = clientProvider.getClient().indices().delete(request);
             return response.acknowledged();
         } catch (Exception e) {
+            if (isIndexNotFound(e)) {
+                // Deleting an already-absent index is a no-op: the desired end state (index gone)
+                // already holds. ES tolerated this; OS must too, otherwise phase-2 cleanup paths
+                // (where OS is the write primary) fail hard on a missing shadow/working index.
+                Logger.debug(this.getClass(), () -> "Index already absent; delete is a no-op: " + indexName);
+                return true;
+            }
             Logger.error(this.getClass(), "Error deleting index: " + indexName, e);
             throw new RuntimeException("Failed to delete index: " + indexName, e);
         }
+    }
+
+    /**
+     * True when {@code e} (or its cause) is an OpenSearch "index not found" (HTTP 404) error, so
+     * callers can treat delete/lookup of an absent index idempotently.
+     */
+    private static boolean isIndexNotFound(final Throwable e) {
+        if (e instanceof OpenSearchException && ((OpenSearchException) e).status() == 404) {
+            return true;
+        }
+        final Throwable root = (e.getCause() != null) ? e.getCause() : e;
+        final String msg = String.valueOf(root.getMessage()).toLowerCase();
+        return msg.contains("index_not_found") || msg.contains("no such index");
     }
 
     @Override
@@ -326,6 +354,20 @@ public class OSIndexAPIImpl implements IndexAPI {
     @Override
     public Set<String> listIndices() {
         try {
+            return listIndicesOrThrow();
+        } catch (Exception e) {
+            Logger.error(this.getClass(), "Error listing indices", e);
+            return new HashSet<>();
+        }
+    }
+
+    /**
+     * Lists the cluster's indices, propagating a failure to reach OpenSearch rather than answering
+     * with an empty set (issue #37636).
+     */
+    @Override
+    public Set<String> listIndicesOrThrow() {
+        try {
             final GetIndexRequest request = GetIndexRequest.of(b ->
                 b.index(getClusterPrefix() + "*")
             );
@@ -333,15 +375,24 @@ public class OSIndexAPIImpl implements IndexAPI {
             return response.result().keySet().stream()
                     .map(this::removeClusterIdFromName)
                     .collect(Collectors.toSet());
-        } catch (Exception e) {
-            Logger.error(this.getClass(), "Error listing indices", e);
-            return new HashSet<>();
+        } catch (IOException e) {
+            throw new DotRuntimeException("Could not list OpenSearch indices: " + e.getMessage(), e);
         }
     }
 
+    /**
+     * Lists this install's content indices ({@code working_*} and {@code live_*}), open, closed or
+     * both. Every index of the install shares the cluster prefix, Site Search ones included, so
+     * they are filtered out here, as {@code ESIndexAPI.getIndices} does: the content index
+     * Maintenance portlet and the operations that act on "all content indices" read this list
+     * (issue #38731).
+     *
+     * @param expandToOpenIndices   whether open indices are listed
+     * @param expandToClosedIndices whether closed indices are listed
+     * @return the content index names without the cluster prefix, each one once
+     */
     @Override
     public List<String> getIndices(boolean expandToOpenIndices, boolean expandToClosedIndices) {
-        // Basic implementation: list open indices always, closed if requested
         final List<String> result = new ArrayList<>();
         if (expandToOpenIndices) {
             result.addAll(listIndices());
@@ -349,7 +400,18 @@ public class OSIndexAPIImpl implements IndexAPI {
         if (expandToClosedIndices) {
             result.addAll(getClosedIndexes());
         }
-        return result.stream().distinct().collect(Collectors.toList());
+        return result.stream()
+                .filter(OSIndexAPIImpl::isContentIndex)
+                .distinct()
+                .collect(Collectors.toList());
+    }
+
+    /**
+     * Tells whether an index name, without the cluster prefix, is a content index: a working or a
+     * live one. Site Search and any other index sharing the prefix are not.
+     */
+    private static boolean isContentIndex(final String indexName) {
+        return IndexType.WORKING.is(indexName) || IndexType.LIVE.is(indexName);
     }
 
     @Override
@@ -377,6 +439,13 @@ public class OSIndexAPIImpl implements IndexAPI {
         return Try.of(() -> base.substring(base.lastIndexOf('_') + 1)).getOrNull();
     }
 
+    /**
+     * Lists this install's closed content indices ({@code working_*} and {@code live_*}), newest
+     * name first. Closed Site Search indices are left out, as {@code ESIndexAPI.getClosedIndexes}
+     * does (issue #38731). If OpenSearch cannot be reached, the list is empty.
+     *
+     * @return the closed content index names without the cluster prefix
+     */
     @Override
     public List<String> getClosedIndexes() {
         try {
@@ -389,6 +458,7 @@ public class OSIndexAPIImpl implements IndexAPI {
             return response.result().keySet().stream()
                     .filter(this::hasClusterPrefix)
                     .map(this::removeClusterIdFromName)
+                    .filter(OSIndexAPIImpl::isContentIndex)
                     .sorted(Comparator.reverseOrder())
                     .collect(Collectors.toList());
         } catch (Exception e) {
@@ -426,6 +496,20 @@ public class OSIndexAPIImpl implements IndexAPI {
     @Override
     public Map<String, com.dotcms.content.index.domain.IndexStats> getIndicesStats() {
         try {
+            return getIndicesStatsOrThrow();
+        } catch (final Exception e) {
+            Logger.error(this.getClass(), "Error fetching OS indices stats: " + e.getMessage(), e);
+            return new HashMap<>();
+        }
+    }
+
+    /**
+     * Index statistics for the cluster, propagating a failure to reach OpenSearch rather than
+     * answering with an empty map (issue #37636).
+     */
+    @Override
+    public Map<String, com.dotcms.content.index.domain.IndexStats> getIndicesStatsOrThrow() {
+        try {
             final org.opensearch.client.opensearch.indices.IndicesStatsResponse response =
                     clientProvider.getClient().indices()
                             .stats(r -> r.index(getClusterPrefix() + "*")
@@ -450,9 +534,8 @@ public class OSIndexAPIImpl implements IndexAPI {
                         .build());
             }
             return result;
-        } catch (final Exception e) {
-            Logger.error(this.getClass(), "Error fetching OS indices stats: " + e.getMessage(), e);
-            return new HashMap<>();
+        } catch (final IOException e) {
+            throw new DotRuntimeException("Could not read OpenSearch index stats: " + e.getMessage(), e);
         }
     }
 
@@ -483,6 +566,62 @@ public class OSIndexAPIImpl implements IndexAPI {
             Logger.error(this.getClass(), "Error fetching OS cluster health: " + e.getMessage(), e);
             return new HashMap<>();
         }
+    }
+
+    /**
+     * Returns the health of this install's indices in OpenSearch (the cluster prefix), with the
+     * {@link #INDEX_OPERATIONS_TIMEOUT} server-side timeout. The status and shard counts cover only
+     * those indices; node counts and pending work stay cluster-wide. Each attempt gives up on the
+     * client side after {@link SearchClusterHealth#TIMEOUT_PROPERTY} milliseconds; after a failed
+     * attempt the client tries the next configured host, so with several hung hosts the call takes
+     * a multiple of the limit. Unlike
+     * {@link #getClusterHealth()}, which lists this cluster's indices and answers an empty map on
+     * failure, an unreachable cluster is reported as an unchecked exception: {@code PhaseRouter}
+     * only falls back to Elasticsearch in phase 2 on a {@link RuntimeException}, and the client
+     * signals a refused connection or a timeout with a checked {@link IOException}.
+     *
+     * @return the OpenSearch health, stamped as {@link SearchClusterHealth.Engine#OPENSEARCH}
+     * @throws DotRuntimeException if OpenSearch can't be asked or doesn't answer in time
+     */
+    @Override
+    public SearchClusterHealth getClusterHealthSummary() {
+        final Timeout timeLimit = Timeout.ofMilliseconds(SearchClusterHealth.timeoutMillis());
+        final ApacheHttpClient5Options options = ApacheHttpClient5Options.DEFAULT.toBuilder()
+                .setRequestConfig(RequestConfig.custom()
+                        .setConnectTimeout(timeLimit)
+                        .setResponseTimeout(timeLimit)
+                        .setConnectionRequestTimeout(timeLimit)
+                        .build())
+                .build();
+
+        final org.opensearch.client.opensearch.cluster.HealthResponse response;
+        try {
+            response = clientProvider.getClient().cluster()
+                    .withTransportOptions(options)
+                    .health(r -> r.index(getClusterPrefix() + "*")
+                            .timeout(t -> t.time(INDEX_OPERATIONS_TIMEOUT)));
+        } catch (final IOException e) {
+            throw new DotRuntimeException("Could not read OpenSearch cluster health: " + e.getMessage(), e);
+        }
+
+        return SearchClusterHealth.builder()
+                .engine(SearchClusterHealth.Engine.OPENSEARCH)
+                .clusterName(response.clusterName())
+                .status(response.status().name().toLowerCase())
+                .timedOut(response.timedOut())
+                .numberOfNodes(response.numberOfNodes())
+                .numberOfDataNodes(response.numberOfDataNodes())
+                .activePrimaryShards(response.activePrimaryShards())
+                .activeShards(response.activeShards())
+                .relocatingShards(response.relocatingShards())
+                .initializingShards(response.initializingShards())
+                .unassignedShards(response.unassignedShards())
+                .delayedUnassignedShards(response.delayedUnassignedShards())
+                .numberOfPendingTasks(response.numberOfPendingTasks())
+                .numberOfInFlightFetch(response.numberOfInFlightFetch())
+                .taskMaxWaitingInQueueMillis(response.taskMaxWaitingInQueueMillis())
+                .activeShardsPercent(response.activeShardsPercentAsNumber())
+                .build();
     }
 
     private static String toHumanReadableSize(final long bytes) {
@@ -650,8 +789,20 @@ public class OSIndexAPIImpl implements IndexAPI {
      * instead of only echoing a raw transport message (issue #36244 follow-up: error classification
      * hardening). Motivated by a TLS-scheme mismatch (an {@code http://} client against an
      * {@code https}-only OS 3.x port) that surfaced only as an opaque {@code ConnectionClosedException}.
+     *
+     * <p>Also reused to classify <em>operation</em> failures — an OS request that reaches the
+     * cluster and is rejected, most notably an {@code HTTP 403} on index creation when the
+     * configured OS user's role does not cover the dotCMS index-name prefix (issue #36222).</p>
      */
-    enum ConnectionFailureKind {
+    /**
+     * Matches an HTTP 401/403 status code that is not part of a longer digit run, so a real status
+     * code is recognised ({@code status: 403}, {@code HTTP/1.1 403}) while the same digits appearing
+     * inside an index-name timestamp are not (see {@link #classifyConnectionError}).
+     */
+    private static final Pattern AUTH_STATUS_CODE =
+            Pattern.compile("(?<![0-9])(401|403)(?![0-9])");
+
+    public enum ConnectionFailureKind {
         TLS_SCHEME_MISMATCH("TLS/scheme mismatch — the client scheme likely does not match the"
                 + " server (e.g. http:// against an https-only OS port, or https:// against a"
                 + " plaintext port). Align OS_PROTOCOL / OS_TLS_ENABLED with the server's scheme"
@@ -668,7 +819,7 @@ public class OSIndexAPIImpl implements IndexAPI {
             this.remediation = remediation;
         }
 
-        String remediation() {
+        public String remediation() {
             return remediation;
         }
     }
@@ -683,44 +834,81 @@ public class OSIndexAPIImpl implements IndexAPI {
      * <p>Order matters: TLS/scheme is checked first (its symptoms — closed connection, SSL/plaintext
      * — otherwise look like a generic unreachable), then auth (401/403), then unreachable.</p>
      *
-     * @param error the last connection error observed, or {@code null}
+     * @param error the last connection or operation error observed, or {@code null}
      * @return the inferred {@link ConnectionFailureKind}; never {@code null}
      */
-    static ConnectionFailureKind classifyConnectionError(final Throwable error) {
+    public static ConnectionFailureKind classifyConnectionError(final Throwable error) {
         for (Throwable t = error; t != null; t = t.getCause()) {
-            final String type = t.getClass().getName().toLowerCase(Locale.ROOT);
-            final String msg  = t.getMessage() == null
-                    ? "" : t.getMessage().toLowerCase(Locale.ROOT);
+            final ConnectionFailureKind kind = classify(t.getClass().getName(), t.getMessage());
+            if (kind != ConnectionFailureKind.UNKNOWN) {
+                return kind;
+            }
+        }
+        return ConnectionFailureKind.UNKNOWN;
+    }
 
-            // TLS / scheme mismatch: SSL handshake errors, or a connection closed with no response
-            // (the classic symptom of speaking http:// to an https-only port).
-            if (type.contains("sslexception")
-                    || type.contains("sslhandshake")
-                    || type.contains("connectionclosedexception")
-                    || msg.contains("unrecognized ssl message")
-                    || msg.contains("plaintext")
-                    || msg.contains("ssl")
-                    || msg.contains("certificat") // certificate / certification path (PKIX)
-                    || msg.contains("pkix")
-                    || msg.contains("connection closed")) {
-                return ConnectionFailureKind.TLS_SCHEME_MISMATCH;
-            }
-            // Authentication / authorization.
-            if (msg.contains("401") || msg.contains("403")
-                    || msg.contains("unauthorized") || msg.contains("forbidden")) {
-                return ConnectionFailureKind.AUTH_FORBIDDEN;
-            }
-            // Host/port unreachable.
-            if (type.contains("connectexception")
-                    || type.contains("unknownhostexception")
-                    || type.contains("sockettimeoutexception")
-                    || type.contains("nohttpresponseexception")
-                    || msg.contains("connection refused")
-                    || msg.contains("timed out")
-                    || msg.contains("timeout")
-                    || msg.contains("unknown host")) {
-                return ConnectionFailureKind.UNREACHABLE;
-            }
+    /**
+     * Classifies a bare failure <em>message</em>, for rejections that never reach the caller as an
+     * exception. The motivating case is a bulk write: the OpenSearch client reports a per-item
+     * rejection as text on the bulk item (e.g. {@code security_exception: no permissions for
+     * [indices:data/write/bulk[s]] …}) rather than throwing, so a systemic permission problem is
+     * indistinguishable from a per-document problem unless the message itself is classified
+     * (issue #36222 follow-up).
+     *
+     * @param failureMessage the vendor-reported failure text, or {@code null}
+     * @return the inferred {@link ConnectionFailureKind}; never {@code null}
+     */
+    public static ConnectionFailureKind classifyFailureMessage(final String failureMessage) {
+        return classify("", failureMessage);
+    }
+
+    /**
+     * Matching core shared by {@link #classifyConnectionError(Throwable)} (once per link of the
+     * exception chain) and {@link #classifyFailureMessage(String)}.
+     *
+     * @param typeName fully-qualified exception type name, or {@code ""} when classifying a message
+     * @param message  the failure message, or {@code null}
+     */
+    private static ConnectionFailureKind classify(final String typeName, final String message) {
+        final String type = typeName == null ? "" : typeName.toLowerCase(Locale.ROOT);
+        final String msg  = message == null ? "" : message.toLowerCase(Locale.ROOT);
+
+        // TLS / scheme mismatch: SSL handshake errors, or a connection closed with no response
+        // (the classic symptom of speaking http:// to an https-only port).
+        if (type.contains("sslexception")
+                || type.contains("sslhandshake")
+                || type.contains("connectionclosedexception")
+                || msg.contains("unrecognized ssl message")
+                || msg.contains("plaintext")
+                || msg.contains("ssl")
+                || msg.contains("certificat") // certificate / certification path (PKIX)
+                || msg.contains("pkix")
+                || msg.contains("connection closed")) {
+            return ConnectionFailureKind.TLS_SCHEME_MISMATCH;
+        }
+        // Authentication / authorization. The status code must not be matched as a bare
+        // substring: dotCMS wrapper messages embed the physical index name, whose
+        // _yyyyMMddHHmmss timestamp regularly contains the digits 401/403 (e.g. an index
+        // created at 12:04:03 → working_20260728120403.os), which would misreport an unrelated
+        // failure — a settings-parse or orphan-delete error — as a permission problem and send
+        // the operator to change DOT_DOTCMS_CLUSTER_ID for nothing (issue #36222).
+        // The security plugin's own wording is matched too: a rejected bulk item never carries a
+        // status code, only "security_exception: no permissions for [action] and User [...]".
+        if (AUTH_STATUS_CODE.matcher(msg).find()
+                || msg.contains("unauthorized") || msg.contains("forbidden")
+                || msg.contains("security_exception") || msg.contains("no permissions for")) {
+            return ConnectionFailureKind.AUTH_FORBIDDEN;
+        }
+        // Host/port unreachable.
+        if (type.contains("connectexception")
+                || type.contains("unknownhostexception")
+                || type.contains("sockettimeoutexception")
+                || type.contains("nohttpresponseexception")
+                || msg.contains("connection refused")
+                || msg.contains("timed out")
+                || msg.contains("timeout")
+                || msg.contains("unknown host")) {
+            return ConnectionFailureKind.UNREACHABLE;
         }
         return ConnectionFailureKind.UNKNOWN;
     }
@@ -734,7 +922,12 @@ public class OSIndexAPIImpl implements IndexAPI {
     public void createAlias(final String indexName, final String alias) {
         try {
             // Only create the alias when it is not already pointing at an index — mirrors ES.
-            if (getAliasToIndexMap(APILocator.getSiteSearchAPI().listIndices()).get(alias) == null) {
+            // Re-tag the logical site-search names with .os before the lookup: the physical OpenSearch
+            // indices are .os-tagged, so a bare-name lookup always missed and made this a false
+            // negative, letting createAlias add unconditionally and risk a multi-index alias in
+            // Phases 2/3 (issue #36360).
+            if (getAliasToIndexMap(APILocator.getSiteSearchAPI().listIndices().stream()
+                    .map(IndexTag.OS::tag).collect(Collectors.toList())).get(alias) == null) {
                 clientProvider.getClient().indices().updateAliases(UpdateAliasesRequest.of(r -> r
                         .actions(a -> a.add(add -> add
                                 .index(getNameWithClusterIDPrefix(indexName))
@@ -751,6 +944,13 @@ public class OSIndexAPIImpl implements IndexAPI {
         }
     }
 
+    /**
+     * Max index names per {@code _alias} lookup request. Keeps the GET request line well under
+     * OpenSearch's ~4096-byte limit so a large index set never triggers
+     * {@code too_long_http_line_exception}.
+     */
+    private static final int ALIAS_LOOKUP_BATCH_SIZE = 50;
+
     @Override
     public Map<String, String> getIndexAlias(final List<String> indexNames) {
         final Map<String, String> aliases = new HashMap<>();
@@ -761,17 +961,27 @@ public class OSIndexAPIImpl implements IndexAPI {
             final List<String> physicalNames = indexNames.stream()
                     .map(this::getNameWithClusterIDPrefix)
                     .collect(Collectors.toList());
-            final GetAliasResponse response = clientProvider.getClient().indices()
-                    .getAlias(GetAliasRequest.of(b -> b.index(physicalNames)));
-            // result(): index name -> IndexAliases; IndexAliases.aliases() is keyed by alias name.
-            response.result().forEach((indexName, indexAliases) -> {
-                final Map<String, ?> aliasMap = indexAliases.aliases();
-                if (UtilMethods.isSet(aliasMap)) {
-                    final String aliasName = aliasMap.keySet().iterator().next();
-                    aliases.put(removeClusterIdFromName(indexName),
-                            removeClusterIdFromName(aliasName));
-                }
-            });
+            // Batch the lookup so a large set (100+ site-search indices) never overflows the HTTP
+            // request line — otherwise OpenSearch returns too_long_http_line_exception and the whole
+            // lookup aborts. Within each batch, ignoreUnavailable/allowNoIndices tolerate names
+            // absent on this engine: during the ES→OS migration callers pass a MERGED ES∪OS index
+            // list, so an OS-only read can receive ES-only names with no OpenSearch twin — without
+            // these a single missing index throws index_not_found and drops EVERY alias in the batch
+            // (issue #36360, I-3).
+            for (final List<String> batch : Lists.partition(physicalNames, ALIAS_LOOKUP_BATCH_SIZE)) {
+                final GetAliasResponse response = clientProvider.getClient().indices()
+                        .getAlias(GetAliasRequest.of(b -> b.index(batch)
+                                .ignoreUnavailable(true).allowNoIndices(true)));
+                // result(): index name -> IndexAliases; IndexAliases.aliases() is keyed by alias name.
+                response.result().forEach((indexName, indexAliases) -> {
+                    final Map<String, ?> aliasMap = indexAliases.aliases();
+                    if (UtilMethods.isSet(aliasMap)) {
+                        final String aliasName = aliasMap.keySet().iterator().next();
+                        aliases.put(removeClusterIdFromName(indexName),
+                                removeClusterIdFromName(aliasName));
+                    }
+                });
+            }
         } catch (Exception e) {
             // Consistent with the other OS read methods (listIndices, getClusterHealth, …):
             // log and return what was resolved rather than propagating provider errors.

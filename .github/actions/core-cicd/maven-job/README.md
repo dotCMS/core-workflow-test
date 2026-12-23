@@ -23,9 +23,9 @@ This GitHub Action sets up and runs a Maven job with extensive configuration opt
 | `needs-history` | Runner needs the full git history | Yes | `false` |
 | `requires-node` | Job requires Node.js | Yes | `true` |
 | `cache-sonar` | Cache the SonarQube files | No | `false` |
-| `require-main` | Require the main tag to run this action | Yes | `false` |
 | `dotcms-license` | The license key for dotCMS | No | `''` |
 | `artifacts-from` | Download artifacts from a previous job | No | `''` |
+| `needs-maven-repo` | Restore the dependency cache and download the `maven-repo` artifact (the dotCMS build). Turn off for suites that depend on none of it (Postman, E2E); they get a small plugin cache instead | No | `true` |
 | `github-token` | GitHub token for authentication | Yes | - |
 | `restore-classes` | Restore build classes | No | `false` |
 | `stage-name` | Stage name for the build | Yes | - |
@@ -36,6 +36,7 @@ This GitHub Action sets up and runs a Maven job with extensive configuration opt
 | `java-version` | The version of Java to install | No | - |
 | `graalvm-version` | Override the sdkman version of GraalVM to install | No | - |
 | `require-graalvm` | Require GraalVM to be installed | Yes | `false` |
+| `pre-pull-images` | Space-separated `docker.image.*` names from `environments/environment.properties` to pull, with retries and fallbacks (Docker Hub, then Amazon's public gallery for OpenSearch) for `mirror.gcr.io` images, before Maven runs | No | `''` |
 
 ## Usage
 
@@ -64,6 +65,19 @@ To use this action in your workflow, add the following step:
 7. Persist artifacts and update caches
 8. Generate build reports and test results
 
+## PR Docker bases
+
+[Prepare PR Docker bases](../../../workflows/cicd_prepare-pr-docker-bases.yml)
+runs on the default branch daily and when the image inputs change. To refill an
+evicted cache, run it manually on `main`. Only this workflow uses
+`DOCKER_USERNAME` and `DOCKER_READ_ONLY_TOKEN` to pull the public Java and
+Ubuntu bases. Compare its image IDs with **Load prepared Docker bases** in the
+PR build.
+
+Same-repository PRs restore the archive only for the matching runner architecture,
+SDKMAN configuration and Dockerfile. Forks, Java overrides, misses and archives
+older than two days use normal pulls. No login is added to PR builds.
+
 ## Example Workflow
 
 Here's an example of how to incorporate this action into your workflow:
@@ -73,7 +87,7 @@ jobs:
   build-and-test:
     runs-on: ubuntu-${{ vars.UBUNTU_RUNNER_VERSION || '24.04' }}
     steps:
-      - uses: actions/checkout@v2
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
 
       - name: Run Maven Job
         uses: ./.github/actions/core-cicd/maven-job

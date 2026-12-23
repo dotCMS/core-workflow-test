@@ -11,7 +11,7 @@ import {
     signal,
     untracked
 } from '@angular/core';
-import { takeUntilDestroyed } from '@angular/core/rxjs-interop';
+import { takeUntilDestroyed, toSignal } from '@angular/core/rxjs-interop';
 import { FormBuilder, ReactiveFormsModule, Validators } from '@angular/forms';
 
 import { ButtonModule } from 'primeng/button';
@@ -20,14 +20,17 @@ import { DynamicDialogRef, DynamicDialogConfig } from 'primeng/dynamicdialog';
 import { InputTextModule } from 'primeng/inputtext';
 import { TooltipModule } from 'primeng/tooltip';
 
-import { debounceTime, distinctUntilChanged, filter } from 'rxjs/operators';
+import { debounceTime, distinctUntilChanged, filter, startWith } from 'rxjs/operators';
 
-import { DotMessagePipe, DotFieldValidationMessageComponent } from '@dotcms/ui';
+import {
+    DotMessagePipe,
+    DotFieldValidationMessageComponent,
+    DotFieldRequiredDirective,
+    ensureDotVelocityLanguageRegistered
+} from '@dotcms/ui';
 
 import { FormFileEditorStore } from './store/form-file-editor.store';
 
-import { dotVelocityLanguageDefinition } from '../../../../custom-languages/velocity-monaco-language';
-import { AvailableLanguageMonaco } from '../../../../models/dot-edit-content-field.constant';
 import { UPLOAD_TYPE, UploadedFile } from '../../../../models/dot-edit-content-file.model';
 
 type DialogProps = {
@@ -58,6 +61,7 @@ const DIALOG_SIZE_TRANSITION = 'width 250ms ease, height 250ms ease, border-radi
 @Component({
     selector: 'dot-form-file-editor',
     imports: [
+        DotFieldRequiredDirective,
         DotMessagePipe,
         ReactiveFormsModule,
         DotFieldValidationMessageComponent,
@@ -137,6 +141,19 @@ export class DotFormFileEditorComponent implements OnInit {
         content: ['']
     });
 
+    readonly #$nameStatus = toSignal(
+        this.form.controls.name.statusChanges.pipe(startWith(this.form.controls.name.status))
+    );
+
+    /**
+     * Whether Save can run: the file name is valid, the content has no syntax error and no
+     * upload is running. The body may be empty: `/api/v1/temp` accepts an empty file.
+     */
+    readonly $canSave = computed(
+        () =>
+            this.#$nameStatus() === 'VALID' && !this.$hasSyntaxError() && !this.store.isUploading()
+    );
+
     /**
      * Reference to the MonacoEditorComponent instance within the view.
      * This is used to interact with the Monaco Editor component in the template.
@@ -181,6 +198,12 @@ export class DotFormFileEditorComponent implements OnInit {
             .subscribe((value) => {
                 this.store.setFileName(value);
             });
+
+        // A server error shows under the name: drop it once the user edits the name.
+        // `distinctUntilChanged` skips the same-value emissions of disable()/enable().
+        this.nameField.valueChanges
+            .pipe(distinctUntilChanged(), takeUntilDestroyed())
+            .subscribe(() => this.store.clearError());
 
         // ngx-monaco-editor recomputes `content`'s validity (and re-emits statusChanges)
         // every time the Monaco model's markers change, so this is the reliable trigger to
@@ -422,10 +445,9 @@ export class DotFormFileEditorComponent implements OnInit {
     onEditorInit(editor: monaco.editor.IStandaloneCodeEditor) {
         this.#editorRef = editor;
 
-        // Monaco is now loaded. Register the custom Velocity language so .vtl files get
-        // proper highlighting (its Monarch tokens — keyword.velocity, variable.velocity,
-        // … — are coloured by the default `vs` theme).
-        this.#registerVelocityLanguage();
+        // Monaco is now loaded. Register the shared Velocity language so .vtl files
+        // highlight the same way here as in every other dotCMS editor.
+        ensureDotVelocityLanguageRegistered();
 
         // initLoad ran in ngOnInit before Monaco's language registry existed, so the
         // detected language fell back to 'text'. Re-detect it (also fixes the upload
@@ -440,34 +462,5 @@ export class DotFormFileEditorComponent implements OnInit {
         if (model && typeof monaco !== 'undefined') {
             monaco.editor.setModelLanguage(model, this.store.file().language);
         }
-    }
-
-    /**
-     * Registers the custom Velocity Monarch language with Monaco, once. Mirrors
-     * `DotEditContentMonacoEditorControlComponent` so .vtl files highlight the same
-     * way here. Idempotent: skips registration when another editor already added it.
-     */
-    #registerVelocityLanguage(): void {
-        if (typeof monaco === 'undefined') {
-            return;
-        }
-
-        const alreadyRegistered = monaco.languages
-            .getLanguages()
-            .some((lang) => lang.id === AvailableLanguageMonaco.Velocity);
-
-        if (alreadyRegistered) {
-            return;
-        }
-
-        monaco.languages.register({
-            id: AvailableLanguageMonaco.Velocity,
-            extensions: ['.vtl'],
-            mimetypes: ['text/x-velocity']
-        });
-        monaco.languages.setMonarchTokensProvider(
-            AvailableLanguageMonaco.Velocity,
-            dotVelocityLanguageDefinition
-        );
     }
 }

@@ -53,6 +53,12 @@ export class DotCopyButtonComponent {
      */
     tooltipPosition = input('bottom');
 
+    /**
+     * Icon family to render. Defaults to PrimeIcons for backward compatibility;
+     * modernized portlets opt in to Material Symbols Rounded via iconStyle="material-symbols-rounded".
+     */
+    iconStyle = input<'pi' | 'material-symbols-rounded'>('pi');
+
     /** Icon-only mode (no label) uses fixed dimensions for compact input-field integration. */
     $clazz = computed(() => {
         if (this.label()) {
@@ -74,6 +80,14 @@ export class DotCopyButtonComponent {
         inject(DestroyRef).onDestroy(() => clearTimeout(this.$resetTimer));
     }
 
+    /**
+     * Accessible name of an icon-only button, which has no text of its own: the tooltip text,
+     * or "Copy". A button with a label is named by the label, so none is set.
+     */
+    $ariaLabel = computed(() =>
+        this.label() ? undefined : this.originalTooltipText() || this.dotMessageService.get('Copy')
+    );
+
     $tooltipText = computed(() => {
         const state = this.$copyState();
         if (state === 'copied') return this.dotMessageService.get('Copied');
@@ -93,7 +107,12 @@ export class DotCopyButtonComponent {
 
         this.dotClipboardUtil
             .copy(this.copy())
-            .then(() => {
+            .then((copied) => {
+                // DotClipboardUtil reports failure by resolving false, not by rejecting.
+                if (!copied) {
+                    throw new Error('Clipboard copy was not allowed');
+                }
+
                 this.$copyState.set('copied');
                 this.tooltipRef()?.show();
                 this.$resetTimer = setTimeout(() => this.$copyState.set('idle'), 1000);

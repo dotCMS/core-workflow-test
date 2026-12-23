@@ -24,6 +24,8 @@ import com.dotmarketing.cms.urlmap.UrlMapContextBuilder;
 import com.dotmarketing.exception.DotDataException;
 import com.dotmarketing.exception.DotRuntimeException;
 import com.dotmarketing.exception.DotSecurityException;
+import com.dotmarketing.factories.MultiTreeAPI;
+import com.dotmarketing.factories.PageTreeReadFilter;
 import com.dotmarketing.filters.Constants;
 import com.dotmarketing.portlets.contentlet.model.Contentlet;
 import com.dotmarketing.portlets.contentlet.model.ContentletVersionInfo;
@@ -43,17 +45,17 @@ import com.dotmarketing.portlets.rules.model.Rule.FireOn;
 import com.dotmarketing.util.Logger;
 import com.dotmarketing.util.PageMode;
 import com.dotmarketing.util.UUIDUtil;
+import com.dotmarketing.util.UtilMethods;
 import com.dotmarketing.util.WebKeys;
 import com.liferay.portal.model.User;
 import com.liferay.util.StringPool;
 import io.vavr.control.Try;
-import org.apache.commons.lang3.StringUtils;
 
 import javax.servlet.http.HttpServletRequest;
 import javax.servlet.http.HttpServletResponse;
 import java.util.Optional;
+import java.util.regex.Matcher;
 import java.util.regex.Pattern;
-import java.util.Set;
 
 /**
  * Implementation class for the {@link HTMLPageAssetRenderedAPI}.
@@ -64,6 +66,16 @@ import java.util.Set;
 public class HTMLPageAssetRenderedAPIImpl implements HTMLPageAssetRenderedAPI {
 
     public static final String HTML_HEAD = "<head>";
+
+    /**
+     * Matches the opening {@code <head>} tag case-insensitively against the <b>original</b> HTML,
+     * for the same reason as {@code CLOSING_BODY_TAG_PATTERN} in
+     * {@link HTMLPageAssetRenderedBuilder} — an index taken from a lowercased copy is not valid
+     * against the source string, because some code points lowercase to more than one char
+     * (e.g. {@code İ} U+0130 -> {@code i} + U+0307). See #37072.
+     */
+    private static final Pattern OPENING_HEAD_TAG_PATTERN =
+            Pattern.compile(Pattern.quote(HTML_HEAD), Pattern.CASE_INSENSITIVE);
 
     // Matches either the full UVE script block (init function + <script src> with onload)
     // or the plain SDK script tag injected when no schemas are found.
@@ -162,11 +174,12 @@ public class HTMLPageAssetRenderedAPIImpl implements HTMLPageAssetRenderedAPI {
                 .setURLMapper(htmlPageUrl.getPageUrlMapper())
                 .setLive(htmlPageUrl.hasLive())
                 .setVanityUrl(context.getVanityUrl());
-        if (ConfigExperimentUtil.INSTANCE.isExperimentEnabled()) {
-            APILocator.getExperimentsAPI()
-                    .getRunningExperimentPerPage(htmlPageUrl.getHTMLPage().getIdentifier())
-                    .ifPresent(htmlPageAssetRenderedBuilder::setRunningExperiment);
-        }
+        // No isExperimentEnabled() guard — limited-mode experiments must also be surfaced
+        // to visitors. getRunningExperimentPerPage() naturally returns empty when no experiment
+        // is running for this page, so the short-circuit is preserved.
+        APILocator.getExperimentsAPI()
+                .getRunningExperimentPerPage(htmlPageUrl.getHTMLPage().getIdentifier())
+                .ifPresent(htmlPageAssetRenderedBuilder::setRunningExperiment);
 
         return htmlPageAssetRenderedBuilder.build(false, context.getPageMode());
     }
@@ -225,11 +238,12 @@ public class HTMLPageAssetRenderedAPIImpl implements HTMLPageAssetRenderedAPI {
                 .setLive(htmlPageUrl.hasLive())
                 .setParseJSON(context.isParseJSON())
                 .setVanityUrl(context.getVanityUrl());
-        if (ConfigExperimentUtil.INSTANCE.isExperimentEnabled()) {
-            APILocator.getExperimentsAPI()
-                    .getRunningExperimentPerPage(htmlPageUrl.getHTMLPage().getIdentifier())
-                    .ifPresent(htmlPageAssetRenderedBuilder::setRunningExperiment);
-        }
+        // No isExperimentEnabled() guard — limited-mode experiments must also be surfaced
+        // to visitors. getRunningExperimentPerPage() naturally returns empty when no experiment
+        // is running for this page, so the short-circuit is preserved.
+        APILocator.getExperimentsAPI()
+                .getRunningExperimentPerPage(htmlPageUrl.getHTMLPage().getIdentifier())
+                .ifPresent(htmlPageAssetRenderedBuilder::setRunningExperiment);
 
         return htmlPageAssetRenderedBuilder.build(true, mode);
     }
@@ -279,15 +293,30 @@ public class HTMLPageAssetRenderedAPIImpl implements HTMLPageAssetRenderedAPI {
         }
     }
 
+    /**
+     * Builds the view-as status of the page for the request. In edit and preview mode the page
+     * counts as personalized for the current persona only when the user can read some of the
+     * content placed for that persona (see {@link PageTreeReadFilter}), without front-end roles,
+     * so content the user reads only through the anonymous role does not count, as on the page
+     * personas endpoint. In the other modes the page renders only when the user can read all of
+     * its content, so it counts as personalized whenever it has rows for the persona.
+     *
+     * @param request  the current request, holding the visitor and its persona
+     * @param pageMode the mode the page is rendered in
+     * @param htmlpage the page
+     * @param user     the user the page is rendered for
+     * @return the visitor, language, device, mode, personalization and variant of the request
+     * @throws DotDataException    if the permissions of the page's content cannot be loaded
+     * @throws DotRuntimeException if the page tree cannot be loaded
+     */
     @Override
     public ViewAsPageStatus getViewAsStatus(final HttpServletRequest request,
             final PageMode pageMode, final HTMLPageAsset htmlpage, final User user)
             throws DotDataException {
         final String currentVariantId = WebAPILocator.getVariantWebAPI().currentVariantId();
-        final Set<String> pagePersonalizationSet  = APILocator.getMultiTreeAPI()
-                .getPersonalizationsForPage(htmlpage, currentVariantId);
         final IPersona persona     = this.getCurrentPersona(request);
-        final boolean personalized = this.isPersonalized(persona, pagePersonalizationSet);
+        final boolean personalized = null != persona
+                && this.isPersonalized(persona, htmlpage, pageMode, user, currentVariantId);
         final Contentlet device = APILocator.getDeviceAPI().getCurrentDevice(request, user)
                 .orElse(null);
 
@@ -306,13 +335,13 @@ public class HTMLPageAssetRenderedAPIImpl implements HTMLPageAssetRenderedAPI {
             final HttpServletRequest request,
             final HttpServletResponse response)
             throws DotSecurityException, DotDataException {
-        Logger.debug(this, "HTMLPageAssetRenderedAPIImpl_getPageHtml Getting the HTML for the context: " + context.toString());
+        Logger.debug(this, () -> "HTMLPageAssetRenderedAPIImpl_getPageHtml Getting the HTML for the context: " + context.toString());
 
         final Host host = this.hostWebAPI.getCurrentHost(request, context.getUser());
-        Logger.debug(this, "HTMLPageAssetRenderedAPIImpl_getPageHtml Host object retrieved from the request is: " + host.getIdentifier());
+        Logger.debug(this, () -> "HTMLPageAssetRenderedAPIImpl_getPageHtml Host object retrieved from the request is: " + host.getIdentifier());
         final HTMLPageUrl htmlPageUrl = getHtmlPageAsset(context, host, request);
         final HTMLPageAsset page = htmlPageUrl.getHTMLPage();
-        Logger.debug(this, "HTMLPageAssetRenderedAPIImpl_getPageHtml HTMLPageUrl: " + htmlPageUrl.toString());
+        Logger.debug(this, () -> "HTMLPageAssetRenderedAPIImpl_getPageHtml HTMLPageUrl: " + htmlPageUrl.toString());
 
         String pageHTML = new HTMLPageAssetRenderedBuilder()
                 .setHtmlPageAsset(page)
@@ -350,14 +379,17 @@ public class HTMLPageAssetRenderedAPIImpl implements HTMLPageAssetRenderedAPI {
 
     }
 
-    private String injectJSCode(final String pageHTML, final String JsCode) {
+    private String injectJSCode(final String pageHTML, final String jsCode) {
 
-        if (StringUtils.containsIgnoreCase(pageHTML, HTML_HEAD)) {
-            final int indexOf = pageHTML.toLowerCase().indexOf(HTML_HEAD);
-            return pageHTML.substring(0, indexOf + HTML_HEAD.length()) + JsCode + pageHTML.substring(indexOf + 6);
-        } else {
-            return JsCode + "\n" + pageHTML;
+        if (!UtilMethods.isSet(pageHTML)) {
+            return jsCode;
         }
+        final Matcher headMatcher = OPENING_HEAD_TAG_PATTERN.matcher(pageHTML);
+        if (headMatcher.find()) {
+            final int headTagEnd = headMatcher.end();
+            return pageHTML.substring(0, headTagEnd) + jsCode + pageHTML.substring(headTagEnd);
+        }
+        return jsCode + "\n" + pageHTML;
     }
 
     /**
@@ -391,7 +423,7 @@ public class HTMLPageAssetRenderedAPIImpl implements HTMLPageAssetRenderedAPI {
         }
 
         final HTMLPageUrl htmlPageUrl = htmlPageUrlOptional.get();
-        Logger.debug(this, "HTMLPageAssetRenderedAPIImpl_getHtmlPageAsset htmlPageUrl: " + htmlPageUrl.htmlPage.toString());
+        Logger.debug(this, () -> "HTMLPageAssetRenderedAPIImpl_getHtmlPageAsset htmlPageUrl: " + htmlPageUrl.htmlPage.toString());
         checkPagePermission(context, htmlPageUrl.htmlPage);
         Logger.debug(this, "HTMLPageAssetRenderedAPIImpl_getHtmlPageAsset User has permission to access the page");
 
@@ -422,7 +454,7 @@ public class HTMLPageAssetRenderedAPIImpl implements HTMLPageAssetRenderedAPI {
             final String message = String.format("User: %s does not have permissions %s for page %s",
                     context.getUser(),
                     PermissionLevel.READ, htmlPageAsset.getURI());
-            Logger.debug(this, "HTMLPageAssetRenderedAPIImpl_checkPagePermission " + message);
+            Logger.debug(this, () -> "HTMLPageAssetRenderedAPIImpl_checkPagePermission " + message);
             throw new DotSecurityException(message);
         }
     }
@@ -452,7 +484,7 @@ public class HTMLPageAssetRenderedAPIImpl implements HTMLPageAssetRenderedAPI {
                 this.htmlPageAssetAPI.findPage(pageUriOrInode, user, mode.respectAnonPerms) :
                 getPageByUri(mode, host, pageUriOrInode, request));
 
-        Logger.debug(this, "HTMLPageAssetRenderedAPIImpl_findPageByContext htmlPageAsset: " + (htmlPageAsset == null ? "Not Found" : htmlPageAsset.toString()));
+        Logger.debug(this, () -> "HTMLPageAssetRenderedAPIImpl_findPageByContext htmlPageAsset: " + (htmlPageAsset == null ? "Not Found" : htmlPageAsset.toString()));
         return Optional.ofNullable(htmlPageAsset == null ? null : new HTMLPageUrl(htmlPageAsset));
     }
 
@@ -511,7 +543,7 @@ public class HTMLPageAssetRenderedAPIImpl implements HTMLPageAssetRenderedAPI {
 
         final Language defaultLanguage = this.languageAPI.getDefaultLanguage();
         final Language language = this.getCurrentLanguage(request);
-        Logger.debug(this, "HTMLPageAssetRenderedAPIImpl_getPageByUri pageUri: " + pageUri + " host: " + host + " language: " + language + " mode: " + mode);
+        Logger.debug(this, () -> "HTMLPageAssetRenderedAPIImpl_getPageByUri pageUri: " + pageUri + " host: " + host + " language: " + language + " mode: " + mode);
 
         IHTMLPage htmlPage = this.htmlPageAssetAPI.getPageByPath(pageUri, host, language.getId(),
                 mode.showLive);
@@ -628,10 +660,31 @@ public class HTMLPageAssetRenderedAPIImpl implements HTMLPageAssetRenderedAPI {
         return visitor.isPresent() && visitor.get().getPersona() != null ? visitor.get().getPersona() : null;
     }
 
-    private boolean isPersonalized (final IPersona persona, final Set<String> pagePersonalizationSet) {
+    /**
+     * Tells whether the page is personalized for the persona as the user sees it in the given mode
+     * (see {@link #getViewAsStatus}).
+     *
+     * @param persona     the current persona
+     * @param page        the page
+     * @param pageMode    the mode the page is rendered in
+     * @param user        the user the page is rendered for
+     * @param variantName the current variant
+     * @return {@code true} if the page shows the persona's own content
+     * @throws DotDataException    if the permissions of the persona's content cannot be loaded
+     * @throws DotRuntimeException if the page tree cannot be loaded
+     */
+    private boolean isPersonalized(final IPersona persona, final HTMLPageAsset page, final PageMode pageMode,
+            final User user, final String variantName) throws DotDataException {
 
-        return null != persona && pagePersonalizationSet.contains
-                (Persona.DOT_PERSONA_PREFIX_SCHEME + StringPool.COLON + persona.getKeyTag());
+        final String personaTag = Persona.DOT_PERSONA_PREFIX_SCHEME + StringPool.COLON + persona.getKeyTag();
+        final MultiTreeAPI multiTreeAPI = APILocator.getMultiTreeAPI();
+        if (!PageTreeReadFilter.appliesTo(pageMode)) {
+            return multiTreeAPI.getPersonalizationsForPage(page, variantName).contains(personaTag);
+        }
+        return PageTreeReadFilter.forViewAs(user, pageMode).hasReadableContent(
+                Try.of(() -> multiTreeAPI.getPageMultiTrees(page, variantName, false))
+                        .getOrElseThrow(e -> new DotRuntimeException(e)),
+                personaTag, variantName);
     }
 
     @Override

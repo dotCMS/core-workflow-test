@@ -1,3 +1,5 @@
+import { FormGroup } from '@angular/forms';
+
 import {
     DotCMSContentlet,
     DotCMSContentType,
@@ -5,6 +7,7 @@ import {
     DotCMSContentTypeFieldVariable,
     DotCMSContentTypeLayoutRow,
     DotCMSContentTypeLayoutTab,
+    DotCMSFieldTypes,
     DotLanguage,
     UI_STORAGE_KEY
 } from '@dotcms/dotcms-models';
@@ -15,147 +18,17 @@ import {
     CALENDAR_FIELD_TYPES,
     DEFAULT_CUSTOM_FIELD_CONFIG,
     FLATTENED_FIELD_TYPES,
-    TAB_FIELD_CLAZZ,
-    UNCASTED_FIELD_TYPES
+    TAB_FIELD_CLAZZ
 } from '../models/dot-edit-content-field.constant';
-import {
-    DotEditContentFieldSingleSelectableDataType,
-    FIELD_TYPES
-} from '../models/dot-edit-content-field.enum';
-import { DotEditContentFieldSingleSelectableDataTypes } from '../models/dot-edit-content-field.type';
 import { NON_FORM_CONTROL_FIELD_TYPES } from '../models/dot-edit-content-form.enum';
 import { Tab } from '../models/dot-edit-content-form.interface';
-import { UIState } from '../models/dot-edit-content.model';
+import { RememberedTab, UIState } from '../models/dot-edit-content.model';
 
-// This function is used to cast the value to a correct type for the Angular Form if the field is a single selectable field
-export const castSingleSelectableValue = (
-    value: unknown,
-    type: string
-): DotEditContentFieldSingleSelectableDataTypes | null => {
-    // Early return for null/undefined/empty values
-    if (value === null || value === undefined || value === '') {
-        return null;
-    }
-
-    switch (type) {
-        case DotEditContentFieldSingleSelectableDataType.BOOL: {
-            // For boolean type, handle both boolean and string values
-            return typeof value === 'boolean'
-                ? value
-                : String(value).toLowerCase().trim() === 'true';
-        }
-
-        case DotEditContentFieldSingleSelectableDataType.INTEGER:
-
-        // fallthrough
-        case DotEditContentFieldSingleSelectableDataType.FLOAT: {
-            const num = Number(value);
-
-            return isNaN(num) ? null : num;
-        }
-
-        default: {
-            return String(value);
-        }
-    }
-};
-
-/**
- * Parses field options for single selectable fields (Checkbox, Radio, Select).
- *
- * The function handles the following formats:
- *
- * 1. Multi-line pipe format (standard format):
- *    ```
- *    label1|value1
- *    label2|value2
- *    ```
- *    Each line represents a separate option with label and value separated by pipe.
- *
- * 2. Special case for checkboxes:
- *    ```
- *    |true
- *    ```
- *    Creates a checkbox without label, using the value after the pipe.
- *
- * 3. Simple value format:
- *    ```
- *    value1,value2,value3
- *    ```
- *    When no pipes are present, each comma-separated value is used as both label and value.
- *
- * Note: If the input contains line breaks, it will be treated as a single option,
- * preserving the line breaks as part of the option text.
- *
- * Pipe detection is applied per option, so a single option (`label|value`),
- * multi-line options (`label|value` per line) and comma-separated options
- * (`label|value,label|value`) are all parsed correctly. Options without a pipe
- * use the whole string as both label and value.
- *
- * @param options - The string containing the options to parse
- * @param dataType - The data type of the field
- * @returns Array of parsed options with label and value
- */
-export const getSingleSelectableFieldOptions = (
-    options: string,
-    dataType: string
-): { label: string; value: DotEditContentFieldSingleSelectableDataTypes }[] => {
-    if (!options?.trim()) return [];
-
-    const LINE_BREAKS_REGEX = /\r\n|\n|\r/;
-    const hasLineBreaks = LINE_BREAKS_REGEX.test(options);
-
-    let items: string[] = [];
-
-    if (hasLineBreaks) {
-        // Multi-line format (standard dotCMS format)
-        items = options.split(LINE_BREAKS_REGEX).filter((line) => line.trim());
-    } else if (options.trim().startsWith('|')) {
-        // Special case: "|true" (checkbox without label)
-        items = [options.trim()];
-    } else {
-        // Comma-separated format
-        items = options
-            .split(',')
-            .map((v) => v.trim())
-            .filter(Boolean);
-    }
-
-    // Handle nested line breaks in single items
-    if (items.length === 1 && LINE_BREAKS_REGEX.test(items[0])) {
-        items = items[0].split(LINE_BREAKS_REGEX).filter((line) => line.trim());
-    }
-
-    return items
-        .map((item) => {
-            let label: string;
-            let value: string;
-
-            if (item.includes('|')) {
-                const parts = item.split('|');
-                // If a pipe is present, label is the first part and value the second;
-                // if there's no second part, value equals label
-                label = (parts[0] || '').trim();
-                value = parts[1]?.trim() || label;
-            } else {
-                // No pipe: label and value are the same
-                label = item.trim();
-                value = label;
-            }
-
-            if (!value) return null;
-
-            const castedValue = castSingleSelectableValue(value, dataType);
-
-            return castedValue !== null ? { label, value: castedValue } : null;
-        })
-        .filter(
-            (
-                item
-            ): item is { label: string; value: DotEditContentFieldSingleSelectableDataTypes } =>
-                item !== null
-        );
-};
+// Moved to `@dotcms/ui` so the shared field-filter chip can parse a Select/Radio/Checkbox field's
+// options without importing this library — that dependency runs the other way, in ~98 files, and
+// `@dotcms/ui` is bundled into a legacy host that must not pull `edit-content` in. Pure functions
+// with no Angular surface, re-exported here so every caller in this library is untouched.
+export { castSingleSelectableValue, getSingleSelectableFieldOptions } from '@dotcms/ui';
 
 /**
  * This function is used to cast the value to a correct type for the Angular Form
@@ -164,29 +37,6 @@ export const getSingleSelectableFieldOptions = (
  * @param field
  * @returns
  */
-export const getFinalCastedValue = (
-    value: object | string | number | undefined,
-    field: DotCMSContentTypeField
-) => {
-    if (CALENDAR_FIELD_TYPES.includes(field.fieldType as FIELD_TYPES)) {
-        return value;
-    }
-
-    if (FLATTENED_FIELD_TYPES.includes(field.fieldType as FIELD_TYPES)) {
-        return (value as string)?.split(',').map((value) => value.trim());
-    }
-
-    if (value === undefined || UNCASTED_FIELD_TYPES.includes(field.fieldType as FIELD_TYPES)) {
-        return value;
-    }
-
-    if (field.fieldType === FIELD_TYPES.JSON) {
-        return JSON.stringify(value, null, 2); // This is a workaround to avoid the Monaco Editor to show the value as a string and keep the formatting
-    }
-
-    return castSingleSelectableValue(value, field.dataType);
-};
-
 export const transformLayoutToTabs = (
     firstTabTitle: string,
     layout: DotCMSContentTypeLayoutRow[]
@@ -349,18 +199,63 @@ export const stringToJson = (value: string) => {
  */
 
 export const isFilteredType = (field: DotCMSContentTypeField): boolean => {
-    return Object.values(NON_FORM_CONTROL_FIELD_TYPES).includes(
-        field.fieldType as NON_FORM_CONTROL_FIELD_TYPES
-    );
+    return NON_FORM_CONTROL_FIELD_TYPES.includes(field.fieldType);
 };
+
+/**
+ * Determines whether a tab's layout is single-column, i.e. every row has exactly one column.
+ * Used to pick the form's max-width: single-column tabs cap at 720px, multi-column tabs cap
+ * at 1000px. An empty layout (e.g. an empty tab) is treated as multi-column since `every`
+ * would otherwise be vacuously true and there's nothing to render anyway.
+ *
+ * @param {Tab['layout']} layout - The layout rows of a tab.
+ * @returns {boolean} True when every row has exactly one column.
+ */
+export const isSingleColumnLayout = (layout: Tab['layout']): boolean =>
+    layout.length > 0 && layout.every((row) => row.columns.length === 1);
+
+/**
+ * Counts the errors the author can see on each tab.
+ *
+ * Every validation rule a field breaks counts once, so a field that is both too short and not a
+ * number adds 2. A control that is invalid without errors of its own (a group whose children
+ * fail) adds 1. Fields hidden by a custom field script (`hiddenFields`) and fields without a
+ * control (filtered types) are skipped, and a disabled control is never invalid. Used after a
+ * failed save to put a count badge on the tabs and to pick the one to open.
+ *
+ * @param tabs The form tabs, in display order.
+ * @param form The edit content form.
+ * @param hiddenFields Field variables hidden by a custom field script.
+ * @returns The error count of every tab that has errors, keyed by tab index in ascending order.
+ */
+export const getTabErrorCounts = (
+    tabs: Tab[],
+    form: FormGroup,
+    hiddenFields: Record<string, boolean>
+): Map<number, number> =>
+    tabs.reduce((counts, tab, index) => {
+        const count = tab.layout
+            .flatMap((row) => row.columns)
+            .flatMap((column) => column.fields)
+            .reduce((sum, { variable }) => {
+                const control = form.get(variable);
+                if (hiddenFields[variable] || !control?.invalid) {
+                    return sum;
+                }
+
+                return sum + Math.max(Object.keys(control.errors ?? {}).length, 1);
+            }, 0);
+
+        return count ? counts.set(index, count) : counts;
+    }, new Map<number, number>());
 
 /**
  * Transforms the form data by filtering out specific field types and organizing the content into tabs.
  *
- * @param formData - The original form data to be transformed.
+ * @param contentType - The content type whose layout is turned into tabs; `null` (not loaded yet) gives no tabs.
  * @returns The transformed form data with filtered fields and organized tabs.
  */
-export const transformFormDataFn = (contentType: DotCMSContentType): Tab[] => {
+export const transformFormDataFn = (contentType: DotCMSContentType | null): Tab[] => {
     if (!contentType) {
         return [];
     }
@@ -369,7 +264,9 @@ export const transformFormDataFn = (contentType: DotCMSContentType): Tab[] => {
 
     const renderedMap = new Map<string, string>();
     contentType.fields.forEach((field) => {
-        if (field.rendered) {
+        // `rendered` belongs to the Custom field arm alone — it is the server-rendered markup a
+        // custom field ships with. `in` narrows to it without a cast.
+        if ('rendered' in field && field.rendered) {
             renderedMap.set(field.id, field.rendered);
         }
     });
@@ -461,12 +358,39 @@ export const generatePageEditUrl = (contentlet: DotCMSContentlet): string => {
 };
 
 /**
- * Gets the UI state from sessionStorage or returns the initial state if not found
+ * Whether a value read from sessionStorage is a well-formed {@link RememberedTab}.
+ *
+ * @param value The stored `lastTab`, whatever it holds.
+ * @returns True when it has an identifier, a title and a non-negative whole index.
+ */
+const isRememberedTab = (value: unknown): value is RememberedTab => {
+    if (!value || typeof value !== 'object') {
+        return false;
+    }
+
+    const { identifier, title, index } = value as Partial<Record<keyof RememberedTab, unknown>>;
+
+    return (
+        typeof identifier === 'string' &&
+        identifier.length > 0 &&
+        typeof title === 'string' &&
+        Number.isInteger(index) &&
+        (index as number) >= 0
+    );
+};
+
+/**
+ * Gets the UI state from sessionStorage, or the initial state when nothing usable is stored.
+ *
+ * Data saved before #38858 still carries one `activeTab` shared by every contentlet: it is
+ * dropped, so no contentlet reopens on another one's tab. A malformed `lastTab` is forgotten.
+ *
+ * @returns The stored UI state merged over the defaults.
  */
 export const getStoredUIState = (): UIState => {
     const defaults: UIState = {
         view: 'form',
-        activeTab: 0,
+        lastTab: null,
         isSidebarOpen: true,
         activeSidebarTab: 0,
         isBetaMessageVisible: true,
@@ -476,7 +400,15 @@ export const getStoredUIState = (): UIState => {
     try {
         const storedState = sessionStorage.getItem(UI_STORAGE_KEY);
         if (storedState) {
-            return { ...defaults, ...JSON.parse(storedState) };
+            const stored: Partial<UIState> & { activeTab?: unknown } = JSON.parse(storedState);
+            // Saved before #38858: one tab for every contentlet. Never reopen on it.
+            delete stored.activeTab;
+
+            return {
+                ...defaults,
+                ...stored,
+                lastTab: isRememberedTab(stored.lastTab) ? stored.lastTab : null
+            };
         }
     } catch (e) {
         console.warn('Error reading UI state from sessionStorage:', e);
@@ -509,7 +441,7 @@ export const prepareContentletForCopy = (
     fields?: DotCMSContentTypeField[]
 ): DotCMSContentlet => {
     const clearedBinaryFields = (fields ?? [])
-        .filter((f) => f.fieldType === FIELD_TYPES.BINARY)
+        .filter((f) => f.fieldType === DotCMSFieldTypes.BINARY)
         .reduce((acc, f) => ({ ...acc, [f.variable]: null }), {});
 
     return {
@@ -601,9 +533,7 @@ export const isFlattenedField = (
     fieldValue: unknown,
     field: DotCMSContentTypeField
 ): fieldValue is string[] => {
-    return (
-        Array.isArray(fieldValue) && FLATTENED_FIELD_TYPES.includes(field.fieldType as FIELD_TYPES)
-    );
+    return Array.isArray(fieldValue) && FLATTENED_FIELD_TYPES.includes(field.fieldType);
 };
 
 /**
@@ -614,7 +544,7 @@ export const isFlattenedField = (
  * @returns True if the field is a calendar field
  */
 export const isCalendarField = (field: DotCMSContentTypeField): boolean => {
-    return CALENDAR_FIELD_TYPES.includes(field.fieldType as FIELD_TYPES);
+    return CALENDAR_FIELD_TYPES.includes(field.fieldType);
 };
 
 /**
@@ -714,7 +644,7 @@ export const processFieldValue = (
     }
 
     // Handle category fields: join inode array into comma-separated string for the API
-    if (field.fieldType === FIELD_TYPES.CATEGORY && Array.isArray(fieldValue)) {
+    if (field.fieldType === DotCMSFieldTypes.CATEGORY && Array.isArray(fieldValue)) {
         return fieldValue.join(',');
     }
 
@@ -729,7 +659,7 @@ export const processFieldValue = (
     // expects a JSON string — sending an object causes it to be stored as
     // Map.toString(), corrupting the field on save.
     if (
-        field.fieldType === FIELD_TYPES.BLOCK_EDITOR &&
+        field.fieldType === DotCMSFieldTypes.BLOCK_EDITOR &&
         fieldValue &&
         typeof fieldValue === 'object'
     ) {
@@ -739,3 +669,15 @@ export const processFieldValue = (
     // For all other fields, return as-is
     return fieldValue as string | number | null | undefined;
 };
+
+/**
+ * Whether the sidebar is open for the current item: the override set for that item when there is
+ * one, otherwise the user's saved preference (#38655).
+ *
+ * @param override The per-item override, or `null` when there is none.
+ * @param saved The saved preference (`uiState.isSidebarOpen`).
+ * @returns True when the sidebar is open.
+ */
+export function resolveSidebarOpen(override: boolean | null, saved: boolean): boolean {
+    return override ?? saved;
+}

@@ -12,7 +12,6 @@ import { forkJoin, of, pipe } from 'rxjs';
 
 import { HttpErrorResponse } from '@angular/common/http';
 import { computed, effect, inject, untracked } from '@angular/core';
-import { Router } from '@angular/router';
 
 import { MessageService, SelectItem } from 'primeng/api';
 
@@ -30,8 +29,81 @@ import {
 import { ComponentStatus, DotCMSWorkflow, DotContentletDepths } from '@dotcms/dotcms-models';
 
 import { DotEditContentService } from '../../../services/dot-edit-content.service';
-import { parseCurrentActions } from '../../../utils/workflows.utils';
+import { EDIT_CONTENT_HOST } from '../../../services/host/edit-content-host.model';
+import { contentHeading } from '../../../utils/content-heading.util';
+import { saveStoreUIState, transformFormDataFn } from '../../../utils/functions.util';
+import {
+    getContentletStateFromStatus,
+    parseCurrentActions,
+    rememberWorkflowScheme
+} from '../../../utils/workflows.utils';
 import { EditContentState } from '../../edit-content.store';
+import { rememberTab } from '../ui/remembered-tab';
+
+/**
+ * Status of a request that never got an answer: blocked, offline, aborted or timed out. It says
+ * nothing about whether the server applied the action: the connection may have dropped after the
+ * server committed it.
+ */
+const NO_RESPONSE_STATUS = 0;
+
+/** The services that tell the author how a workflow action went. */
+interface WorkflowMessageServices {
+    messageService: MessageService;
+    dotHttpErrorManagerService: DotHttpErrorManagerService;
+    dotMessageService: DotMessageService;
+}
+
+/**
+ * Tells the author a workflow action failed. Drops the "processing" spinner toast and hands the
+ * error to {@link DotHttpErrorManagerService}, which shows the server's answer. A request with no
+ * answer gets nothing from the manager, so this says the outcome is unknown and asks the author
+ * to reload or check the content before trying again (#38858 QA-4.2). It can't say the changes
+ * were not applied: the server may have applied the action before the connection dropped, and a
+ * retry would then apply it twice (a second copy, for example).
+ *
+ * @param error The failed request.
+ * @param services The services that show the messages.
+ */
+function showFailedAction(
+    error: HttpErrorResponse,
+    { messageService, dotHttpErrorManagerService, dotMessageService }: WorkflowMessageServices
+): void {
+    messageService.clear();
+    dotHttpErrorManagerService.handle(error);
+
+    if (error.status === NO_RESPONSE_STATUS) {
+        messageService.add({
+            severity: 'error',
+            // Stays until dismissed or the next action, like the error dialog for a server answer.
+            sticky: true,
+            summary: dotMessageService.get('edit.content.error.workflow.unreachable.title'),
+            detail: dotMessageService.get('edit.content.error.workflow.unreachable.message')
+        });
+    }
+}
+
+/**
+ * Tells the author the workflow action was applied but the editor couldn't load the result (the
+ * refetch after it failed), so they should reload to see it. Not a failure of the action: the
+ * action call answered, so the server applied it, and reporting a failure would invite a retry.
+ * The error isn't handed to {@link DotHttpErrorManagerService}, whose dialog would read as one.
+ *
+ * @param services The services that show the message.
+ */
+function showRefreshFailure({
+    messageService,
+    dotMessageService
+}: Pick<WorkflowMessageServices, 'messageService' | 'dotMessageService'>): void {
+    messageService.clear();
+    messageService.add({
+        severity: 'warn',
+        // Stays until dismissed or the next action: the author has to act on it.
+        sticky: true,
+        summary: dotMessageService.get('edit.content.error.workflow.refresh.title'),
+        detail: dotMessageService.get('edit.content.error.workflow.refresh.message')
+    });
+}
 
 /**
  * Signal store feature that manages the workflow component state in the edit content sidebar
@@ -43,13 +115,6 @@ export function withWorkflow() {
     return signalStoreFeature(
         { state: type<EditContentState>() },
         withComputed((store) => ({
-            /**
-             * Computed property that determines if the workflow component is in a loading state
-             *
-             * @returns {boolean} True if the workflow component is in a loading state, false otherwise
-             */
-            isLoadingWorkflow: computed(() => store.workflow().status === ComponentStatus.LOADING),
-
             /**
              * Computed property that determines if the allowed workflow actions are being
              * re-fetched (e.g. after a lock/unlock toggle), so the UI can disable them while
@@ -90,18 +155,6 @@ export function withWorkflow() {
             resetActionState: computed(() => !store.currentStep()),
 
             /**
-             * Computed property that determines if the workflow selection warning should be shown.
-             * Shows warning when content is new AND no workflow scheme has been selected yet.
-             *
-             * @returns {boolean} True if warning should be shown, false otherwise
-             */
-            showSelectWorkflowWarning: computed(() => {
-                const currentSchemeId = store.currentSchemeId();
-
-                return !currentSchemeId;
-            }),
-
-            /**
              * Gets the first workflow action that has reset capability and is shown on EDITING.
              *
              * @returns {DotCMSWorkflowAction | undefined} First workflow action with reset capability shown on EDITING
@@ -131,14 +184,14 @@ export function withWorkflow() {
             }),
 
             /**
-             * Computed property that transforms the workflow schemes into dropdown options
+             * Computed property that transforms the workflow schemes into dropdown options,
+             * sorted by name like the assign multiselect (#38648).
              * @returns Array of options with value (scheme id) and label (scheme name)
              */
-            workflowSchemeOptions: computed<SelectItem[]>(() =>
-                Object.entries(store.schemes()).map(([id, data]) => ({
-                    value: id,
-                    label: data.scheme.name
-                }))
+            workflowSelectOptions: computed<SelectItem[]>(() =>
+                Object.entries(store.schemes())
+                    .map(([id, data]) => ({ value: id, label: data.scheme.name }))
+                    .sort((a, b) => a.label.localeCompare(b.label))
             ),
 
             /**
@@ -173,17 +226,25 @@ export function withWorkflow() {
                 messageService = inject(MessageService),
                 dotMessageService = inject(DotMessageService),
                 dotWorkflowService = inject(DotWorkflowService),
-                router = inject(Router)
+                host = inject(EDIT_CONTENT_HOST)
             ) => ({
                 /**
                  * Sets the selected workflow scheme ID and updates related state in the store.
                  * For new content, it sets the current scheme ID, parses and sets the workflow actions,
                  * and sets the first step of the selected scheme.
                  * For existing content, it only updates the current scheme ID and first step.
+                 * The pick is remembered for the content type in this browser, so the editor
+                 * pre-selects it next time (#38648).
                  *
                  * @param {string} currentSchemeId - The ID of the workflow scheme to be selected
                  */
                 setSelectedWorkflow: (currentSchemeId: string) => {
+                    const contentTypeId = store.contentType()?.id;
+
+                    if (contentTypeId) {
+                        rememberWorkflowScheme(contentTypeId, currentSchemeId);
+                    }
+
                     const schemes = store.schemes();
                     const currentScheme = schemes[currentSchemeId];
                     const actions = currentScheme.actions;
@@ -209,10 +270,15 @@ export function withWorkflow() {
                  *
                  * This method triggers a sequence of events to fire a workflow action
                  * and handles the response or error. If the action is successful,
-                 * it updates the store with the new contentlet and actions. In route mode,
-                 * it also navigates to the content view with the updated contentlet.
-                 * In dialog mode, it only updates the store without navigation.
-                 * In case of an error, it updates the state with an error message.
+                 * it updates the store with the new contentlet and actions and asks the
+                 * host to navigate to the saved content (the host decides how: router
+                 * navigation full-screen, in-place/no-op in a dialog). Before that, the tab
+                 * shown is remembered under the saved contentlet's identifier, so new content
+                 * saved from a later tab reopens on it (#38858).
+                 * In case of an error, it sets the state back to LOADED with an error message
+                 * (which makes the form editable again) and clears the "processing" toast.
+                 * Every action fires in the experiment variant the editor was opened on, when
+                 * there is one (#38303).
                  *
                  * @param options The options required to fire the workflow action.
                  */
@@ -234,11 +300,74 @@ export function withWorkflow() {
                                 )
                             });
                         }),
-                        switchMap((options) => {
+                        switchMap((actionOptions) => {
                             const currentContentlet = store.contentlet();
+                            const variantName = store.variantName();
+                            // No key at all for the default variant, so nothing is sent for it.
+                            const options = variantName
+                                ? { ...actionOptions, variantName }
+                                : actionOptions;
+
+                            // Delete/Destroy remove the content, so the post-action refetch
+                            // below would 404. Leave the editor instead of reloading it.
+                            const firedAction = Object.values(store.currentContentActions())
+                                .flat()
+                                .find((action) => action.id === options.actionId);
+                            const deletesContent =
+                                !!firedAction?.hasDeleteActionlet ||
+                                !!firedAction?.hasDestroyActionlet;
+
+                            if (deletesContent && currentContentlet) {
+                                return workflowActionsFireService.fireTo(options).pipe(
+                                    tapResponse({
+                                        next: () => {
+                                            // Set before leaving so the unsaved-changes guard
+                                            // lets the navigation through.
+                                            patchState(store, {
+                                                state: ComponentStatus.LOADED,
+                                                error: null,
+                                                workflowActionSuccess: currentContentlet
+                                            });
+
+                                            messageService.clear();
+                                            messageService.add({
+                                                severity: 'success',
+                                                summary: dotMessageService.get(
+                                                    'edit.content.success.workflow.title'
+                                                ),
+                                                detail: dotMessageService.get(
+                                                    'edit.content.success.workflow.message'
+                                                )
+                                            });
+
+                                            host.leaveDeletedContent(currentContentlet.contentType);
+                                        },
+                                        error: (error: HttpErrorResponse) => {
+                                            // LOADED makes the form editable again
+                                            // (isFormEditable); the content is unchanged, so
+                                            // the author's edits stay in the form.
+                                            patchState(store, {
+                                                state: ComponentStatus.LOADED,
+                                                error: 'Error firing workflow action'
+                                            });
+                                            showFailedAction(error, {
+                                                messageService,
+                                                dotHttpErrorManagerService,
+                                                dotMessageService
+                                            });
+                                        }
+                                    })
+                                );
+                            }
+
+                            // Set once the action call has answered, before the refetch: an
+                            // error after that point is the refetch's, not the action's.
+                            let actionApplied = false;
 
                             return workflowActionsFireService.fireTo(options).pipe(
                                 switchMap((updatedContentlet) => {
+                                    actionApplied = true;
+
                                     // Use current contentlet if response is empty (reset action)
                                     // otherwise use the updated contentlet from response
                                     const contentlet =
@@ -300,6 +429,11 @@ export function withWorkflow() {
                                                 contentlet,
                                                 currentContentActions: parsedCurrentActions,
                                                 currentSchemeId: store.currentSchemeId(),
+                                                // The saved content, as loading it would read it: a
+                                                // host that does not reload (the dialog) must not
+                                                // keep treating it as new, a copy or reset (#38648).
+                                                initialContentletState:
+                                                    getContentletStateFromStatus(workflowStatus),
                                                 state: ComponentStatus.LOADED,
                                                 currentStep: step,
                                                 error: null,
@@ -307,17 +441,40 @@ export function withWorkflow() {
                                             });
                                         }
 
-                                        // Only navigate if NOT in dialog mode and the inode has changed
-                                        const isDialogMode = store.isDialogMode();
-                                        if (
-                                            !isDialogMode &&
-                                            contentlet.inode !== currentContentlet?.inode
-                                        ) {
-                                            router.navigate(['/content', contentlet.inode], {
-                                                replaceUrl: true,
-                                                queryParamsHandling: 'preserve'
-                                            });
+                                        // Remember the tab shown under the saved contentlet, as
+                                        // closing it would. The full-screen host's first save of
+                                        // new content navigates to a new store, which reads the
+                                        // remembered tab from sessionStorage when it starts, so
+                                        // it is saved now rather than by the UI feature's effect,
+                                        // which runs later (#38858).
+                                        const lastTab = rememberTab(
+                                            transformFormDataFn(store.contentType()),
+                                            contentlet.identifier,
+                                            store.activeTab()
+                                        );
+
+                                        if (lastTab) {
+                                            const uiState = { ...store.uiState(), lastTab };
+                                            patchState(store, { uiState });
+                                            saveStoreUIState(uiState);
                                         }
+
+                                        // Navigate to the saved content. The host decides how:
+                                        // the full-screen host reconciles the related-content
+                                        // trail and navigates when the inode changed; the dialog
+                                        // host does not navigate — it repoints its in-memory
+                                        // trail's last crumb to the new inode (and registers the
+                                        // new title).
+                                        host.goToSavedContent(
+                                            {
+                                                inode: contentlet.inode,
+                                                title: contentHeading(
+                                                    contentlet,
+                                                    store.contentType()?.name ?? ''
+                                                )
+                                            },
+                                            currentContentlet?.inode
+                                        );
 
                                         messageService.clear();
                                         messageService.add({
@@ -331,11 +488,32 @@ export function withWorkflow() {
                                         });
                                     },
                                     error: (error: HttpErrorResponse) => {
+                                        // LOADED makes the form editable again (isFormEditable)
+                                        // and the author's edits stay in the form either way.
+                                        if (!actionApplied) {
+                                            // The content is unchanged.
+                                            patchState(store, {
+                                                state: ComponentStatus.LOADED,
+                                                error: 'Error firing workflow action'
+                                            });
+                                            showFailedAction(error, {
+                                                messageService,
+                                                dotHttpErrorManagerService,
+                                                dotMessageService
+                                            });
+
+                                            return;
+                                        }
+
+                                        // The action was applied but the refetch failed, so the
+                                        // form still shows the version before it. Nothing marks
+                                        // it saved: the author is told to reload, which shows
+                                        // the saved version.
                                         patchState(store, {
                                             state: ComponentStatus.LOADED,
-                                            error: 'Error firing workflow action'
+                                            error: 'Error reloading the content after a workflow action'
                                         });
-                                        dotHttpErrorManagerService.handle(error);
+                                        showRefreshFailure({ messageService, dotMessageService });
                                     }
                                 })
                             );

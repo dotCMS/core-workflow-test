@@ -1,39 +1,26 @@
 <div class="col-span-3 row-start-1 w-full">
-    @if ($showMessage()) {
-        <p-message severity="info" data-testid="message" [pt]="{ text: { class: 'w-full' } }">
-            <div class="flex w-full items-center justify-between gap-2">
-                <div class="flex items-center gap-2">
-                    <i class="pi pi-info-circle"></i>
-                    <span data-testid="message-content">
-                        {{ 'content-drive.feature.state' | dm }}
-                        <b>{{ 'development' | dm }}</b>
-                    </span>
-                </div>
-                <div class="flex items-center gap-2">
-                    <a
-                        href="https://community.dotcms.com/t/check-out-an-early-version-of-our-content-drive/242?u=marcboutillette"
-                        target="_blank"
-                        data-testid="learn-more-link">
-                        {{ 'content-drive.feature.learn-more' | dm }}
-                    </a>
-                    <p-button
-                        [text]="true"
-                        [rounded]="true"
-                        size="small"
-                        type="button"
-                        icon="pi pi-times"
-                        data-testid="close-message"
-                        (click)="onCloseMessage()" />
-                </div>
-            </div>
-        </p-message>
-    }
+    <p-message severity="info" data-testid="message" [pt]="{ text: { class: 'w-full' } }">
+        <div class="flex w-full items-center gap-2">
+            <i class="pi pi-info-circle"></i>
+            <span data-testid="message-content">
+                {{ 'content-drive.feature.state' | dm }}
+                <b>{{ 'development' | dm }}</b>
+            </span>
+            <a
+                class="ml-auto"
+                href="https://community.dotcms.com/t/check-out-an-early-version-of-our-content-drive/242?u=marcboutillette"
+                target="_blank"
+                data-testid="learn-more-link">
+                {{ 'content-drive.feature.learn-more' | dm }}
+            </a>
+        </div>
+    </p-message>
 </div>
 
-<dot-content-drive-toolbar (upload)="onUpload()" data-testid="toolbar" />
+<dot-content-drive-toolbar (upload)="onUpload($event)" data-testid="toolbar" />
 
 <div
-    class="col-start-1 row-span-2 row-start-2 flex flex-col items-center justify-center overflow-hidden border-r border-gray-300 font-semibold transition-all duration-300 ease-in-out"
+    class="col-start-1 row-span-3 row-start-2 flex flex-col items-center justify-center overflow-hidden border-r border-gray-300 font-semibold transition-all duration-300 ease-in-out"
     [class]="$treeExpanded() ? 'w-66' : 'w-0'"
     data-testid="tree-selector">
     <dot-content-drive-sidebar
@@ -42,15 +29,97 @@
         (moveItems)="onMoveItems($event)" />
 </div>
 
-<dot-content-drive-dropzone
+<!-- Only all site content gets a bar: the other two scopes answer the question it asks simply by
+     being chosen.
+
+     Always mounted, opening and closing by height, exactly as the tree column beside it does. An
+     `@if` with `animate.enter` was tried first and did nothing visible — the element is created and
+     destroyed, so there is no before-state to move from. Keeping it in the DOM and transitioning a
+     property is what the sidebar does, and it is why the sidebar's animation works. -->
+<div
+    class="col-start-2 row-start-3 grid transition-all duration-300 ease-in-out"
+    [class]="
+        $allSiteContentSelected() ? 'grid-rows-[1fr] opacity-100' : 'grid-rows-[0fr] opacity-0'
+    "
+    [attr.inert]="$allSiteContentSelected() ? null : ''"
+    [attr.aria-hidden]="$allSiteContentSelected() ? null : 'true'"
+    data-testid="scope-bar-slot">
+    <!-- A grid row from `0fr` to `1fr` rather than a max-height: max-height has to be given a
+         ceiling, and the visible motion then finishes as soon as the real height is reached, part
+         way through the duration. A fractional row resolves to exactly the content's height, so the
+         movement lasts as long as it says it does and no number has to be guessed.
+
+         `overflow-hidden` belongs on this inner element: it is the one being squeezed.
+
+         Closed means zero-height and transparent, which hides the bar from the eye but not from
+         the keyboard: without `inert` its toggle stays tabbable, and stays in the accessibility
+         tree, in every scope that does not show the bar. `inert` removes it from both; the
+         `aria-hidden` beside it covers anything that does not honour `inert` yet. -->
+    <div class="overflow-hidden">
+        <dot-content-drive-scope-bar data-testid="scope-bar-host" />
+    </div>
+</div>
+
+<dot-upload-dropzone
     data-testid="dropzone"
+    [disabled]="!$canAddChildren()"
+    [disabledMessage]="'content-drive.add-new.no-add-children' | dm"
+    [targetFolder]="$selectedFolder()"
     (uploadFiles)="onRequestUpload($event)"
-    class="col-start-2 row-start-3 overflow-auto">
+    (dragEnter)="onDropzoneDragEnter()"
+    class="col-start-2 row-start-4 overflow-auto">
+    <!-- A search that failed to run must not read as a search that found nothing: the second tells
+         the user their content does not exist, and that is what sent a customer looking for a
+         document that was there all along (issue #37532). The message sits above the listing rather
+         than replacing it, so it explains the empty grid instead of hiding it. -->
+    @if ($searchFailed()) {
+        <!-- Spaced like the scope bar beside it (dot-content-drive-scope-bar): full width, with its
+             px-4 py-2 padding (1rem by 0.5rem) and square corners, so the two bars line up. The
+             message keeps its own font and colours; only the spacing is shared. Set as design
+             tokens, not classes: Lara's small message pads its content 0.5rem by 0.625rem, and a
+             utility class does not win over the theme. -->
+        <p-message
+            [dt]="{ root: { borderRadius: '0' }, content: { sm: { padding: '0.5rem 1rem' } } }"
+            [pt]="{ text: { class: 'w-full' } }"
+            severity="error"
+            size="small"
+            data-testid="search-error-state"
+            role="alert"
+            class="block">
+            <div class="flex w-full items-center justify-between gap-4">
+                <span>{{ 'content-drive.search.error.message' | dm }}</span>
+                <p-button
+                    [label]="'content-drive.search.error.retry' | dm"
+                    [link]="true"
+                    size="small"
+                    styleClass="shrink-0"
+                    data-testid="search-error-retry"
+                    (onClick)="onRetrySearch()" />
+            </div>
+        </p-message>
+    }
+
+    <!-- `dataKey="inode"`: the language filter is multi-select, so one identifier can occupy
+         several rows here. On the component's `identifier` default, ticking one language version
+         ticked them all. The search service already backfills folder inodes for exactly this.
+
+         `layout` switches between the table and the grid of cards (#37930). It is one listing, so
+         the selection, the page, the focus and the paging lock carry across a switch; the card is
+         the Drive's, handed over as the `#card` template. `rows`, `sortField` and `sortOrder`
+         come from the store because a switch back rebuilds the table, which must show them. -->
     <dot-folder-list-view
+        [layout]="$isGridView() ? 'grid' : 'table'"
         [items]="$items()"
+        [selection]="$selectedItems()"
         [loading]="$loading()"
+        dataKey="inode"
+        [busyRows]="$busyRows()"
         [totalItems]="$totalItems()"
+        [extraColumns]="$extraColumns()"
         [offset]="$offset()"
+        [rows]="$rows()"
+        [sortField]="$sort().field"
+        [sortOrder]="$sortOrder()"
         (paginate)="onPaginate($event)"
         (sort)="onSort($event)"
         (selectionChange)="onSelectItems($event)"
@@ -60,34 +129,55 @@
         (dragEnd)="onDragEnd()"
         (drop)="onTableDrop($event)"
         (scroll)="onTableScroll()"
-        #listView />
-</dot-content-drive-dropzone>
+        #listView>
+        <ng-template
+            #card
+            let-item
+            let-id="id"
+            let-selected="selected"
+            let-busy="busy"
+            let-dragOver="dragOver"
+            let-readOnly="readOnly"
+            let-languagesMap="languagesMap"
+            let-toggle="toggle"
+            let-open="open"
+            let-menu="menu">
+            <dot-content-drive-grid-card
+                [item]="item"
+                [cardId]="id"
+                [selected]="selected"
+                [busy]="busy"
+                [dragOver]="dragOver"
+                [readOnly]="readOnly"
+                [languagesMap]="languagesMap"
+                (toggleSelect)="toggle($event)"
+                (open)="open($event)"
+                (menu)="menu($event)" />
+        </ng-template>
+    </dot-folder-list-view>
+</dot-upload-dropzone>
 <dot-folder-list-context-menu />
 
-<p-toast position="top-center" data-testId="content-drive-toast">
-    <ng-template let-message pTemplate="message">
-        <span
-            class="p-toast-message-icon"
-            [attr.aria-hidden]="true"
-            [attr.data-pc-section]="'icon'">
-            <dot-severity-icon [severity]="message.severity" />
-        </span>
-        <div class="p-toast-message-text">
-            <span class="p-toast-summary" innerHtml="{{ message.summary }}"></span>
-            <span class="p-toast-detail" innerHtml="{{ message.detail }}"></span>
-        </div>
-    </ng-template>
-</p-toast>
+<dot-toast position="top-center" />
+
+<!-- The run in flight, which the toolbar used to draw at the end of its filter row. Beside the
+     outlet above rather than at the top of the template: this shell is a grid, and a component
+     placed first takes the first cell and shifts every panel along.
+
+     In the listing's own cell, over it, and contained there, so it centres on the listing and its
+     paginator rather than on the window, which the tree column and the menu push off centre. -->
+<dot-status-toast position="bottom-center" contained class="col-start-2 row-start-4" />
 
 @if ($contextMenuData()?.showAddToBundle) {
     <dot-add-to-bundle
         (cancel)="cancelAddToBundle()"
+        (added)="onBundleAdded()"
         [assetIdentifier]="$contextMenuData().contentlet.identifier" />
 }
 
 <!-- Just placeholders for now. Let's leave it here so we can maintain the layout. But we are not going to use for this version. -->
 <div
-    class="col-start-3 row-span-2 row-start-2 flex w-0 flex-col items-center justify-center font-semibold"></div>
+    class="col-start-3 row-span-3 row-start-2 flex w-0 flex-col items-center justify-center font-semibold"></div>
 <p-dialog
     [visible]="$dialogVisible()"
     [header]="$activeDialog()?.header"
@@ -98,9 +188,55 @@
     [closeOnEscape]="true"
     appendTo="body"
     data-testId="dialog"
-    [pt]="{ content: { class: $dialogContentClass() } }"
+    [styleClass]="$dialogRootClass()"
+    [contentStyle]="$dialogContentStyle()"
+    [pt]="{
+        content: { class: $dialogContentClass() },
+        header: { class: $dialogHeaderClass() }
+    }"
     (visibleChange)="onVisibleChange($event)"
     (onHide)="onDialogHidden()">
+    <!--
+        A single header template, switched by dialog type. PrimeNG finds `#header` with a
+        `descendants: false` ContentChild query, so it has to be a direct child of `p-dialog` and
+        cannot live inside the @switch below. Providing it also suppresses PrimeNG's own title span,
+        which is why the default branch renders the title itself.
+    -->
+    <ng-template #header>
+        @switch ($activeDialog()?.type) {
+            @case (DIALOG_TYPE.ACTION_CENTER) {
+                <!-- Title and count both come from computeds that prefer the drilled-into screen's
+                     values, so selecting an action retitles this one header instead of the body
+                     rendering a second one. -->
+                <div class="flex flex-col gap-1">
+                    <span class="p-dialog-title" data-testId="dialog-header">
+                        {{ $actionCenterHeader() }}
+                    </span>
+                    <span
+                        class="text-sm font-medium text-surface-500"
+                        data-testId="dialog-subheader">
+                        {{
+                            'content-drive.action-center.items-selected'
+                                | dm: [$actionCenterCount().toString()]
+                        }}
+                    </span>
+                </div>
+            }
+            @case (DIALOG_TYPE.IMPORT) {
+                <span class="p-dialog-title" data-testId="dialog-header">
+                    @if ($importDialog()?.$step() === 'preview') {
+                        {{ 'content-drive.import.dialog.preview-header' | dm }}
+                    } @else {
+                        {{ 'content-drive.import.dialog.header' | dm }}
+                    }
+                </span>
+            }
+            @default {
+                <span class="p-dialog-title">{{ $activeDialog()?.header }}</span>
+            }
+        }
+    </ng-template>
+
     @switch ($activeDialog()?.type) {
         @case (DIALOG_TYPE.FOLDER) {
             <dot-content-drive-dialog-folder
@@ -114,17 +250,76 @@
                     [listType]="listType" />
             }
         }
-        @case (DIALOG_TYPE.UPLOAD_SELECTOR) {
-            @if ($uploadSelectorPayload(); as payload) {
-                <dot-content-drive-dialog-upload-selector
-                    data-testId="dialog-upload-selector"
-                    [targetFolder]="payload.targetFolder"
-                    [files]="payload.files"
-                    (selectUploadType)="onUploadTypeSelected($event)" />
-            }
+        @case (DIALOG_TYPE.ACTION_CENTER) {
+            <dot-content-drive-action-center data-testId="dialog-action-center" />
+        }
+        @case (DIALOG_TYPE.IMPORT) {
+            <dot-content-drive-dialog-import data-testId="dialog-import" />
         }
     }
 </p-dialog>
 
+<!-- The Asset/File selector is defined once here (one event binding, one handler) and rendered
+     into whichever presentation is active: a popover for the Upload button, a modal for drag-drop. -->
+<ng-template #uploadSelectorTpl>
+    @if ($uploadSelectorPayload(); as payload) {
+        @if (payload.showUploadTypes !== false) {
+            <dot-upload-type-selector
+                class="block"
+                data-testId="dialog-upload-selector"
+                [targetFolder]="payload.targetFolder"
+                [files]="payload.files"
+                [allowedBaseTypes]="payload.allowedBaseTypes"
+                hintPosition="top"
+                (selectUploadType)="onUploadTypeSelected($event)" />
+        }
+        <!-- Import CSV (#37896) only from the Upload button: dropped files always upload. It is not
+             an upload type, so a top border sets it apart from the selector above. -->
+        @if (payload.fromButton) {
+            <button
+                type="button"
+                class="flex w-full cursor-pointer items-start gap-4 border-t border-gray-200 bg-transparent px-5 py-4 text-left transition-colors hover:bg-primary/5"
+                data-testid="upload-selector-import-csv"
+                (click)="openImportDialog()">
+                <i class="material-symbols-outlined text-[1.5rem]! leading-none text-primary">
+                    table_view
+                </i>
+                <span class="flex flex-col gap-1">
+                    <span class="text-base font-semibold text-gray-800">
+                        {{ 'content-drive.import.menu' | dm }}
+                    </span>
+                    <span class="text-sm leading-snug text-gray-600">
+                        {{ 'content-drive.import.menu.description' | dm }}
+                    </span>
+                </span>
+            </button>
+        }
+    }
+</ng-template>
+
+<p-popover
+    #uploadSelectorPopover
+    data-testId="upload-selector-popover"
+    [pt]="{ content: { class: 'w-96 max-w-[92vw] p-0!' } }"
+    (onHide)="onUploadSelectorPopoverHide()">
+    <ng-container [ngTemplateOutlet]="uploadSelectorTpl" />
+</p-popover>
+
+<p-dialog
+    [visible]="$uploadModalVisible()"
+    [header]="'content-drive.dialog.upload-selector.header' | dm"
+    [modal]="true"
+    [draggable]="false"
+    [resizable]="false"
+    [closable]="true"
+    [closeOnEscape]="true"
+    appendTo="body"
+    data-testId="upload-selector-modal"
+    [style]="{ width: '26rem' }"
+    [pt]="{ content: { class: 'p-0!' } }"
+    (visibleChange)="onUploadModalVisibleChange($event)">
+    <ng-container [ngTemplateOutlet]="uploadSelectorTpl" />
+</p-dialog>
+
 <!-- Is pending to add the accept attribute. This will be come from the backend in the future. -->
-<input type="file" (change)="onFileChange($event)" #fileInput hidden />
+<input type="file" multiple (change)="onFileChange($event)" #fileInput hidden />

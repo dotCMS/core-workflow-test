@@ -1,232 +1,99 @@
-/* eslint-disable @typescript-eslint/no-explicit-any */
+import {
+    byTestId,
+    createComponentFactory,
+    mockProvider,
+    Spectator
+} from '@openng/spectator/vitest';
+import { of } from 'rxjs';
+import { beforeEach, describe, expect, it } from 'vitest';
 
-import { Observable, of as observableOf } from 'rxjs';
-
-import { Component, DebugElement } from '@angular/core';
-import { ComponentFixture, waitForAsync } from '@angular/core/testing';
-import { By } from '@angular/platform-browser';
+import { AddToBundleService, DotCurrentUserService, DotMessageService } from '@dotcms/data-access';
+import { LoggerService } from '@dotcms/dotcms-js';
+import { DotBundle } from '@dotcms/dotcms-models';
 
 import { DotAddToBundleComponent } from './dot-add-to-bundle.component';
 
-class AddToBundleServiceMock {
-    getBundles(): Observable<any> {
-        return observableOf([]);
-    }
+const BUNDLES: DotBundle[] = [
+    { id: 'b1', name: 'Release 1' },
+    { id: 'b2', name: 'Release 2' }
+];
 
-    addToBundle(): Observable<any> {
-        return observableOf([]);
-    }
-}
+describe('DotAddToBundleComponent', () => {
+    let spectator: Spectator<DotAddToBundleComponent>;
 
-@Component({
-    selector: 'dot-test-host-component',
-    template: '<dot-add-to-bundle [assetIdentifier]="addToBundleIdentifier" />'
-})
-class TestHostComponent {
-    addToBundleIdentifier: string;
-}
+    const createComponent = createComponentFactory({
+        component: DotAddToBundleComponent,
+        componentProviders: [
+            mockProvider(AddToBundleService, {
+                getBundles: () => of(BUNDLES),
+                addToBundle: () => of({ errors: 0, errorMessages: [] })
+            }),
+            mockProvider(DotCurrentUserService)
+        ],
+        providers: [
+            mockProvider(DotMessageService, { get: (key: string) => key }),
+            mockProvider(LoggerService)
+        ],
+        detectChanges: false
+    });
 
-xdescribe('DotAddToBundleComponent', () => {
-    let comp: DotAddToBundleComponent;
-    let fixture: ComponentFixture<TestHostComponent>;
-    let de: DebugElement;
-    let addToBundleServiceMock: AddToBundleServiceMock;
+    // `root`: the dialog renders its content and footer in an overlay outside the host.
+    const bundleInput = (): HTMLInputElement =>
+        spectator.query<HTMLInputElement>(byTestId('add-bundle-input'), {
+            root: true
+        }) as HTMLInputElement;
+
+    const open = async (): Promise<void> => {
+        spectator = createComponent({ props: { assetIdentifier: 'asset-1' } });
+        spectator.detectChanges();
+        await spectator.fixture.whenStable();
+        spectator.detectChanges();
+    };
 
     beforeEach(() => {
-        addToBundleServiceMock = new AddToBundleServiceMock();
-
-        // DOTTestBed omitted by circular dependency
-
-        // DOTTestBed.configureTestingModule({
-        //     declarations: [DotAddToBundleComponent, TestHostComponent],
-        //     imports: [BrowserAnimationsModule, DotFieldValidationMessageComponent],
-        //     providers: [
-        //         { provide: AddToBundleService, useValue: addToBundleServiceMock },
-        //         { provide: DotMessageService, useValue: messageServiceMock }
-        //     ]
-        // });
-
-        // fixture = DOTTestBed.createComponent(TestHostComponent);
-        de = fixture.debugElement.query(By.css('dot-add-to-bundle'));
-        comp = de.componentInstance;
-
-        jest.spyOn(addToBundleServiceMock, 'addToBundle');
-        jest.spyOn(comp, 'submitBundle');
+        sessionStorage.clear();
     });
 
-    it('should have a form', () => {
-        fixture.detectChanges();
-        const form: DebugElement = de.query(By.css('form'));
-        expect(form).not.toBeNull();
-        expect(comp.form).toEqual(form.componentInstance.form);
-    });
-
-    it('should be invalid if no bundle was selected or added', () => {
-        fixture.detectChanges();
-        expect(comp.form.valid).toEqual(false);
-    });
-
-    it('should be valid if bundle field is added', () => {
-        fixture.detectChanges();
-        comp.form.get('addBundle').setValue({ id: '12345', name: 'my bundle' });
-        expect(comp.form.valid).toEqual(true);
-    });
-
-    it('should call close() on cancel button click', () => {
-        fixture.detectChanges();
-        const cancelButton: DebugElement = fixture.debugElement.query(
-            By.css('.add-to-bundle__form-cancel')
-        );
-        expect(cancelButton).toBeDefined();
-
-        jest.spyOn(comp, 'close');
-
-        cancelButton.nativeElement.click();
-        expect(comp.close).toHaveBeenCalledTimes(1);
-
-        fixture.detectChanges();
-
-        comp.cancel.subscribe((res) => {
-            expect(res).toEqual(true);
-        });
-    });
-
-    it('should reset the form value on cancel button click', () => {
-        fixture.detectChanges();
-        const cancelButton: DebugElement = fixture.debugElement.query(
-            By.css('.add-to-bundle__form-cancel')
-        );
-
-        comp.form.get('addBundle').setValue({ id: '12345', name: 'my bundle' });
-
-        cancelButton.nativeElement.click();
-
-        expect(comp.form.get('addBundle').value).toEqual('');
-    });
-
-    it('should call submitBundle() on submit event', () => {
-        fixture.detectChanges();
-
-        const form = fixture.debugElement.query(By.css('form'));
-        form.nativeElement.dispatchEvent(new Event('submit'));
-
-        expect(comp.submitBundle).toHaveBeenCalledTimes(1);
-    });
-
-    it('should not send data with invalid form', () => {
-        fixture.detectChanges();
-
-        const form = fixture.debugElement.query(By.css('form'));
-        form.nativeElement.dispatchEvent(new Event('submit'));
-
-        expect(comp.submitBundle).toHaveBeenCalledTimes(1);
-        expect(comp.form.valid).toBeFalsy();
-        expect(addToBundleServiceMock.addToBundle).not.toHaveBeenCalled();
-    });
-
-    it('should create bundle object if type bundle name in the dropdown', () => {
-        fixture.detectChanges();
-        comp.form.get('addBundle').setValue('my new bundle');
-
-        fixture.componentInstance.addToBundleIdentifier = '123ad979-89a-123456';
-        fixture.detectChanges();
-
-        const form = fixture.debugElement.query(By.css('form'));
-        form.nativeElement.dispatchEvent(new Event('submit'));
-        expect<any>(addToBundleServiceMock.addToBundle).toHaveBeenCalledWith(
-            '123ad979-89a-123456',
-            {
-                id: 'my new bundle',
-                name: 'my new bundle'
-            }
-        );
-    });
-
-    it('should set placeholder "Type bundle name" if NO bundles exist', waitForAsync(() => {
-        fixture.detectChanges();
-        setTimeout(() => {
-            expect(comp.placeholder).toEqual('Type bundle name');
-        }, 0);
-    }));
-
-    it('should set placeholder "Select or type bundle" if bundles exist', waitForAsync(() => {
-        jest.spyOn(addToBundleServiceMock, 'getBundles').mockReturnValue(
-            observableOf([
-                {
-                    id: '1234',
-                    name: 'my bundle'
-                }
-            ])
-        );
-        fixture.detectChanges();
-        setTimeout(() => {
-            expect(comp.placeholder).toEqual('Select or type bundle');
-        }, 0);
-    }));
-
-    it('should set as default Bundle previously selected', () => {
-        jest.spyOn(addToBundleServiceMock, 'getBundles').mockReturnValue(
-            observableOf([
-                {
-                    id: '1234',
-                    name: 'my bundle'
-                }
-            ])
-        );
-        sessionStorage.setItem(
-            'lastSelectedBundle',
-            JSON.stringify({
-                id: '1234',
-                name: 'my bundle'
-            })
-        );
-        fixture.detectChanges();
-        expect(comp.form.value.addBundle).toEqual('my bundle');
-    });
-
-    describe('addToBundle', () => {
-        let form: DebugElement;
-
-        beforeEach(() => {
-            fixture.detectChanges();
-            form = fixture.debugElement.query(By.css('form'));
-
-            fixture.componentInstance.addToBundleIdentifier = '7ad979-89a-97ada9d9ad';
-            comp.form.get('addBundle').setValue({ id: '12345', name: 'my bundle' });
-
-            fixture.detectChanges();
-        });
-
-        it('should submit form correctly', () => {
-            form.triggerEventHandler('submit', {});
-
-            expect(comp.submitBundle).toHaveBeenCalledTimes(1);
-            expect(comp.form.value).toEqual({
-                addBundle: ''
-            });
-            expect<any>(addToBundleServiceMock.addToBundle).toHaveBeenCalledWith(
-                '7ad979-89a-97ada9d9ad',
-                {
-                    id: '12345',
-                    name: 'my bundle'
-                }
+    describe('the last bundle used', () => {
+        it('should preselect the bundle the legacy push-publishing dialog stored', async () => {
+            sessionStorage.setItem(
+                'lastSelectedBundle',
+                JSON.stringify({ name: 'Release 2', id: 'b2' })
             );
+
+            await open();
+
+            expect(bundleInput().value).toBe('Release 2');
         });
 
-        it('should submit form correctly on Enter', () => {
-            form.nativeElement.dispatchEvent(new KeyboardEvent('keyup', { key: 'Enter' }));
+        it('should open with no bundle when nothing was stored', async () => {
+            await open();
 
-            expect(comp.submitBundle).toHaveBeenCalledTimes(1);
-            expect(comp.form.value).toEqual({
-                addBundle: ''
+            expect(bundleInput().value).toBe('');
+        });
+
+        it('should open with no bundle, and still open, when the stored value is not a bundle', async () => {
+            sessionStorage.setItem('lastSelectedBundle', '{not json');
+
+            await open();
+
+            expect(bundleInput()).toBeTruthy();
+            expect(bundleInput().value).toBe('');
+        });
+
+        it('should store the bundle under the key and shape the legacy dialog reads, after adding', async () => {
+            await open();
+
+            spectator.typeInElement('Release 3', bundleInput());
+            spectator.detectChanges();
+            const add = spectator.query(byTestId('dotDialogAcceptAction'), { root: true });
+            expect(add).toBeTruthy();
+            spectator.click(add ?? undefined);
+
+            expect(JSON.parse(sessionStorage.getItem('lastSelectedBundle') ?? 'null')).toEqual({
+                id: 'Release 3',
+                name: 'Release 3'
             });
-            expect<any>(addToBundleServiceMock.addToBundle).toHaveBeenCalledWith(
-                '7ad979-89a-97ada9d9ad',
-                {
-                    id: '12345',
-                    name: 'my bundle'
-                }
-            );
         });
     });
 });

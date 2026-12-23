@@ -129,9 +129,14 @@ const PORTLETS_ANGULAR: Route[] = [
     {
         canActivate: [editContentGuard],
         path: 'content',
-        data: {
-            reuseRoute: false
-        },
+        // No `reuseRoute: false` here: the editor REUSES its component subtree across
+        // `content/:id → content/:id` navigations (breadcrumb, locale switch, version
+        // restore, related content) so the previous content stays on screen until the
+        // new one loads instead of blanking. `shouldReuseRoute` is evaluated per level,
+        // and route `data` is inherited by children, so this flag on the parent would
+        // otherwise force the whole subtree (shell + :id + store) to be recreated —
+        // overriding the child route's own setting. Leaving the /content portlet (a
+        // different route config) is still not reused, so `canDeactivate` fires on exit.
         loadChildren: () => import('@dotcms/edit-content').then((m) => m.dotEditContentRoutes)
     },
     {
@@ -164,6 +169,56 @@ const PORTLETS_ANGULAR: Route[] = [
             import('@dotcms/portlets/dot-es-search/portlet').then((m) => m.dotEsSearchRoutes)
     },
     {
+        path: 'dotAuth',
+        canActivate: [MenuGuardService],
+        canActivateChild: [MenuGuardService],
+        data: { reuseRoute: false },
+        loadChildren: () => import('@dotcms/portlets/dot-auth/portlet').then((m) => m.dotAuthRoutes)
+    },
+    {
+        // Must stay literally `dotai`: DotRouterService.getPortletId takes the first URL
+        // segment (after filtering '', '#' and 'c') and matches it against /api/v1/menu,
+        // where the portlet id is `dotai`. Renaming the path breaks MenuGuardService.
+        //
+        // No DotEnterpriseLicenseResolver, unlike es-search and velocity-playground:
+        // nothing in com.dotcms.ai.rest checks license level. Access is gated on
+        // configuration and role, in the store, so Config Values stays reachable while
+        // unconfigured — which is exactly when it is needed.
+        //
+        // Deliberately NO `data: { reuseRoute: false }`. Route data is inherited, and
+        // DotCustomReuseStrategyService reuses a route only when `data.reuseRoute !== false`,
+        // so that flag would tear down the shell — and the store hung off it — on every tab
+        // change. Measured with it set: three tab switches fired three config requests and
+        // the chat draft did not survive a round trip.
+        path: 'dotai',
+        canActivate: [MenuGuardService],
+        canActivateChild: [MenuGuardService],
+        loadChildren: () => import('@dotcms/portlets/dot-ai/portlet').then((m) => m.dotAiRoutes)
+    },
+    {
+        path: 'experiments',
+        // No `MenuGuardService`, deliberately — same as `/analytics` above.
+        //
+        // The guard validates the first URL segment against `/api/v1/menu`, and the Experiments
+        // portlet is opt-in: it is declared in `portlet.xml` but no UpgradeTask adds it to a
+        // layout, so an operator who wants it registers it themselves. With the guard in place,
+        // every instance that has not registered it answered the UVE Experiments entry point by
+        // ejecting the editor out of UVE to the first portlet in the menu (#37005) — a switch that
+        // is on but unusable, with nothing on screen to explain it.
+        //
+        // No `reuseRoute: false` here, same reasoning as `/content` above: the Configure screen
+        // REUSES its component across the `experiments/new → experiments/:id/configuration` swap
+        // that follows creation, so the in-flight autosaves and the just-created experiment
+        // survive it. `shouldReuseRoute` is evaluated per level and route `data` is inherited, so
+        // this flag on the parent would recreate the whole subtree regardless of what the child
+        // route asks for. Moving between the list and Configure is still not reused — they are
+        // different route configs.
+        loadChildren: () =>
+            import('@dotcms/portlets/dot-experiments/portlet').then(
+                (m) => m.dotExperimentsPortletRoutes
+            )
+    },
+    {
         path: 'tags',
         canActivate: [MenuGuardService],
         canActivateChild: [MenuGuardService],
@@ -171,20 +226,86 @@ const PORTLETS_ANGULAR: Route[] = [
         loadChildren: () => import('@dotcms/portlets/dot-tags/portlet').then((m) => m.dotTagsRoutes)
     },
     {
+        // Deliberately NO `data: { reuseRoute: false }`, as for the Query Tool below: no path
+        // params, so the flag only ever rebuilt the page on browser Back, which the router answers
+        // with a navigation (`onSameUrlNavigation: 'reload'`), discarding the side panel open over
+        // the list and its unsaved-changes prompt (#38303).
         path: 'publishing-queue-beta',
         canActivate: [MenuGuardService],
         canActivateChild: [MenuGuardService],
-        data: { reuseRoute: false },
         loadChildren: () =>
             import('@dotcms/portlets/dot-publishing-queue/portlet').then(
                 (m) => m.dotPublishingQueueRoutes
             )
     },
     {
-        path: 'query-tool',
+        path: 'agents',
+        data: { reuseRoute: false },
+        loadChildren: () =>
+            import('@dotcms/portlets/dot-agents/portlet').then((m) => m.dotAgentsRoutes)
+    },
+    {
+        path: 'users',
         canActivate: [MenuGuardService],
         canActivateChild: [MenuGuardService],
         data: { reuseRoute: false },
+        loadChildren: () =>
+            import('@dotcms/portlets/dot-users/portlet').then((m) => m.dotUsersRoutes)
+    },
+    {
+        path: 'configuration-beta',
+        canActivate: [MenuGuardService],
+        canActivateChild: [MenuGuardService],
+        data: { reuseRoute: false },
+        loadChildren: () =>
+            import('@dotcms/portlets/dot-configuration/portlet').then(
+                (m) => m.dotConfigurationRoutes
+            )
+    },
+    {
+        path: 'roles',
+        canActivate: [MenuGuardService],
+        canActivateChild: [MenuGuardService],
+        data: { reuseRoute: false },
+        loadChildren: () =>
+            import('@dotcms/portlets/dot-roles/portlet').then((m) => m.dotRolesRoutes)
+    },
+    {
+        path: 'tools',
+        canActivate: [MenuGuardService],
+        canActivateChild: [MenuGuardService],
+        data: { reuseRoute: false },
+        loadChildren: () =>
+            import('@dotcms/portlets/dot-tools/portlet').then((m) => m.dotToolsRoutes)
+    },
+    {
+        path: 'network-beta',
+        canActivate: [MenuGuardService],
+        canActivateChild: [MenuGuardService],
+        data: { reuseRoute: false },
+        loadChildren: () =>
+            import('@dotcms/portlets/dot-network/portlet').then((m) => m.dotNetworkRoutes)
+    },
+    {
+        // No `data: { reuseRoute: false }`: route data is inherited, so the flag would rebuild the
+        // shell and its store, and reload every area, on each section switch.
+        path: 'observability-beta',
+        canActivate: [MenuGuardService],
+        canActivateChild: [MenuGuardService],
+        loadChildren: () =>
+            import('@dotcms/portlets/dot-observability/portlet').then(
+                (m) => m.dotObservabilityRoutes
+            )
+    },
+    {
+        // Deliberately NO `data: { reuseRoute: false }`. The route has no path params, so the flag
+        // only ever rebuilt the page on a navigation to the Query Tool itself, which in practice is
+        // browser Back: the router answers every Back with a navigation (`onSameUrlNavigation:
+        // 'reload'`). Rebuilt, the page lost the side panel open over it, its unsaved changes, and
+        // the URL DotPanelUrlStateService had just restored for the panel's prompt (#38303).
+        path: 'query-tool',
+        canActivate: [MenuGuardService],
+        canActivateChild: [MenuGuardService],
         loadChildren: () =>
             import('@dotcms/portlets/dot-query-tool/portlet').then((m) => m.dotQueryToolRoutes)
     },
@@ -225,21 +346,29 @@ const PORTLETS_IFRAME = [
                 path: ':id',
                 children: [
                     {
-                        loadChildren: () =>
-                            import('@components/dot-contentlet-editor/dot-contentlet-editor.routes').then(
-                                (m) => m.dotContentletEditorRoutes
+                        // A create deep link redirects to the portlet's URL with `createContent`,
+                        // and the portlet opens the side panel (#38303).
+                        loadComponent: () =>
+                            import('@portlets/dot-porlet-detail/dot-edit-content-deep-link/dot-edit-content-deep-link.component').then(
+                                (m) => m.DotEditContentDeepLinkComponent
                             ),
-                        path: 'new'
+                        path: 'new/:contentType'
                     },
                     {
+                        path: 'new',
+                        redirectTo: '/c/content',
+                        pathMatch: 'full' as const
+                    },
+                    {
+                        // No `reuseRoute: false`: `/c/workflow/<task>` keeps its side panel in the
+                        // URL (#38303, FR-025a), and Back with that panel open is a query-only
+                        // navigation that the flag would answer by rebuilding the task dialog
+                        // under the panel. The task and the portlet detail follow their params.
                         loadComponent: () =>
                             import('@portlets/dot-porlet-detail/dot-portlet-detail.component').then(
                                 (m) => m.DotPortletDetailComponent
                             ),
-                        path: ':asset',
-                        data: {
-                            reuseRoute: false
-                        }
+                        path: ':asset'
                     }
                 ],
                 resolve: {
@@ -282,6 +411,7 @@ export const appRoutes: Routes = [
     {
         path: 'fromCore',
         canActivate: [AuthGuardService],
+        canActivateChild: [AuthGuardService],
         children: [
             {
                 path: 'rules',
@@ -298,6 +428,7 @@ export const appRoutes: Routes = [
     {
         path: '',
         canActivate: [AuthGuardService],
+        canActivateChild: [AuthGuardService],
         component: MainComponentLegacyComponent,
         children: [...PORTLETS_IFRAME, ...PORTLETS_ANGULAR]
     },

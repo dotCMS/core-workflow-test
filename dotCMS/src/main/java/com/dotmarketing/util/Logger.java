@@ -14,7 +14,6 @@ import com.github.benmanes.caffeine.cache.Caffeine;
 import com.google.common.base.Objects;
 import com.liferay.util.StringPool;
 import io.vavr.Lazy;
-import io.vavr.control.Try;
 import java.io.File;
 import java.util.List;
 import java.util.concurrent.TimeUnit;
@@ -44,9 +43,11 @@ public class Logger {
         loggerMap.invalidateAll();
     }
 
-    public static void clearLogger(Class clazz) {
-        final String className = Try.of(() -> clazz.getName()).getOrElse(String.valueOf(clazz));
-        clearLogger(className);
+    /**
+     * Evicts the cached logger for the class, using the legacy "null" name for a null class.
+     */
+    public static void clearLogger(Class<?> clazz) {
+        clearLogger(clazz == null ? "null" : clazz.getName());
     }
 
     public static void clearLogger(String className) {
@@ -62,9 +63,11 @@ public class Logger {
         return loggerMap.get(className, c ->  LogManager.getLogger(c) );
     }
 
-    private static org.apache.logging.log4j.Logger loadLogger(final Class clazz) {
-        final String className = Try.of(() -> clazz.getName()).getOrElse(String.valueOf(clazz));
-        return loadLogger(className);
+    /**
+     * Looks up the logger by class name without constructing a fallback on every call.
+     */
+    private static org.apache.logging.log4j.Logger loadLogger(final Class<?> clazz) {
+        return loadLogger(clazz == null ? "null" : clazz.getName());
     }
 
     public static void info(Class clazz, final Supplier<String> message) {
@@ -111,6 +114,21 @@ public class Logger {
         }
     }
 
+    /**
+     * Logs a debug message under the logger of the given class. The message is only built when
+     * debug logging is enabled for that class. Without this overload, a {@code Class} argument
+     * would bind to {@link #debug(Object, Supplier)} and the message would be checked against and
+     * written under the logger for {@code java.lang.Class} instead of the given class.
+     *
+     * @param clazz   the class whose logger is used
+     * @param message supplies the message, called only when debug is enabled for {@code clazz}
+     */
+    public static void debug(final Class<?> clazz, final Supplier<String> message) {
+        if (isDebugEnabled(clazz)) {
+            debug(clazz, message.get());
+        }
+    }
+
     public static void debug(final String className, final Supplier<String> message) {
         if (isDebugEnabled(className)) {
             debug(className, message.get());
@@ -119,6 +137,23 @@ public class Logger {
 
     public static void debug(final Object ob, final Throwable throwable, final Supplier<String> message) {
         final Class<?> clazz = ob.getClass();
+        if (isDebugEnabled(clazz)) {
+            debug(clazz, message.get(), throwable);
+        }
+    }
+
+    /**
+     * Logs a debug message and an exception under the logger of the given class. The message is
+     * only built when debug logging is enabled for that class. Without this overload, a
+     * {@code Class} argument would bind to {@link #debug(Object, Throwable, Supplier)} and the
+     * message would be checked against and written under the logger for {@code java.lang.Class}
+     * instead of the given class.
+     *
+     * @param clazz     the class whose logger is used
+     * @param throwable the exception to log with the message
+     * @param message   supplies the message, called only when debug is enabled for {@code clazz}
+     */
+    public static void debug(final Class<?> clazz, final Throwable throwable, final Supplier<String> message) {
         if (isDebugEnabled(clazz)) {
             debug(clazz, message.get(), throwable);
         }
@@ -245,9 +280,37 @@ public class Logger {
 
 
     /**
+     * this method will print the message at ERROR level at most once per millis set, keyed by
+     * {@code messageKey}: a repeating condition (e.g. every bulk batch being rejected for the same
+     * reason) is reported without flooding the log, while a <em>different</em> key is reported
+     * immediately. Mirrors {@link #warnEvery(Class, String, String, int)} at ERROR level.
+     *
+     * @param cl              the class to attribute the log entry to
+     * @param messageKey      identity of the condition; the same key is throttled together
+     * @param message         the message to print
+     * @param errorEveryMillis minimum millis between two entries for this key
+     */
+    public static void errorEvery(final Class cl, final String messageKey, final String message,
+            final int errorEveryMillis) {
+
+        if (UtilMethods.isEmpty(messageKey)) {
+            return;
+        }
+        final org.apache.logging.log4j.Logger logger = loadLogger(cl);
+
+        final Long hash = Long.valueOf(Objects.hashCode(messageKey.intern()));
+        final Long expireWhen = logMap.get().get(hash);
+
+        if (expireWhen == null || expireWhen < System.currentTimeMillis()) {
+            logMap.get().put(hash, System.currentTimeMillis() + errorEveryMillis, true);
+            logger.error(message + " (log every " + errorEveryMillis + "ms)");
+        }
+    }
+
+    /**
      * this method will print the message at WARN level every millis set and print the message plus
      * whole stack trace if at DEGUG level
-     * 
+     *
      * @param cl
      * @param message
      * @param ex

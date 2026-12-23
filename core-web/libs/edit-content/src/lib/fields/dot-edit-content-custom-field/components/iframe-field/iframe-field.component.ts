@@ -2,6 +2,7 @@ import {
     ChangeDetectionStrategy,
     Component,
     computed,
+    effect,
     ElementRef,
     HostListener,
     inject,
@@ -9,6 +10,7 @@ import {
     NgZone,
     OnDestroy,
     signal,
+    untracked,
     viewChild
 } from '@angular/core';
 import { ControlContainer, FormGroupDirective, ReactiveFormsModule } from '@angular/forms';
@@ -18,6 +20,7 @@ import { DialogModule } from 'primeng/dialog';
 import { DialogService } from 'primeng/dynamicdialog';
 import { InputTextModule } from 'primeng/inputtext';
 
+import { DotSiteService } from '@dotcms/data-access';
 import { DotCMSContentlet, DotCMSContentTypeField } from '@dotcms/dotcms-models';
 import { createFormBridge, FormBridge } from '@dotcms/edit-content-bridge';
 import { SafeUrlPipe } from '@dotcms/ui';
@@ -25,8 +28,17 @@ import { WINDOW } from '@dotcms/utils';
 
 import { CustomFieldConfig } from '../../../../models/dot-edit-content-custom-field.interface';
 import { DEFAULT_CUSTOM_FIELD_CONFIG } from '../../../../models/dot-edit-content-field.constant';
+import {
+    FIELD_AUTHOR_EVENT_FILTER,
+    forwardFieldInteractions
+} from '../../../../utils/field-interaction.util';
 import { createCustomFieldConfig } from '../../../../utils/functions.util';
 import { INPUT_TEXT_OPTIONS } from '../../../dot-edit-content-text-field/utils';
+import {
+    CUSTOM_FIELD_LOAD_ERROR,
+    DotFieldLoadable,
+    FIELD_LOAD_TIMEOUT_MS
+} from '../../../shared/field-loading.util';
 
 /**
  * Renders custom fields using the legacy iframe-based approach (VTL templates).
@@ -53,10 +65,14 @@ import { INPUT_TEXT_OPTIONS } from '../../../dot-edit-content-text-field/utils';
         DialogService
     ],
     host: {
+        // A Custom Field renders its Velocity inside an iframe, and ARIA cannot cross a document
+        // boundary — nothing in there can be named from out here. The region is named instead.
+        role: 'group',
+        '[attr.aria-labelledby]': "$field() ? 'label-' + $field().variable : null",
         '[class.no-label]': '!$showLabel()'
     }
 })
-export class IframeFieldComponent implements OnDestroy {
+export class IframeFieldComponent implements OnDestroy, DotFieldLoadable {
     /**
      * The field to render.
      */
@@ -176,10 +192,16 @@ export class IframeFieldComponent implements OnDestroy {
      * It is used to manage dialog interactions within the component.
      */
     readonly #dialogService = inject(DialogService);
-    /**
-     * The form to get the form.
-     */
-    $form = computed(() => (this.#controlContainer as FormGroupDirective).form);
+
+    /** Resolves the site `openBrowserModal` browses; see `createFormBridge`. */
+    readonly #siteService = inject(DotSiteService);
+    /** The field's own element, where interactions inside the iframe are forwarded. */
+    readonly #host = inject<ElementRef<HTMLElement>>(ElementRef);
+    /** Which events inside the field are the author's; script-dispatched ones are not. */
+    readonly #isAuthorEvent = inject(FIELD_AUTHOR_EVENT_FILTER);
+
+    /** Removes the interaction listeners from the iframe document; `null` while none. */
+    #stopForwardingInteractions: (() => void) | null = null;
 
     /**
      * Whether the modal dialog is visible
@@ -259,14 +281,74 @@ export class IframeFieldComponent implements OnDestroy {
         iframeEl.style.zIndex = '1000';
     }
 
+    readonly #$iframeLoaded = signal(false);
+
+    /** Whether the inline iframe did not fire `load` within {@link FIELD_LOAD_TIMEOUT_MS}. */
+    readonly #$loadTimedOut = signal(false);
+
+    #loadTimeoutId: ReturnType<typeof setTimeout> | null = null;
+
+    /** Whether the inline iframe is expected to load; the modal mode loads only when opened. */
+    readonly #$awaitsInlineLoad = computed(
+        () => !!this.$src() && !this.$fieldConfig().showAsModal && !this.#$iframeLoaded()
+    );
+
+    /**
+     * Whether the inline iframe hasn't loaded yet. A page that never fires `load` (hung or
+     * blocked) stops counting after {@link FIELD_LOAD_TIMEOUT_MS}, so the field never stays
+     * disabled.
+     */
+    readonly $isLoading = computed(() => this.#$awaitsInlineLoad() && !this.#$loadTimedOut());
+
+    /** Set while the page has timed out without loading; a late `load` clears it. */
+    readonly $loadError = computed(() =>
+        this.#$loadTimedOut() && !this.#$iframeLoaded() ? CUSTOM_FIELD_LOAD_ERROR : null
+    );
+
+    constructor() {
+        effect(() => {
+            if (this.#$awaitsInlineLoad()) {
+                untracked(() => this.#startLoadTimeout());
+            }
+        });
+    }
+
+    /**
+     * Starts the timer that ends loading if the inline iframe never fires `load`. It runs outside
+     * Angular's zone, so a pending timer does not hold the app unstable for ten seconds.
+     */
+    #startLoadTimeout(): void {
+        if (this.#loadTimeoutId !== null || this.#$loadTimedOut()) {
+            return;
+        }
+
+        this.#zone.runOutsideAngular(() => {
+            this.#loadTimeoutId = setTimeout(() => {
+                this.#loadTimeoutId = null;
+                this.#zone.run(() => this.#$loadTimedOut.set(true));
+            }, FIELD_LOAD_TIMEOUT_MS);
+        });
+    }
+
+    /** Cancels the pending load timeout, if any. */
+    #clearLoadTimeout(): void {
+        if (this.#loadTimeoutId !== null) {
+            clearTimeout(this.#loadTimeoutId);
+            this.#loadTimeoutId = null;
+        }
+    }
+
     /**
      * Handles the iframe load event.
      */
     onIframeLoad() {
+        this.#clearLoadTimeout();
+        this.#$iframeLoaded.set(true);
         const iframeEl = this.$iframe()?.nativeElement;
         if (!iframeEl) return;
 
         iframeEl.classList.add('loaded');
+        this.#listenForInteractions(iframeEl);
         this.initializeFormBridge();
         this.$variables.set(this.initializeVariables());
 
@@ -276,6 +358,43 @@ export class IframeFieldComponent implements OnDestroy {
         this.#zone.run(() => {
             this.initializeCustomFieldApi(iframeWindow);
         });
+    }
+
+    /**
+     * Forwards the events a person makes inside the iframe's document to the field's element (see
+     * {@link forwardFieldInteractions}): the edit-content form only sees events in its own
+     * document, so without this a real edit inside an iframe custom field never counts as one.
+     * Called on every load: the listeners on the previous document are removed first, so each
+     * event is forwarded once. The iframe is same origin (the bridge already reaches its window);
+     * if its document can't be read, nothing is listened to.
+     *
+     * @param iframeEl The custom field's iframe
+     */
+    #listenForInteractions(iframeEl: HTMLIFrameElement): void {
+        this.#stopListeningForInteractions();
+
+        let doc: Document | null = null;
+        try {
+            doc = iframeEl.contentDocument;
+        } catch {
+            doc = null;
+        }
+
+        if (!doc) {
+            return;
+        }
+
+        this.#stopForwardingInteractions = forwardFieldInteractions(
+            doc,
+            this.#host.nativeElement,
+            this.#isAuthorEvent
+        );
+    }
+
+    /** Removes the interaction listeners from the iframe document, if any. */
+    #stopListeningForInteractions(): void {
+        this.#stopForwardingInteractions?.();
+        this.#stopForwardingInteractions = null;
     }
 
     /**
@@ -303,7 +422,9 @@ export class IframeFieldComponent implements OnDestroy {
             type: 'angular',
             form,
             zone: this.#zone,
-            dialogService: this.#dialogService
+            dialogService: this.#dialogService,
+            // The bridge has no injector of its own, so the site lookup is handed to it.
+            resolveSite: () => this.#siteService.getCurrentSite()
         });
     }
 
@@ -360,7 +481,13 @@ export class IframeFieldComponent implements OnDestroy {
         this.$showModal.set(false);
     }
 
+    /**
+     * Removes the iframe interaction listeners and destroys the form bridge.
+     */
     ngOnDestroy(): void {
+        this.#clearLoadTimeout();
+        this.#stopListeningForInteractions();
+
         if (this.#formBridge) {
             this.#formBridge.destroy();
         }

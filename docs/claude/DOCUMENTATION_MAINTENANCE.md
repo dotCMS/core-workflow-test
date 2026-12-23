@@ -92,10 +92,10 @@ git-issue-branch --help
 
 ```bash
 # ❌ WRONG - Will prompt for user input even with --dry-run
-git issue-create "Title" --team Platform --type Task --dry-run
+git issue-create "Title" --type Task --dry-run
 
 # ✅ CORRECT - Non-interactive pattern for automation
-git issue-create "Title" --team Platform --type Task --repo dotCMS/core --dry-run
+git issue-create "Title" --type Task --repo dotCMS/core --dry-run
 ```
 
 **Testing Interactive Commands:**
@@ -123,7 +123,7 @@ When updating documents, check for references in:
 Run tests with: `npm test`
 
 # AFTER (correct)
-Run tests with: `nx run dotcms-ui:test`
+Run tests with: `pnpm nx run dotcms-ui:test`
 Note: Uses Nx, not npm scripts
 ```
 

@@ -1,45 +1,42 @@
-/* eslint-disable @typescript-eslint/no-explicit-any */
+import { vi } from 'vitest';
+
 import { DotUploadService } from './dot-upload.service';
 
-xdescribe('DotUploadService', () => {
-    function FormDataMock() {
-        this.append = jest.fn();
-    }
+describe('DotUploadService', () => {
+    let service: DotUploadService;
+    const originalFetch = global.fetch;
 
-    const globalAny: any = global;
-    globalAny.FormData = FormDataMock;
-
-    const fetchMock = jest.fn();
-    window.fetch = fetchMock;
-
-    const uploadService = new DotUploadService();
+    const respondWith = (status: number, body: unknown) =>
+        (global.fetch = vi.fn().mockResolvedValue({
+            status,
+            json: () => Promise.resolve(body)
+        }) as unknown as typeof fetch);
 
     beforeEach(() => {
-        fetchMock.mockReset();
-        fetchMock.mockRejectedValueOnce({});
+        service = new DotUploadService();
     });
 
-    it('should send data to the URL endpoint with the correct information', () => {
-        uploadService.uploadFile({ file: 'test' });
-        const params = fetchMock.mock.calls[0];
-
-        expect(fetchMock.mock.calls.length).toBe(1);
-        expect(params[0]).toBe('/api/v1/temp/byUrl');
+    afterEach(() => {
+        global.fetch = originalFetch;
     });
 
-    it('should send data to the binary file endpoint without max file size', () => {
-        uploadService.uploadFile({ file: {} as File });
-        const params = fetchMock.mock.calls[0];
+    describe('when the server rejects a file', () => {
+        it('should reject with the server message', async () => {
+            respondWith(400, { message: 'File name not allowed' });
 
-        expect(fetchMock.mock.calls.length).toBe(1);
-        expect(params[0]).toBe('/api/v1/temp');
+            await expect(
+                service.uploadFile({ file: new File([''], 'page.html') })
+            ).rejects.toMatchObject({ message: 'File name not allowed' });
+        });
     });
 
-    it('should send data to the binary file endpoint with max file size', () => {
-        uploadService.uploadFile({ file: {} as File, maxSize: '1000' });
-        const params = fetchMock.mock.calls[0];
+    describe('when the server rejects a URL', () => {
+        it('should reject with the server message', async () => {
+            respondWith(400, { message: 'Invalid url' });
 
-        expect(fetchMock.mock.calls.length).toBe(1);
-        expect(params[0]).toBe('/api/v1/temp?maxFileLength=1000');
+            await expect(
+                service.uploadFile({ file: 'https://example.com/x.png' })
+            ).rejects.toMatchObject({ message: 'Invalid url' });
+        });
     });
 });

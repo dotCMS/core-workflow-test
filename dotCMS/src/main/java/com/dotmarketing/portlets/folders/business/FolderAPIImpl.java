@@ -437,14 +437,14 @@ public class FolderAPIImpl implements FolderAPI  {
 		}
 		if (!permissionAPI.doesUserHavePermission(folder, PermissionAPI.PERMISSION_EDIT, user, respectFrontEndPermissions)) {
 
-			Logger.debug(getClass(), "The user: " + user.getEmailAddress() + " does not have permission for: " + folder );
+			Logger.debug(getClass(), () -> "The user: " + user.getEmailAddress() + " does not have permission for: " + folder );
 			throw new DotSecurityException("User " + (user.getUserId() != null?user.getUserId():BLANK) + " does not have permission to edit Folder " + folder.getPath());
 		}
 
 
 		if(folder != null && FolderAPI.SYSTEM_FOLDER.equals(folder.getInode())) {
 
-			Logger.debug(getClass(), "Cannot delete null folder: " + folder.getInode());
+			Logger.debug(getClass(), () -> "Cannot delete null folder: " + folder.getInode());
 			throw new DotSecurityException("YOU CANNOT DELETE THE SYSTEM FOLDER");
 		}
 
@@ -470,10 +470,11 @@ public class FolderAPIImpl implements FolderAPI  {
 
 			// recursivily delete
 			for (Folder childFolder : folderChildren) {
-				// sub deletes use system user - if a user has rights to parent
-				// permission (checked above) they can delete to children
+				// sub deletes use the same calling user, not a system user - each subfolder
+				// re-checks that user's own EDIT/EDIT_PERMISSIONS rights (see the top of this
+				// method), never inherited implicitly from the parent's own check
 				if (Logger.isDebugEnabled(getClass())) {
-					Logger.debug(getClass(), "Deleting the folder " + childFolder.getPath());
+					Logger.debug(getClass(), () -> "Deleting the folder " + childFolder.getPath());
 				}
 				delete(childFolder, user, respectFrontEndPermissions);
 			}
@@ -481,7 +482,7 @@ public class FolderAPIImpl implements FolderAPI  {
 			// delete assets in this folder
 			final String path = folder.getPath();
 			if (Logger.isDebugEnabled(getClass())) {
-				Logger.debug(getClass(), "Deleting the folder assets " + path);
+				Logger.debug(getClass(), () -> "Deleting the folder assets " + path);
 			}
 			_deleteChildrenAssetsFromFolder(folder, user, respectFrontEndPermissions);
 
@@ -491,14 +492,14 @@ public class FolderAPIImpl implements FolderAPI  {
 			if (Logger.isDebugEnabled(getClass())) {
 				Logger.debug(getClass(), "Getting the folder roles for " + path +
 						" roles: " + roles.stream().map(Role::getName).collect(Collectors.toList()));
-				Logger.debug(getClass(), "Removing the folder permissions for " + path);
+				Logger.debug(getClass(), () -> "Removing the folder permissions for " + path);
 			}
 
 			papi.removePermissions(folder);
 
 			//http://jira.dotmarketing.net/browse/DOTCMS-6362
 			if (Logger.isDebugEnabled(getClass())) {
-				Logger.debug(getClass(), "Removing the folder references for " + path);
+				Logger.debug(getClass(), () -> "Removing the folder references for " + path);
 			}
 			contentletAPI.removeFolderReferences(folder);
 
@@ -506,7 +507,7 @@ public class FolderAPIImpl implements FolderAPI  {
 
 			// delete folder itself
 			if (Logger.isDebugEnabled(getClass())) {
-				Logger.debug(getClass(), "Removing the folder itself: " + path);
+				Logger.debug(getClass(), () -> "Removing the folder itself: " + path);
 			}
 			folderFactory.delete(folder);
 
@@ -514,7 +515,7 @@ public class FolderAPIImpl implements FolderAPI  {
 			// in addition will check any match roles to propagate the event.
 			if (Logger.isDebugEnabled(getClass())) {
 				
-				Logger.debug(getClass(), "Pushing async events: " + path);
+				Logger.debug(getClass(), () -> "Pushing async events: " + path);
 			}
 
 			this.systemEventsAPI.pushAsync(SystemEventType.DELETE_FOLDER, new Payload(folder.getMap(), Visibility.EXCLUDE_OWNER,
@@ -728,8 +729,36 @@ public class FolderAPIImpl implements FolderAPI  {
 
 
 	@WrapInTransaction
+	@Override
 	public Folder createFolders(String path, Host host, User user, boolean respectFrontEndPermissions) throws
 			DotSecurityException, DotDataException {
+		return createFolders(path, host, user, respectFrontEndPermissions, folder -> { });
+	}
+
+	/**
+	 * Returns the folder at the given path, creating every missing folder on the way, and tells
+	 * {@code onCreated} about each folder it creates, parents included. Folders that already exist
+	 * are reused and not reported.
+	 *
+	 * @param path                       the folder path, such as {@code /a/b}
+	 * @param host                       the site the folders belong to
+	 * @param user                       the user creating the folders
+	 * @param respectFrontEndPermissions whether front-end roles are taken into account
+	 * @param onCreated                  called once for each folder this method creates, inside
+	 *                                   this method's transaction: an exception it throws aborts the
+	 *                                   whole path, and a later rollback removes the folders it was
+	 *                                   given
+	 *
+	 * @return the folder at the end of the path
+	 *
+	 * @throws DotSecurityException the user may not create the folders
+	 * @throws DotDataException     an error occurred when interacting with the database
+	 */
+	@WrapInTransaction
+	@Override
+	public Folder createFolders(final String path, final Host host, final User user,
+			final boolean respectFrontEndPermissions, final Consumer<Folder> onCreated)
+			throws DotSecurityException, DotDataException {
 
 		if(!UtilMethods.isSet(host)){
 			throw new IllegalArgumentException("Host is not set");
@@ -770,6 +799,7 @@ public class FolderAPIImpl implements FolderAPI  {
 				}
 
 				save(folder,  user,  respectFrontEndPermissions);
+				onCreated.accept(folder);
 			}
 			parent = folder;
 		}
@@ -811,45 +841,148 @@ public class FolderAPIImpl implements FolderAPI  {
 	public PaginatedArrayList<FolderSearchView> searchFolders(final FolderSearchParams params)
 			throws DotDataException, DotSecurityException {
 
-		// 1. Load all matching folders (no LIMIT — pagination happens in Java so that
-		//    permission filtering does not produce short pages for limited users).
-		final var all = folderFactory.searchFolders(params);
+		// Load all matching folders (no LIMIT — pagination happens in Java so that permission
+		// filtering does not produce short pages for limited users), then batch-filter by READ in a
+		// single SQL round-trip for the whole collection.
+		final List<Folder> readable = permissionAPI.filterCollection(
+				folderFactory.searchFolders(params), PermissionAPI.PERMISSION_READ,
+				params.user(), params.respectFrontendRoles());
 
-		// 2. Batch READ filter — one SQL round-trip for the entire collection.
-		final var filtered = permissionAPI.filterCollection(
-				all, PermissionAPI.PERMISSION_READ, params.user(), params.respectFrontendRoles());
+		final int total = readable.size();
+		final List<Folder> page = paginate(readable, params);
 
-		// 3. Java pagination — applied after permission filtering for correctness.
-		final int total = filtered.size();
-		final int from  = Math.min(params.offset(), total);
-		final int to    = params.limit() < 0 ? total : Math.min(params.offset() + params.limit(), total);
-		final var page  = filtered.subList(from, to);
-
-		// 4. Batch CAN_ADD_CHILDREN check — only on the page (≤ perPage items).
-		final Set<String> canAddIds = permissionAPI.filterCollection(
-				page, PermissionAPI.PERMISSION_CAN_ADD_CHILDREN, params.user(), params.respectFrontendRoles())
-				.stream().map(Permissionable::getPermissionId).collect(Collectors.toSet());
-
-		// 5. Determine which folders have permission-visible children.
+		final PagePermissions permissions = resolvePagePermissions(page, params);
 		final Set<String> parentPathsWithVisibleChildren =
 				findParentPathsWithVisibleChildren(page, params);
 
-		// 6. Map to views.
-		final var views = page.stream()
-				.map(folder -> {
-					final var fullPath   = folder.getPath();
-					final var parentPath = fullPath.substring(0, fullPath.length() - folder.getName().length() - 1);
-					return new FolderSearchView(
-							folder.getIdentifier(), folder.getInode(), folder.getName(),
-							parentPath, canAddIds.contains(folder.getPermissionId()),
-							parentPathsWithVisibleChildren.contains(folder.getPath()));
-				})
-				.toList();
-
-		final var result = new PaginatedArrayList<FolderSearchView>();
+		final PaginatedArrayList<FolderSearchView> result = new PaginatedArrayList<>();
 		result.setTotalResults(total);
-		result.addAll(views);
+		result.addAll(toViews(page, permissions, parentPathsWithVisibleChildren, params));
 		return result;
+	}
+
+	/**
+	 * The permission-id sets resolved for a single page of folders.
+	 *
+	 * <p>{@code canAddIds} is always populated — it backs {@code addChildrenAllowed} whether or not
+	 * permissions were requested. The other three are empty unless
+	 * {@link FolderSearchParams#includePermissions()} is set.
+	 */
+	private record PagePermissions(Set<String> canAddIds, Set<String> editableIds,
+			Set<String> publishableIds, Set<String> editPermissionsIds) {}
+
+	/**
+	 * Slices the requested page out of the permission-filtered collection. Pagination happens here,
+	 * in Java, rather than in SQL so that a limited user does not receive short pages when the
+	 * READ filter removes rows.
+	 */
+	private static List<Folder> paginate(final List<Folder> readable, final FolderSearchParams params) {
+		final int total = readable.size();
+		final int from  = Math.min(params.offset(), total);
+		final int to    = params.limit() < 0 ? total : Math.min(params.offset() + params.limit(), total);
+		return readable.subList(from, to);
+	}
+
+	/**
+	 * Batch-resolves the permissions the requesting user holds over {@code page} — always the
+	 * post-pagination slice (≤ perPage items), never the pre-pagination collection.
+	 *
+	 * <p>{@code READ} needs no call at all: a folder is only in {@code page} because it passed the
+	 * READ filter. {@code CAN_ADD_CHILDREN} is resolved unconditionally. So the full five-type set
+	 * costs three extra calls, and requesting no permissions costs none.
+	 */
+	private PagePermissions resolvePagePermissions(final List<Folder> page,
+			final FolderSearchParams params) throws DotDataException, DotSecurityException {
+
+		final Set<String> canAddIds =
+				permissionIds(page, PermissionAPI.PERMISSION_CAN_ADD_CHILDREN, params);
+		if (!params.includePermissions()) {
+			return new PagePermissions(canAddIds, Set.of(), Set.of(), Set.of());
+		}
+		return new PagePermissions(canAddIds,
+				permissionIds(page, PermissionAPI.PERMISSION_EDIT, params),
+				permissionIds(page, PermissionAPI.PERMISSION_PUBLISH, params),
+				permissionIds(page, PermissionAPI.PERMISSION_EDIT_PERMISSIONS, params));
+	}
+
+	/**
+	 * Returns the permission ids of the folders in {@code page} that the requesting user holds
+	 * {@code permission} on.
+	 *
+	 * @param permission one of the {@code PermissionAPI.PERMISSION_*} constants
+	 */
+	private Set<String> permissionIds(final List<Folder> page, final int permission,
+			final FolderSearchParams params) throws DotDataException, DotSecurityException {
+
+		return permissionAPI.filterCollection(
+				page, permission, params.user(), params.respectFrontendRoles())
+				.stream().map(Permissionable::getPermissionId).collect(Collectors.toSet());
+	}
+
+	/**
+	 * Maps the page of folders to their REST views. Pure mapping — every value is already resolved.
+	 */
+	private static List<FolderSearchView> toViews(final List<Folder> page,
+			final PagePermissions permissions, final Set<String> parentPathsWithVisibleChildren,
+			final FolderSearchParams params) {
+
+		return page.stream()
+				.map(folder -> FolderSearchView.builder()
+						.id(folder.getIdentifier())
+						.inode(folder.getInode())
+						.name(folder.getName())
+						.path(parentPathOf(folder))
+						.addChildrenAllowed(permissions.canAddIds().contains(folder.getPermissionId()))
+						.hasChildren(parentPathsWithVisibleChildren.contains(folder.getPath()))
+						.defaultBaseType(folder.getDefaultBaseType())
+						.title(folder.getTitle())
+						.sortOrder(folder.getSortOrder())
+						.filesMasks(folder.getFilesMasks())
+						.defaultFileType(folder.getDefaultFileType())
+						.showOnMenu(folder.isShowOnMenu())
+						.permissions(params.includePermissions()
+								? permissionNames(folder, permissions)
+								: null)
+						.build())
+				.toList();
+	}
+
+	/**
+	 * Strips the folder's own name off its full path, leaving the parent path
+	 * (e.g. {@code "/application/blog/"} → {@code "/application/"}).
+	 */
+	private static String parentPathOf(final Folder folder) {
+		final String fullPath = folder.getPath();
+		return fullPath.substring(0, fullPath.length() - folder.getName().length() - 1);
+	}
+
+	/**
+	 * Builds the permission-type names granted on {@code folder}, matching the set and the spelling
+	 * the Content Drive table's folder view emits so both views gate the context menu identically.
+	 *
+	 * <p>Names come from {@link PermissionAPI.Type} constants rather than
+	 * {@link PermissionAPI.Type#getCanonicalTypes()}, which carries the {@code WRITE} alias instead
+	 * of {@code EDIT} and would emit a name no consumer checks for.
+	 */
+	private static List<String> permissionNames(final Folder folder, final PagePermissions permissions) {
+
+		final String permissionId = folder.getPermissionId();
+		final List<String> names = new ArrayList<>(5);
+		// READ is implicit: the folder only reaches this point by passing the READ filter.
+		names.add(PermissionAPI.Type.READ.name());
+		if (permissions.editableIds().contains(permissionId)) {
+			names.add(PermissionAPI.Type.EDIT.name());
+		}
+		if (permissions.publishableIds().contains(permissionId)) {
+			names.add(PermissionAPI.Type.PUBLISH.name());
+		}
+		if (permissions.editPermissionsIds().contains(permissionId)) {
+			names.add(PermissionAPI.Type.EDIT_PERMISSIONS.name());
+		}
+		if (permissions.canAddIds().contains(permissionId)) {
+			names.add(PermissionAPI.Type.CAN_ADD_CHILDREN.name());
+		}
+		return names;
 	}
 
 	/**
@@ -977,11 +1110,17 @@ public class FolderAPIImpl implements FolderAPI  {
 		return folderFactory.getSubFoldersTitleSort(folder);
 	}
 
+	/**
+	 * Moves a folder, with everything it contains, under another folder. The user needs READ and
+	 * EDIT permission on the folder being moved and CAN_ADD_CHILDREN permission on the new parent.
+	 *
+	 * @return {@code false} if the new parent already contains a folder with the same name
+	 * @throws DotSecurityException if the user lacks one of the permissions above
+	 */
+	@Override
 	@WrapInTransaction
 	public boolean move(Folder folderToMove, Folder newParentFolder,User user,boolean respectFrontEndPermissions)throws DotDataException, DotSecurityException {
-		if (!permissionAPI.doesUserHavePermission(folderToMove, PermissionAPI.PERMISSION_READ, user, respectFrontEndPermissions)) {
-			throw new DotSecurityException("User " + (user.getUserId() != null?user.getUserId():BLANK) + " does not have permission to read Folder " + folderToMove.getPath());
-		}
+		checkCanMove(folderToMove, user, respectFrontEndPermissions);
 
 		if (!permissionAPI.doesUserHavePermission(newParentFolder, PermissionAPI.PERMISSION_CAN_ADD_CHILDREN, user, respectFrontEndPermissions)) {
 			throw new DotSecurityException("User " + (user.getUserId() != null?user.getUserId():BLANK) + " does not have permission to add to Folder " + newParentFolder.getName());
@@ -1001,16 +1140,21 @@ public class FolderAPIImpl implements FolderAPI  {
 		return newFolder.isPresent();
 	}
 
+	/**
+	 * Moves a folder, with everything it contains, to the root of a site. The user needs READ and
+	 * EDIT permission on the folder being moved and CAN_ADD_CHILDREN permission on the site.
+	 *
+	 * @return {@code false} if the site root already contains a folder with the same name
+	 * @throws DotSecurityException if the user lacks one of the permissions above
+	 */
+	@Override
 	@WrapInTransaction
 	public boolean move(final Folder folderToMove,
 						final Host newParentHost,
 						final User user,
 						final boolean respectFrontEndPermissions) throws DotDataException, DotSecurityException {
 
-		if (!permissionAPI.doesUserHavePermission(folderToMove, PermissionAPI.PERMISSION_READ, user, respectFrontEndPermissions)) {
-
-			throw new DotSecurityException("User " + (user.getUserId() != null?user.getUserId():BLANK) + " does not have permission to read Folder " + folderToMove.getPath());
-		}
+		checkCanMove(folderToMove, user, respectFrontEndPermissions);
 
 		if (!permissionAPI.doesUserHavePermission(newParentHost, PermissionAPI.PERMISSION_CAN_ADD_CHILDREN, user, respectFrontEndPermissions)) {
 
@@ -1028,6 +1172,25 @@ public class FolderAPIImpl implements FolderAPI  {
 		}
 
 		return newFolder.isPresent();
+	}
+
+	/**
+	 * Checks that the user may move the given folder: READ and EDIT permission on it are required.
+	 *
+	 * @throws DotDataException if the permissions cannot be loaded
+	 * @throws DotSecurityException if the user lacks READ or EDIT permission on the folder
+	 */
+	private void checkCanMove(final Folder folderToMove, final User user,
+			final boolean respectFrontEndPermissions) throws DotDataException, DotSecurityException {
+		final String userId = user.getUserId() != null ? user.getUserId() : BLANK;
+		if (!permissionAPI.doesUserHavePermission(folderToMove, PermissionAPI.PERMISSION_READ, user, respectFrontEndPermissions)) {
+			throw new DotSecurityException("User " + userId + " does not have permission to read Folder " + folderToMove.getPath());
+		}
+		if (!permissionAPI.doesUserHavePermission(folderToMove, PermissionAPI.PERMISSION_EDIT, user, respectFrontEndPermissions)) {
+			Logger.warn(this, "FolderAPI.move: user " + userId + " cannot move folder "
+					+ folderToMove.getPath() + " because EDIT permission on the folder is required");
+			throw new DotSecurityException("User " + userId + " does not have permission to edit Folder " + folderToMove.getPath());
+		}
 	}
 
 	@Override
@@ -1219,6 +1382,24 @@ public class FolderAPIImpl implements FolderAPI  {
         cond.live=true;
         cond.deleted=false;
 		final List list = folderFactory.getChildrenClass(parent, Link.class, cond);
+
+		return permissionAPI.filterCollection(list, PermissionAPI.PERMISSION_READ, respectFrontEndPermissions, user);
+	}
+
+	@CloseDBIfOpened
+	@Override
+	public List<Link> getLiveLinks(final Host host, final User user,
+								   final boolean respectFrontEndPermissions)
+								   throws DotDataException, DotSecurityException {
+
+		if (!permissionAPI.doesUserHavePermission(host, PermissionAPI.PERMISSION_READ, user, respectFrontEndPermissions)) {
+			throw new DotSecurityException("User " + (user.getUserId() != null?user.getUserId():BLANK) + " does not have permission to read Host " + host.getHostname());
+		}
+
+		final ChildrenCondition cond = new ChildrenCondition();
+        cond.live=true;
+        cond.deleted=false;
+		final List list = folderFactory.getChildrenClass(host, Link.class, cond);
 
 		return permissionAPI.filterCollection(list, PermissionAPI.PERMISSION_READ, respectFrontEndPermissions, user);
 	}

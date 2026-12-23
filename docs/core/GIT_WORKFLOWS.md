@@ -30,6 +30,33 @@ issue-{issue_number}-{short-description}
 - Add descriptive suffix with hyphens (no spaces)
 - Keep descriptions concise but meaningful
 
+**Worktree-style branches** are also accepted, where the issue number follows a namespace
+segment instead of starting the ref:
+
+- `nicobytes/36850-upgrade-github-actions-to-node-24-runtime-majors`
+- `oidacra/37132-picker-per-host`
+
+The digits must come directly after the `/`.
+
+### Linking a PR to its issue
+
+Linking an issue is optional: no CI check blocks a PR without one. When the PR does work on
+an issue, reference it in the PR body:
+
+| Form | Effect on merge |
+|---|---|
+| `Fixes #123`, `Closes #123`, `Resolves #123` | Issue is **closed** |
+| `Fixes org/repo#123`, or the full issue URL | Cross-repo issue is closed |
+| `Refs #123`, `Part of #123`, `Related to #123` | Issue **stays open**; the PR shows in its timeline |
+
+Use a non-closing form when the PR advances an issue that a *later* PR actually resolves — a
+Spec-Kit PR 1 carries the spec for an issue that PR 2 does the work for, so a closing keyword
+there would retire the issue while the implementation is still unwritten.
+
+After the merge, `.github/workflows/issue_comp_link-pr-to-issue.yml` appends
+`This PR fixes: #N` to the body of a PR whose branch starts with `N-` or `issue-N-`, so the
+link is recorded on the PR. It never fails the PR.
+
 ### Commit and PR Title Strategy
 
 #### Individual Commit Messages
@@ -240,10 +267,10 @@ When working on Angular frontend code:
 3. **Build Commands**:
    ```bash
    # Development server
-   cd core-web && nx run dotcms-ui:serve
+   cd core-web && pnpm nx run dotcms-ui:serve
    
    # Run tests
-   cd core-web && nx run dotcms-ui:test
+   cd core-web && pnpm nx run dotcms-ui:test
    ```
 
 ### Cross-Domain Changes
@@ -372,7 +399,7 @@ git push origin issue-12345-short-description
 ./mvnw install -pl :dotcms-core -DskipTests
 
 # Frontend development
-cd core-web && nx run dotcms-ui:serve
+cd core-web && pnpm nx run dotcms-ui:serve
 
 # Full build with tests
 ./mvnw clean install

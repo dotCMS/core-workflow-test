@@ -1,4 +1,4 @@
-import { Component, inject, input, output, signal } from '@angular/core';
+import { Component, inject, input, output, signal, ChangeDetectionStrategy } from '@angular/core';
 
 import { ButtonModule } from 'primeng/button';
 import { PanelModule } from 'primeng/panel';
@@ -10,13 +10,14 @@ import { DotMessagePipe } from '@dotcms/ui';
 
 import { DotPagesCardComponent } from './dot-pages-card/dot-pages-card.component';
 
-import { LOCAL_STORAGE_FAVORITES_PANEL_KEY } from '../dot-pages-store/dot-pages.store';
 import { DotActionsMenuEventParams } from '../dot-pages.component';
+import { LOCAL_STORAGE_FAVORITES_PANEL_KEY } from '../dot-pages.constants';
 
 @Component({
     selector: 'dot-page-favorites-panel',
     templateUrl: './dot-page-favorites-panel.component.html',
     styleUrls: ['./dot-page-favorites-panel.component.scss'],
+    changeDetection: ChangeDetectionStrategy.Eager,
     imports: [
         DotMessagePipe,
         DotPagesCardComponent,

@@ -41,7 +41,12 @@ import com.dotcms.publisher.business.PublishAuditHistory;
 import com.dotcms.publisher.business.PublishAuditStatus;
 import com.dotcms.publisher.endpoint.bean.impl.PushPublishingEndPoint;
 import com.dotcms.publisher.environment.bean.Environment;
+import com.dotcms.enterprise.publishing.staticpublishing.AWSS3Publisher;
+import com.dotcms.enterprise.publishing.staticpublishing.StaticPublisher;
+import com.dotcms.publisher.business.PublisherTestUtil;
+import com.dotcms.publisher.business.PublisherTestUtil.MixedEndpointEnvironment;
 import com.dotcms.publisher.pusher.PushPublisher;
+import com.dotcms.publishing.output.BundleOutput;
 import com.dotcms.publisher.pusher.PushPublisherConfig;
 import com.dotcms.publisher.util.PusheableAsset;
 import com.dotcms.publisher.util.dependencies.DependencyManager;
@@ -49,6 +54,7 @@ import com.dotcms.publishing.manifest.ManifestBuilder;
 import com.dotcms.publishing.manifest.ManifestItem;
 import com.dotcms.publishing.manifest.ManifestItem.ManifestInfoBuilder;
 import com.dotcms.publishing.manifest.ManifestReason;
+import com.dotcms.publishing.output.TarGzipBundleOutput;
 import com.dotcms.test.util.FileTestUtil;
 import com.dotcms.util.IntegrationTestInitService;
 import com.dotcms.variant.model.Variant;
@@ -100,6 +106,7 @@ import org.junit.runner.RunWith;
 import java.io.BufferedInputStream;
 import java.io.BufferedReader;
 import java.io.File;
+import java.io.FileFilter;
 import java.io.FileInputStream;
 import java.io.FileReader;
 import java.io.IOException;
@@ -117,14 +124,17 @@ import java.util.Collections;
 import java.util.HashMap;
 import java.util.HashSet;
 import java.util.List;
+import java.util.stream.Stream;
 import java.util.Map;
 import java.util.Set;
+import java.util.TreeSet;
 import java.util.stream.Collectors;
 
 import static com.dotcms.util.CollectionsUtils.list;
 import static com.dotcms.util.CollectionsUtils.set;
 import static com.dotcms.variant.VariantAPI.DEFAULT_VARIANT;
 import static org.junit.Assert.assertEquals;
+import static org.junit.Assert.assertFalse;
 import static org.junit.Assert.assertTrue;
 
 
@@ -1378,6 +1388,186 @@ public class PublisherAPIImplTest {
     }
 
     /**
+     * Method to test: {@link PublisherAPIImpl#copyNewlyShippedFilters(File)} <p>
+     * Given Scenario: An "upgraded" environment already has a filters directory holding every
+     * shipped PP Filter except one (simulating a filter added in a later dotCMS release), with no
+     * {@code .shipped-filters} marker yet, and one of the pre-existing filters has been
+     * customer-edited. <p>
+     * Expected Result: The missing shipped filter is copied in, the customer-edited filter is left
+     * byte-for-byte untouched, and the marker file records every shipped filename afterward —
+     * addresses the PR #37909 review finding that a filter shipped in a later release never
+     * reached an environment whose filters directory predates it.
+     */
+    @Test
+    public void test_copyNewlyShippedFilters_copies_new_shipped_filter_into_upgraded_directory() throws IOException {
+        final PublisherAPIImpl publisherAPI = new PublisherAPIImpl();
+        final Path tempDir = Files.createTempDirectory("pp-filters-upgrade-test");
+        final String systemFiltersPathString = Config.CONTEXT.getRealPath(
+                File.separator + "WEB-INF" + File.separator + "publishing-filters" + File.separator);
+
+        final List<Path> shippedFilters;
+        try (final Stream<Path> list = Files.list(Paths.get(systemFiltersPathString))) {
+            shippedFilters = list.collect(Collectors.toList());
+        }
+        Assert.assertTrue("Expected at least 2 shipped filters to exercise this test",
+                shippedFilters.size() > 1);
+
+        final String missingFilterName = shippedFilters.get(0).getFileName().toString();
+        final Path preExistingFilter = shippedFilters.get(1);
+        final String preExistingFilterName = preExistingFilter.getFileName().toString();
+        final String preExistingContent = "# customer-edited, must never be overwritten\n";
+
+        // Simulate the upgraded environment: every shipped filter already present except one, no
+        // marker file -- as if this directory predates the new filter being added.
+        for (final Path shipped : shippedFilters) {
+            final String name = shipped.getFileName().toString();
+            if (name.equals(missingFilterName)) {
+                continue;
+            }
+            if (name.equals(preExistingFilterName)) {
+                Files.write(tempDir.resolve(name), preExistingContent.getBytes());
+            } else {
+                Files.copy(shipped, tempDir.resolve(name));
+            }
+        }
+
+        publisherAPI.copyNewlyShippedFilters(tempDir.toFile());
+
+        Assert.assertTrue("The filter missing from the upgraded directory should now be copied in",
+                tempDir.resolve(missingFilterName).toFile().exists());
+        Assert.assertEquals("A filter that already existed must not be overwritten",
+                preExistingContent, new String(Files.readAllBytes(tempDir.resolve(preExistingFilterName))));
+
+        final List<String> marker = Files.readAllLines(tempDir.resolve(".shipped-filters"));
+        Assert.assertTrue("The marker must record the newly-copied filter", marker.contains(missingFilterName));
+        Assert.assertTrue("The marker must record the pre-existing filter too", marker.contains(preExistingFilterName));
+    }
+
+    /**
+     * Method to test: {@link PublisherAPIImpl#copyNewlyShippedFilters(File)} <p>
+     * Given Scenario: A fresh directory is first synced (bootstrapping the marker with every
+     * currently-shipped filter), then a user deliberately deletes one shipped filter, then the
+     * sync runs again (simulating a restart). <p>
+     * Expected Result: The deliberately-deleted filter is NOT recreated on the second run, since
+     * its name is already recorded in the marker from the first run.
+     */
+    @Test
+    public void test_copyNewlyShippedFilters_does_not_recreate_a_deliberately_deleted_filter() throws IOException {
+        final PublisherAPIImpl publisherAPI = new PublisherAPIImpl();
+        final Path tempDir = Files.createTempDirectory("pp-filters-deletion-test");
+
+        // First run: fresh directory, bootstraps the marker and copies every shipped filter in.
+        publisherAPI.copyNewlyShippedFilters(tempDir.toFile());
+
+        final String systemFiltersPathString = Config.CONTEXT.getRealPath(
+                File.separator + "WEB-INF" + File.separator + "publishing-filters" + File.separator);
+        final String deletedFilterName;
+        try (final Stream<Path> list = Files.list(Paths.get(systemFiltersPathString))) {
+            deletedFilterName = list.findFirst()
+                    .orElseThrow(() -> new IllegalStateException("No shipped PP filters found"))
+                    .getFileName().toString();
+        }
+
+        Assert.assertTrue("Precondition: the filter must exist after the first sync",
+                tempDir.resolve(deletedFilterName).toFile().exists());
+        Assert.assertTrue("Simulating the user deliberately deleting a shipped filter",
+                tempDir.resolve(deletedFilterName).toFile().delete());
+
+        // Second run (e.g. a restart) must respect the deliberate deletion.
+        publisherAPI.copyNewlyShippedFilters(tempDir.toFile());
+
+        Assert.assertFalse("A deliberately-deleted shipped filter must not be recreated",
+                tempDir.resolve(deletedFilterName).toFile().exists());
+    }
+
+    /**
+     * Method to test: {@link PublisherAPIImpl#copyNewlyShippedFilters(File)} <p>
+     * Given Scenario: {@code basePath} does not exist as a directory on the first sync, so every
+     * {@code Files.copy} call fails with a {@link java.nio.file.NoSuchFileException} (a copy
+     * failure that is deterministic and independent of OS file permissions or the user the test
+     * runs as, unlike a read-only-directory simulation). The directory is then created and the
+     * sync runs a second time (simulating the next startup). <p>
+     * Expected Result: No filter is recorded in the marker after the failed first attempt, so the
+     * second run retries and successfully copies every shipped filter in -- addresses the PR
+     * #37909 review finding that a transient copy failure used to permanently strand a filter by
+     * marking it "shipped" even though it was never actually written to disk.
+     */
+    @Test
+    public void test_copyNewlyShippedFilters_retries_after_a_failed_copy() throws IOException {
+        final PublisherAPIImpl publisherAPI = new PublisherAPIImpl();
+        final Path parentDir = Files.createTempDirectory("pp-filters-retry-test");
+        final Path tempDir = parentDir.resolve("filters-dir-not-created-yet");
+
+        final String systemFiltersPathString = Config.CONTEXT.getRealPath(
+                File.separator + "WEB-INF" + File.separator + "publishing-filters" + File.separator);
+        final String filterName;
+        try (final Stream<Path> list = Files.list(Paths.get(systemFiltersPathString))) {
+            filterName = list.findFirst()
+                    .orElseThrow(() -> new IllegalStateException("No shipped PP filters found"))
+                    .getFileName().toString();
+        }
+
+        // First run: tempDir's parent-in-chain does not exist, so every Files.copy call fails.
+        // The failure must be caught internally rather than thrown out of the method.
+        publisherAPI.copyNewlyShippedFilters(tempDir.toFile());
+
+        Assert.assertFalse("The directory must still not exist since nothing could be written into it",
+                tempDir.resolve(filterName).toFile().exists());
+
+        // Second run (e.g. the next startup): create the directory so the copy can now succeed.
+        Files.createDirectories(tempDir);
+        publisherAPI.copyNewlyShippedFilters(tempDir.toFile());
+
+        Assert.assertTrue("The filter must be copied in once the directory actually exists",
+                tempDir.resolve(filterName).toFile().exists());
+        final List<String> marker = Files.readAllLines(tempDir.resolve(".shipped-filters"));
+        Assert.assertTrue("The marker must record the filter only after it was actually copied",
+                marker.contains(filterName));
+    }
+
+    /**
+     * Method to test: {@link PublisherAPIImpl#copyNewlyShippedFilters(File)} <p>
+     * Given Scenario: A directory is first synced normally (bootstrapping the marker), a shipped
+     * filter is then deliberately deleted, and the {@code .shipped-filters} marker is then
+     * corrupted by replacing it with a directory -- guaranteeing {@code Files.readAllLines} throws
+     * an {@link java.io.IOException}, regardless of OS permissions or the user the test runs as. <p>
+     * Expected Result: The sync fails closed and copies nothing on that run, so the deliberately
+     * deleted filter is NOT resurrected -- addresses the PR #37909 review finding that an
+     * unreadable (vs. simply absent) marker was being silently treated as empty, which would have
+     * re-copied every missing filter including ones a user had deleted on purpose.
+     */
+    @Test
+    public void test_copyNewlyShippedFilters_fails_closed_when_marker_is_unreadable() throws IOException {
+        final PublisherAPIImpl publisherAPI = new PublisherAPIImpl();
+        final Path tempDir = Files.createTempDirectory("pp-filters-corrupt-marker-test");
+
+        // First run: fresh directory, bootstraps the marker and copies every shipped filter in.
+        publisherAPI.copyNewlyShippedFilters(tempDir.toFile());
+
+        final String systemFiltersPathString = Config.CONTEXT.getRealPath(
+                File.separator + "WEB-INF" + File.separator + "publishing-filters" + File.separator);
+        final String deletedFilterName;
+        try (final Stream<Path> list = Files.list(Paths.get(systemFiltersPathString))) {
+            deletedFilterName = list.findFirst()
+                    .orElseThrow(() -> new IllegalStateException("No shipped PP filters found"))
+                    .getFileName().toString();
+        }
+        Assert.assertTrue("Simulating the user deliberately deleting a shipped filter",
+                tempDir.resolve(deletedFilterName).toFile().delete());
+
+        final Path markerPath = tempDir.resolve(".shipped-filters");
+        Files.delete(markerPath);
+        Files.createDirectory(markerPath);
+
+        // Second run (e.g. a restart) must fail closed rather than treat the unreadable marker as
+        // empty, which would otherwise silently resurrect the deliberate deletion.
+        publisherAPI.copyNewlyShippedFilters(tempDir.toFile());
+
+        Assert.assertFalse("A deliberately-deleted shipped filter must not be resurrected by a corrupt marker",
+                tempDir.resolve(deletedFilterName).toFile().exists());
+    }
+
+    /**
      * Tests All filter related methods
      *  First we mock real assets-path.
      *  then we create a brand-new descriptor file then we..
@@ -1451,5 +1641,353 @@ public class PublisherAPIImplTest {
             Config.setProperty("ASSET_REAL_PATH", realAssetsRootPath);
         }
 
+    }
+
+    /**
+     * Method to Test: {@link PublisherAPIImpl#publish(PublisherConfig)}
+     * When: a bundle is published for the first time (audit {@code numTries} 0) to an environment with
+     * an {@code http} and a {@code static} endpoint, running {@link PushPublisher} first and then
+     * {@link StaticPublisher}
+     * Should: build the static bundle. Today the push publisher raises {@code numTries} before the
+     * static publisher is evaluated, so the static one is treated as a retry and its (empty) bundle
+     * directory is reused (issue #34434).
+     */
+    @Test
+    public void test_publish_firstAttempt_pushThenStatic_buildsStaticBundle() throws Exception {
+        assertStaticBundleBuilt(publishers(PushPublisher.class, StaticPublisher.class));
+    }
+
+    /**
+     * Method to Test: {@link PublisherAPIImpl#publish(PublisherConfig)}
+     * When: the same first attempt, running {@link StaticPublisher} first and then {@link PushPublisher}
+     * Should: build the static bundle (this order already worked before the fix; it guards that the
+     * fix keeps it working)
+     */
+    @Test
+    public void test_publish_firstAttempt_staticThenPush_buildsStaticBundle() throws Exception {
+        assertStaticBundleBuilt(publishers(StaticPublisher.class, PushPublisher.class));
+    }
+
+    /**
+     * Method to Test: {@link PublisherAPIImpl#publish(PublisherConfig)}
+     * When: a first attempt runs {@link StaticPublisher} and {@link AWSS3Publisher} in both orders
+     * Should: leave the shared static bundle directory ({@code <bundleId>-static}, both publishers use
+     * it) with content. This is a regression guard: because both publishers share the directory it
+     * cannot fail before the fix, and no AWS access is needed since the S3 endpoint result is not
+     * asserted.
+     */
+    @Test
+    public void test_publish_firstAttempt_staticAndS3_buildsSharedStaticBundle() throws Exception {
+        assertStaticBundleBuilt(publishers(StaticPublisher.class, AWSS3Publisher.class));
+        assertStaticBundleBuilt(publishers(AWSS3Publisher.class, StaticPublisher.class));
+    }
+
+    /**
+     * Method to Test: {@link PublisherAPIImpl#publish(PublisherConfig)}
+     * When: a real retry (audit {@code numTries} above 0) finds a bundle that already has content
+     * Should: not run the bundlers again, so the existing files are reused untouched
+     */
+    @Test
+    public void test_publish_realRetry_reusesExistingBundle() throws Exception {
+        final MixedEndpointEnvironment fixture = PublisherTestUtil.createMixedEndpointEnvironment(
+                publishers(StaticPublisher.class), false);
+        try {
+            markAsRetry(fixture);
+            final File staticRoot = staticBundleRoot(fixture);
+            final File marker = new File(staticRoot, "marker.txt");
+            assertTrue(marker.createNewFile());
+
+            new PublisherAPIImpl().publish(fixture.config);
+
+            final List<File> files = filesIn(staticRoot);
+            assertEquals("The bundlers must not run on a real retry: " + files, 1, files.size());
+            assertTrue(marker.exists());
+        } finally {
+            fixture.cleanUp();
+        }
+    }
+
+    /**
+     * Method to Test: {@link PublisherAPIImpl#publish(PublisherConfig)}
+     * When: a real retry finds that the bundle directory was deleted
+     * Should: rebuild the bundle instead of publishing an empty one
+     */
+    @Test
+    public void test_publish_realRetry_deletedBundle_rebuildsIt() throws Exception {
+        final MixedEndpointEnvironment fixture = PublisherTestUtil.createMixedEndpointEnvironment(
+                publishers(StaticPublisher.class), false);
+        try {
+            markAsRetry(fixture);
+            final File staticRoot = staticBundleRoot(fixture);
+            org.apache.commons.io.FileUtils.deleteDirectory(staticRoot);
+
+            new PublisherAPIImpl().publish(fixture.config);
+
+            assertTrue("The deleted bundle must be rebuilt: " + filesIn(staticRoot),
+                    filesIn(staticRoot).size() > 1);
+        } finally {
+            fixture.cleanUp();
+        }
+    }
+
+    /**
+     * Method to Test: {@link PublisherAPIImpl#publish(PublisherConfig)}
+     * When: a real retry finds the shared static bundle directory deleted, and two publishers that
+     * share that directory run one after the other, each with a bundler of its own (this is the
+     * S3 then static case, where only the static publisher has the folder bundler)
+     * Should: run the bundlers of both publishers. Today the first publisher rebuilds the directory,
+     * the second one finds it with content and skips its own bundlers (issue #34434).
+     */
+    @Test
+    public void test_publish_realRetry_deletedSharedBundle_bothPublishersRunTheirBundlers()
+            throws Exception {
+        final MixedEndpointEnvironment fixture = PublisherTestUtil.createMixedEndpointEnvironment(
+                publishers(FirstSharedDirPublisher.class, SecondSharedDirPublisher.class), false);
+        try {
+            markAsRetry(fixture);
+            final File staticRoot = staticBundleRoot(fixture);
+            org.apache.commons.io.FileUtils.deleteDirectory(staticRoot);
+
+            new PublisherAPIImpl().publish(fixture.config);
+
+            assertTrue("The first publisher's bundler must run: " + filesIn(staticRoot),
+                    new File(staticRoot, FirstSharedDirPublisher.MARKER).exists());
+            assertTrue("The second publisher's bundler must run too: " + filesIn(staticRoot),
+                    new File(staticRoot, SecondSharedDirPublisher.MARKER).exists());
+        } finally {
+            fixture.cleanUp();
+        }
+    }
+
+    /**
+     * Method to Test: {@link PublisherAPIImpl#publish(PublisherConfig)}
+     * When: a real retry finds the shared bundle directory with content, with two publishers that
+     * share it
+     * Should: not run the bundlers of either, so the existing bundle is reused (guards that the
+     * rebuild tracking does not turn every retry into a rebuild)
+     */
+    @Test
+    public void test_publish_realRetry_existingSharedBundle_noPublisherRebuildsIt()
+            throws Exception {
+        final MixedEndpointEnvironment fixture = PublisherTestUtil.createMixedEndpointEnvironment(
+                publishers(FirstSharedDirPublisher.class, SecondSharedDirPublisher.class), false);
+        try {
+            markAsRetry(fixture);
+            final File staticRoot = staticBundleRoot(fixture);
+            assertTrue(staticRoot.mkdirs() || staticRoot.exists());
+            assertTrue(new File(staticRoot, "marker.txt").createNewFile());
+
+            new PublisherAPIImpl().publish(fixture.config);
+
+            assertFalse(new File(staticRoot, FirstSharedDirPublisher.MARKER).exists());
+            assertFalse(new File(staticRoot, SecondSharedDirPublisher.MARKER).exists());
+        } finally {
+            fixture.cleanUp();
+        }
+    }
+
+    /**
+     * Method to Test: {@link PublisherAPIImpl#publish(PublisherConfig)}
+     * When: {@code STATIC_PUBLISHING_GENERATE_TAR_GZ} is on, {@link StaticPublisher} runs before
+     * {@link PushPublisher} (the order {@code PublisherQueueJob} uses), and a real retry follows a
+     * first run that built the push archive
+     * Should: leave the push bundle in {@code <bundlePath>/<bundleId>.tar.gz}, the file push sends to
+     * the receiver. Today the static compression writes its own archive to that same path before
+     * push runs, and push reuses it on the retry, so the receiver gets the static archive
+     * (issue #34434).
+     */
+    @Test
+    public void test_publish_realRetry_staticArchiveOn_pushSendsItsOwnBundle() throws Exception {
+        final boolean generateTarGz =
+                Config.getBooleanProperty("STATIC_PUBLISHING_GENERATE_TAR_GZ", false);
+        Config.setProperty("STATIC_PUBLISHING_GENERATE_TAR_GZ", true);
+        final MixedEndpointEnvironment fixture = PublisherTestUtil.createMixedEndpointEnvironment(
+                publishers(StaticPublisher.class, PushPublisher.class), false);
+        try {
+            final File pushArchive =
+                    TarGzipBundleOutput.getBundleTarGzipFile(fixture.bundle.getId());
+
+            // First run: push always builds its own archive, overwriting the static one
+            new PublisherAPIImpl().publish(fixture.config);
+            assertTrue("The first run must build the push archive", pushArchive.exists());
+            final Set<String> pushEntries = archiveEntries(pushArchive);
+
+            // The queue job builds a new config for every run; reusing the first one would carry its
+            // already-added assets over, and the rebuilt bundle would then have no manifest
+            markAsRetry(fixture);
+            new PublisherAPIImpl().publish(newRunConfig(fixture.config));
+
+            assertEquals("On a retry push must send its own bundle, not the static archive",
+                    pushEntries, archiveEntries(pushArchive));
+        } finally {
+            Config.setProperty("STATIC_PUBLISHING_GENERATE_TAR_GZ", generateTarGz);
+            org.apache.commons.io.FileUtils.deleteQuietly(
+                    TarGzipBundleOutput.getBundleTarGzipFile(fixture.bundle.getId()));
+            fixture.cleanUp();
+        }
+    }
+
+    /**
+     * Builds the config of a new publish run for the same bundle, as {@code PublisherQueueJob} does
+     * on every run, so nothing the previous run collected is carried over.
+     *
+     * @param previous the config of the earlier run
+     * @return a new {@link PushPublisherConfig} for the same bundle, assets and publishers
+     */
+    private static PushPublisherConfig newRunConfig(final PushPublisherConfig previous) {
+        final PushPublisherConfig config = new PushPublisherConfig();
+        config.setId(previous.getId());
+        config.setPublishers(new ArrayList<>(previous.getPublishers()));
+        config.setLanguages(previous.getLanguages());
+        config.setAssets(previous.getAssets());
+        config.setOperation(previous.getOperation());
+        config.setDownloading(previous.isDownloading());
+        config.setLuceneQueries(previous.getLuceneQueries());
+        return config;
+    }
+
+    /**
+     * Reads the names of the files in a tar.gz archive, without a leading {@code ./} or {@code /},
+     * so archives written by different code can be compared.
+     *
+     * @param archive the tar.gz file to read
+     * @return the sorted file names, directories left out
+     * @throws IOException the archive could not be read
+     */
+    private static Set<String> archiveEntries(final File archive) throws IOException {
+        final Set<String> names = new TreeSet<>();
+        try (InputStream in = new BufferedInputStream(Files.newInputStream(archive.toPath()));
+                GzipCompressorInputStream gzip = new GzipCompressorInputStream(in);
+                TarArchiveInputStream tar = new TarArchiveInputStream(gzip)) {
+            TarArchiveEntry entry;
+            while ((entry = tar.getNextTarEntry()) != null) {
+                if (!entry.isDirectory()) {
+                    names.add(entry.getName().replaceFirst("^\\./", "").replaceFirst("^/", ""));
+                }
+            }
+        }
+        return names;
+    }
+
+    /** Test publisher whose only bundler leaves a marker directory in the shared static bundle. */
+    public static class FirstSharedDirPublisher extends Publisher {
+        static final String MARKER = "first-publisher";
+
+        @Override
+        public PublisherConfig init(final PublisherConfig config) throws DotPublishingException {
+            try {
+                final PublisherConfig staticConfig = (PublisherConfig) config.clone();
+                staticConfig.setStatic(true);
+                return super.init(staticConfig);
+            } catch (final CloneNotSupportedException e) {
+                throw new DotPublishingException(e.getMessage());
+            }
+        }
+
+        @Override
+        public PublisherConfig process(final PublishStatus status) {
+            return config;
+        }
+
+        @Override
+        public List<Class> getBundlers() {
+            return Collections.singletonList(FirstMarkerBundler.class);
+        }
+    }
+
+    /** Same as {@link FirstSharedDirPublisher}, with a different marker. */
+    public static class SecondSharedDirPublisher extends FirstSharedDirPublisher {
+        static final String MARKER = "second-publisher";
+
+        @Override
+        public List<Class> getBundlers() {
+            return Collections.singletonList(SecondMarkerBundler.class);
+        }
+    }
+
+    /** Bundler that writes the {@link FirstSharedDirPublisher#MARKER} directory. */
+    public static class FirstMarkerBundler extends MarkerBundler {
+        public FirstMarkerBundler() {
+            super(FirstSharedDirPublisher.MARKER);
+        }
+    }
+
+    /** Bundler that writes the {@link SecondSharedDirPublisher#MARKER} directory. */
+    public static class SecondMarkerBundler extends MarkerBundler {
+        public SecondMarkerBundler() {
+            super(SecondSharedDirPublisher.MARKER);
+        }
+    }
+
+    /** Bundler that only creates one directory in the bundle output. */
+    public abstract static class MarkerBundler implements IBundler {
+        private final String marker;
+
+        protected MarkerBundler(final String marker) {
+            this.marker = marker;
+        }
+
+        @Override
+        public String getName() {
+            return marker;
+        }
+
+        @Override
+        public void setConfig(final PublisherConfig pc) {
+        }
+
+        @Override
+        public void setPublisher(final IPublisher publisher) {
+        }
+
+        @Override
+        public void generate(final BundleOutput output, final BundlerStatus status) {
+            output.mkdirs(File.separator + marker);
+        }
+
+        @Override
+        public FileFilter getFileFilter() {
+            return null;
+        }
+    }
+
+    @SafeVarargs
+    private static List<Class<? extends Publisher>> publishers(
+            final Class<? extends Publisher>... publishers) {
+        return Arrays.asList(publishers);
+    }
+
+    private static void assertStaticBundleBuilt(final List<Class<? extends Publisher>> publishers)
+            throws Exception {
+        final MixedEndpointEnvironment fixture =
+                PublisherTestUtil.createMixedEndpointEnvironment(publishers, false);
+        try {
+            new PublisherAPIImpl().publish(fixture.config);
+
+            final List<File> files = filesIn(staticBundleRoot(fixture));
+            assertTrue("The static bundle must have content for the order " + publishers
+                    + " but holds " + files, files.size() > 1);
+        } finally {
+            fixture.cleanUp();
+        }
+    }
+
+    private static void markAsRetry(final MixedEndpointEnvironment fixture) throws Exception {
+        final PublishAuditAPI auditAPI = PublishAuditAPI.getInstance();
+        final PublishAuditHistory history = auditAPI.getPublishAuditStatus(
+                fixture.bundle.getId()).getStatusPojo();
+        history.setNumTries(1);
+        auditAPI.updatePublishAuditStatus(fixture.bundle.getId(),
+                PublishAuditStatus.Status.FAILED_TO_PUBLISH, history);
+    }
+
+    private static File staticBundleRoot(final MixedEndpointEnvironment fixture) throws Exception {
+        final PublisherConfig staticConfig = (PublisherConfig) fixture.config.clone();
+        staticConfig.setStatic(true);
+        return BundlerUtil.getBundleRoot(staticConfig);
+    }
+
+    private static List<File> filesIn(final File directory) {
+        return new ArrayList<>(org.apache.commons.io.FileUtils.listFiles(directory, null, true));
     }
 }

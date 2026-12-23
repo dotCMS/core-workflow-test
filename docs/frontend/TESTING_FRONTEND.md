@@ -3,15 +3,15 @@
 This document follows [ANGULAR_STANDARDS.md](./ANGULAR_STANDARDS.md): use the `$` prefix for signals in component examples, `setInput()` for inputs, `byTestId()` for selection, and Spectator as the single testing harness.
 
 ## Tech Stack for Testing
-- **Testing Framework**: Jest or Vitest
-- **Testing Library**: **Spectator (required)** — use `@ngneat/spectator` with `@ngneat/spectator/jest` (Jest) or `@ngneat/spectator` (Vitest)
-- **Coverage Tool**: Jest Coverage / Vitest coverage
-- **Mocking**: Jest/Vitest + `mockProvider` from Spectator; **domain mocks** from `@dotcms/utils-testing` (createFake functions)
+- **Testing Framework**: Vitest
+- **Testing Library**: **Spectator (required)** — use `@openng/spectator` with the `@openng/spectator/vitest` entry point
+- **Coverage Tool**: Vitest Coverage
+- **Mocking**: Vitest + `mockProvider` from Spectator; **domain mocks** from `@dotcms/utils-testing` (createFake functions)
 - **E2E**: Playwright (when needed)
 
 ## Spectator API (Required)
 
-Always use Spectator with Jest or Vitest via the `@ngneat/spectator` package. Use these APIs consistently:
+Always use Spectator with Vitest via the `@openng/spectator` package. Use these APIs consistently:
 
 | API | Use for |
 |-----|--------|
@@ -63,8 +63,8 @@ component-name/
 Use **`createComponentFactory`** to create the factory, the **`Spectator`** class to type the instance, **`mockProvider`** for mocks, **`byTestId`** for selection, **`setInput`** for inputs, **`detectChanges`** after changes, and **`click`** for user actions.
 
 ```typescript
-import { createComponentFactory, Spectator, byTestId } from '@ngneat/spectator/jest';
-import { mockProvider } from '@ngneat/spectator/jest';
+import { createComponentFactory, Spectator, byTestId } from '@openng/spectator/vitest';
+import { mockProvider } from '@openng/spectator/vitest';
 import { of, throwError } from 'rxjs';
 
 describe('DotMyComponent', () => {
@@ -76,9 +76,9 @@ describe('DotMyComponent', () => {
     imports: [CommonModule, DotTestingModule],
     providers: [
       mockProvider(MyService, {
-        getItems: jest.fn().mockReturnValue(of(mockItems)),
-        saveItem: jest.fn().mockReturnValue(of(mockItem)),
-        deleteItem: jest.fn().mockReturnValue(of(undefined))
+        getItems: vi.fn().mockReturnValue(of(mockItems)),
+        saveItem: vi.fn().mockReturnValue(of(mockItem)),
+        deleteItem: vi.fn().mockReturnValue(of(undefined))
       })
     ]
   });
@@ -96,7 +96,7 @@ describe('DotMyComponent', () => {
 });
 ```
 
-For **Vitest**, use `@ngneat/spectator` (or the Vitest-specific entry if your version provides one) and replace `jest.fn()` with `vi.fn()`.
+`core-web` standardizes on **Vitest** — always import from `@openng/spectator/vitest`, never the package root or the `/vitest` entry point.
 
 ### Required Testing Patterns
 
@@ -132,7 +132,7 @@ Use **`click`** with **`byTestId`** to trigger the action; assert on the output 
 ```typescript
 it('should emit output when item is selected', () => {
   const item = mockItems[0];
-  const emitSpy = jest.spyOn(spectator.component.$itemSelected, 'emit');
+  const emitSpy = vi.spyOn(spectator.component.$itemSelected, 'emit');
 
   spectator.click(byTestId(`item-${item.id}`));
 
@@ -160,6 +160,9 @@ it('should handle user interactions', () => {
 ## Element Selection Patterns
 
 ### Data-TestId Naming Convention (Required)
+
+Write the attribute **all lowercase**: `data-testid`, never `data-testId`. HTML attribute names
+are case-insensitive, so both work, but one spelling keeps searches and reviews reliable.
 
 **ALWAYS use data-testid for element selection following this format:**
 ```
@@ -230,8 +233,7 @@ Templates should expose `data-testid` on interactive and assertable elements so 
 @Component({
   selector: 'dot-form',
   imports: [CommonModule, ReactiveFormsModule],
-  templateUrl: './dot-form.component.html',
-  changeDetection: ChangeDetectionStrategy.OnPush
+  templateUrl: './dot-form.component.html'
 })
 export class DotFormComponent {
   readonly formGroup = this.fb.group({ name: [''], status: ['active'] });
@@ -301,8 +303,8 @@ it('should compute filtered items correctly', () => {
 Use **`createServiceFactory`** from Spectator for service tests so you get a typed **`SpectatorService<MyService>`** and consistent setup with **`mockProvider`**.
 
 ```typescript
-import { createServiceFactory, SpectatorService } from '@ngneat/spectator/jest';
-import { mockProvider } from '@ngneat/spectator/jest';
+import { createServiceFactory, SpectatorService } from '@openng/spectator/vitest';
+import { mockProvider } from '@openng/spectator/vitest';
 import { of, throwError } from 'rxjs';
 import { MyService } from './my.service';
 import { HttpClient } from '@angular/common/http';
@@ -354,7 +356,7 @@ When not using `createServiceFactory`, still use **`mockProvider`** for dependen
 ```typescript
 beforeEach(() => {
   TestBed.configureTestingModule({
-    providers: [MyService, mockProvider(HttpClient, { get: jest.fn().mockReturnValue(of([])) })]
+    providers: [MyService, mockProvider(HttpClient, { get: vi.fn().mockReturnValue(of([])) })]
   });
   service = TestBed.inject(MyService);
 });
@@ -362,32 +364,36 @@ beforeEach(() => {
 
 ## CSS Class Testing
 
+Test what the user sees, not how it is styled. Don't assert Tailwind or layout classes
+(`flex`, `gap-2`, `text-sm`): they change with every restyle and prove nothing about behavior.
+Assert a class only when the class **is** the state: an active, selected or disabled modifier,
+or the icon font class that makes an icon render.
+
 ### Class Assertion Pattern
-Use **`detectChanges`** after changing state so the template updates. Use **separate string arguments** for `toHaveClass` (per ANGULAR_STANDARDS). Component signals use `$` prefix.
+Drive the state change through the UI, call **`detectChanges`**, and use **separate string
+arguments** for `toHaveClass`.
 
 ```typescript
-it('should apply correct CSS classes', () => {
+it('marks the card active when it is clicked', () => {
+  // Icons are Material Symbols: the class is what renders the icon, the icon name is text content
   const icon = spectator.query(byTestId('status-icon'));
-  expect(icon).toHaveClass('pi', 'pi-check');
+  expect(icon).toHaveClass('material-symbols-outlined');
+  expect(icon).toHaveText('check_circle');
 
-  spectator.component.$isActive.set(true);
+  const card = spectator.query(byTestId('item-card'));
+  expect(card).not.toHaveClass('item-card--active');
+
+  spectator.click(card);
   spectator.detectChanges();
 
-  const item = spectator.query(byTestId('item-card'));
-  expect(item).toHaveClass('item-card', 'item-card--active');
-
-  spectator.component.$isActive.set(false);
-  spectator.detectChanges();
-
-  expect(item).toHaveClass('item-card');
-  expect(item).not.toHaveClass('item-card--active');
+  expect(card).toHaveClass('item-card--active');
 });
+
+// ❌ Don't assert styling classes
+expect(card).toHaveClass('flex', 'gap-2', 'rounded-md'); // WRONG: a restyle breaks it, no behavior is tested
 
 // ❌ Don't use object notation for class testing
-it('should NOT test classes like this', () => {
-  const element = spectator.query(byTestId('element'));
-  expect(element).toHaveClass({ pi: true, 'pi-check': true }); // WRONG
-});
+expect(card).toHaveClass({ 'item-card--active': true }); // WRONG
 ```
 
 ## Form Testing Patterns
@@ -471,7 +477,7 @@ describe('DotFeatureContainer Integration', () => {
     ],
     providers: [
       mockProvider(FeatureService, {
-        getItems: jest.fn().mockReturnValue(of(mockItems))
+        getItems: vi.fn().mockReturnValue(of(mockItems))
       })
     ]
   });
@@ -574,7 +580,7 @@ it('should call loadData method', () => {
 
 // ✅ Test user interactions and outcomes
 it('should load data when user clicks refresh button', () => {
-    const spy = jest.spyOn(spectator.inject(DotService), 'getData');
+    const spy = vi.spyOn(spectator.inject(DotService), 'getData');
     
     spectator.click(byTestId('refresh-button'));
     
@@ -609,7 +615,7 @@ Verify how users experience error conditions:
 // ✅ Test error states from user perspective
 it('should show error message when server fails', async () => {
     const service = spectator.inject(DotService);
-    jest.spyOn(service, 'getData').mockReturnValue(throwError(() => new Error()));
+    vi.spyOn(service, 'getData').mockReturnValue(throwError(() => new Error()));
 
     spectator.click(byTestId('load-data-button'));
 
@@ -713,6 +719,15 @@ expect(spectator.component['privateMethod']).toHaveBeenCalled();
 
 // ❌ Don't use object notation for class testing
 expect(element).toHaveClass({ class1: true, class2: false });
+
+// ❌ Don't branch inside a test: a branch can skip every assertion
+if (items.length) { expect(list).toBeVisible(); }
+
+// ❌ Don't index mock calls
+expect(saveSpy.mock.calls[0][0]).toEqual(item);
+
+// ❌ Don't add placeholders for tests not written yet
+it.skip('handles the error state', () => {});
 ```
 
 ### Best Practices
@@ -735,11 +750,22 @@ expect(spectator.query(byTestId('success-message'))).toBeVisible();
 
 // ✅ Use separate string arguments for class testing
 expect(element).toHaveClass('class1', 'class2');
+
+// ✅ Assert the call by its arguments
+expect(saveSpy).toHaveBeenCalledWith(item);
 ```
+
+### Type-check before you push
+
+Vitest transpiles specs without type-checking them, and where a project turns type-checking on it
+ignores errors in source files. Green tests therefore say nothing about types, and the dev server
+keeps serving the last bundle that compiled. Before pushing, run `tsc --noEmit -p` on the
+`tsconfig.lib.json` and `tsconfig.spec.json` of every project you changed (or the project's own
+tsconfig files when they are named differently).
 
 ## Location Information
 - **Test files**: Alongside the file under test with `.spec.ts` suffix
 - **Test utilities**: `libs/utils/src/lib/testing/`
 - **Mock data**: Use `@dotcms/utils-testing` createFake functions; fallback to `*.mock.ts` only when no createFake exists
-- **Spectator**: `@ngneat/spectator` (Jest: `@ngneat/spectator/jest`). Use **createComponentFactory**, **createDirectiveFactory**, **createPipeFactory**, **createServiceFactory**, **createHostFactory**, **createRoutingFactory**, **createHttpFactory**, **Spectator**, **byTestId**, **mockProvider**, **detectChanges**, **setInput**, **click** as documented above.
+- **Spectator**: `@openng/spectator` (Vitest: `@openng/spectator/vitest`). Use **createComponentFactory**, **createDirectiveFactory**, **createPipeFactory**, **createServiceFactory**, **createHostFactory**, **createRoutingFactory**, **createHttpFactory**, **Spectator**, **byTestId**, **mockProvider**, **detectChanges**, **setInput**, **click** as documented above.
 - **See also**: [ANGULAR_STANDARDS.md](./ANGULAR_STANDARDS.md), [STATE_MANAGEMENT.md](./STATE_MANAGEMENT.md) (testing stores), [TYPESCRIPT_STANDARDS.md](./TYPESCRIPT_STANDARDS.md), [docs/frontend/README.md](./README.md)

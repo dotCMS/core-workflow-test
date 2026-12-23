@@ -70,6 +70,11 @@ public interface ContentletFactory {
      * @param variant the variant ID to filter the contentlet from the database results
      * @return an {@code Optional<Contentlet>} containing the contentlet if found, or an empty {@code Optional} if not found
      */
+    // The cache-miss surcharge for the single-contentlet path - reaching this method IS the
+    // miss. Only fires for find(inode, variant); the other paths land on
+    // ESContentFactoryImpl.findInDb(String, boolean), which carries its own copy of both the
+    // SQL and this annotation. (The two differ: this one filters by variantId, that one
+    // honours ignoreStoryBlock, so neither can delegate to the other as written.)
     @RequestCost(Price.CONTENT_FROM_DB)
     default Optional<Contentlet> findInDb(final String inode, final String variant) {
         try {
@@ -655,6 +660,18 @@ public interface ContentletFactory {
 	int updateModDate(final Set<String> inodes, User user) throws DotDataException;
 
     Optional<Contentlet> findInDb(String inode) ;
+
+	/**
+	 * Loads the Contentlet with the given inode from the database, skipping the contentlet cache.
+	 *
+	 * @param inode            The inode of the Contentlet.
+	 * @param ignoreStoryBlock If {@code true}, the Story Block values are returned as they are
+	 *                         stored; otherwise the references in them are refreshed for the user
+	 *                         of the current request, as {@link #findInDb(String)} does.
+	 *
+	 * @return The Contentlet, or an empty {@link Optional} if there is none with that inode.
+	 */
+	Optional<Contentlet> findInDb(String inode, boolean ignoreStoryBlock);
 
 	/**
 	 * Creates an ESContentletScroll instance for scroll-based queries.

@@ -1,58 +1,48 @@
-import { Component, OnInit, ViewEncapsulation, inject } from '@angular/core';
+import { Component, OnInit, ViewEncapsulation, ChangeDetectionStrategy } from '@angular/core';
 import { RouterOutlet } from '@angular/router';
 
 import { DotContentCompareDialogComponent } from '@dotcms/portlets/dot-ema/ui';
 
-import { DotCustomEventHandlerService } from '../../../api/services/dot-custom-event-handler/dot-custom-event-handler.service';
-import { DotAlertConfirmComponent } from '../_common/dot-alert-confirm/dot-alert-confirm';
 import { DotDownloadBundleDialogComponent } from '../_common/dot-download-bundle-dialog/dot-download-bundle-dialog.component';
 import { DotGenerateSecurePasswordComponent } from '../_common/dot-generate-secure-password/dot-generate-secure-password.component';
 import { DotPushPublishDialogComponent } from '../_common/dot-push-publish-dialog/dot-push-publish-dialog.component';
 import { DotWizardComponent } from '../_common/dot-wizard/dot-wizard.component';
-import { DotCreateContentletComponent } from '../dot-contentlet-editor/components/dot-create-contentlet/dot-create-contentlet.component';
 // Import standalone components
 import { DotLargeMessageDisplayComponent } from '../dot-large-message-display/dot-large-message-display.component';
 import { DotMessageDisplayComponent } from '../dot-message-display/dot-message-display.component';
 import { DotNavigationComponent } from '../dot-navigation/dot-navigation.component';
+import { DotSidePanelHostComponent } from '../dot-side-panel-host/dot-side-panel-host.component';
 import { DotToolbarComponent } from '../dot-toolbar/dot-toolbar.component';
 
 @Component({
     encapsulation: ViewEncapsulation.None,
     selector: 'dot-main-component',
     templateUrl: './main-legacy.component.html',
+    changeDetection: ChangeDetectionStrategy.Eager,
+    // No PrimeNG MessageService here: this component is an ancestor of every routed portlet, so one
+    // provided here would hide the page editor's route-level one and double its toasts (#38303).
+    // The side panels and their toast live in <dot-side-panel-host>.
     imports: [
         RouterOutlet,
-        DotCreateContentletComponent,
         DotMessageDisplayComponent,
         DotNavigationComponent,
         DotToolbarComponent,
         DotLargeMessageDisplayComponent,
-        DotAlertConfirmComponent,
         DotPushPublishDialogComponent,
         DotDownloadBundleDialogComponent,
         DotWizardComponent,
         DotGenerateSecurePasswordComponent,
-        DotContentCompareDialogComponent
+        DotContentCompareDialogComponent,
+        DotSidePanelHostComponent
     ]
 })
 export class MainComponentLegacyComponent implements OnInit {
-    private dotCustomEventHandlerService = inject(DotCustomEventHandlerService);
-
     ngOnInit(): void {
-        document.body.style.backgroundColor = '';
-        document.body.style.backgroundImage = '';
-        document.body.style.backgroundPosition = '';
-        document.body.style.backgroundRepeat = '';
-        document.body.style.backgroundSize = '';
-    }
-
-    /**
-     * Handle the custom events emmited by the Create Contentlet
-     *
-     * @param CustomEvent $event
-     * @memberof MainComponentLegacyComponent
-     */
-    onCustomEvent($event: CustomEvent): void {
-        this.dotCustomEventHandlerService.handle($event);
+        // Clears the login background, which DotLoginPageComponent sets on the root element.
+        document.documentElement.style.backgroundColor = '';
+        document.documentElement.style.backgroundImage = '';
+        document.documentElement.style.backgroundPosition = '';
+        document.documentElement.style.backgroundRepeat = '';
+        document.documentElement.style.backgroundSize = '';
     }
 }

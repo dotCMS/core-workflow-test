@@ -1,6 +1,7 @@
 package com.dotmarketing.business;
 
 import com.dotcms.rest.api.v1.authentication.DotInvalidTokenException;
+import com.dotcms.util.pagination.OrderDirection;
 import com.dotmarketing.common.util.SQLUtil;
 import com.dotmarketing.exception.DotDataException;
 import com.dotmarketing.exception.DotRuntimeException;
@@ -108,9 +109,10 @@ public interface UserAPI {
 	 * Returns a list of Users in dotCMS that match the specified search criteria. It's worth noting that this method
 	 * WILL hit the database EVERY time.
 	 *
-	 * @param filter          Any character sequence that might be present in the combination of a User's first and last
-	 *                        name. For example, for a {@code filter} value of {@code "hn Do"}, the User named {@code
-	 *                        "John Doe"} will match this filter.
+	 * @param filter          Any character sequence that might be present in a User's ID, first name, last name, email
+	 *                        address, or the combination of their first and last name. For example, for a {@code
+	 *                        filter} value of {@code "hn Do"}, the User named {@code "John Doe"} will match this
+	 *                        filter.
 	 * @param roles           The list of {@link Role} objects that Users must match.
 	 * @param start           The start page of the result set, for pagination purposes.
 	 * @param limit           The end or limit page of the result set, for pagination purposes.
@@ -125,6 +127,22 @@ public interface UserAPI {
 	public long getCountUsersByName(String filter) throws DotDataException;
 
 	public long getCountUsersByName(String filter, List<Role> roles) throws DotDataException;
+
+	/**
+	 * Returns the total number of Users matching the specified search criteria, applying the exact same exclusions as
+	 * {@link #getUsersByName(String, List, int, int, FilteringParams)} so paginated counts stay consistent with the
+	 * returned items.
+	 *
+	 * @param filter          Any character sequence that might be present in a User's ID, first name, last name, email
+	 *                        address, or the combination of their first and last name.
+	 * @param roles           The list of {@link Role} objects that Users must match.
+	 * @param filteringParams Additional filtering parameters. Please refer to {@link FilteringParams}.
+	 *
+	 * @return The number of Users matching the specified search criteria.
+	 *
+	 * @throws DotDataException An error occurred when accessing the data source.
+	 */
+	long getCountUsersByName(String filter, List<Role> roles, FilteringParams filteringParams) throws DotDataException;
 	/**
 	 * Creates an instance of a user
      * @param userId Can be null
@@ -338,7 +356,8 @@ public interface UserAPI {
 	 *            - User to check permissions to save
 	 * @param validatePassword
 	 *            - If <code>true</code>, the specified password will be
-	 *            validated and then properly encrypted.
+	 *            validated and then properly encrypted, and the user is
+	 *            flagged as having an encrypted password.
 	 * @param respectFrontEndRoles
 	 */
 	public void save(User userToSave, User user, boolean validatePassword,
@@ -389,6 +408,30 @@ public interface UserAPI {
 	 * @throws DotRuntimeException
 	 */
 	public void updatePassword(User user, String newpass, User currentUser, boolean respectFrontEndRoles) throws DotSecurityException, DotDataException, DotInvalidPasswordException;
+
+	/**
+	 * Makes every login token issued to the user so far unusable, by storing a new random UUID as
+	 * the user's login token id ({@link User#getRememberMeToken()}).
+	 * <p>
+	 * A login JWT (the login cookie, also accepted as a Bearer header) carries the login token id
+	 * the user had when it was issued, as its {@code jti}, and is accepted only while that id still
+	 * equals the stored value. No token issued so far carries the new random value, so all of them
+	 * fail that check from now on, on every node. The next login issues JWTs with the new value, so
+	 * they work as usual. API tokens are checked against their own records, not this value, so they
+	 * are not affected.
+	 * <p>
+	 * The user APIs change the login token id only through this method: on logout, on a password
+	 * change, when revoking a user's login tokens, and to set the first value on login. (The legacy
+	 * Liferay persistence also gives the user a fresh random value when it saves certain changes.)
+	 * Only that column is written, so concurrent changes to other user fields are kept, and no save
+	 * writes the value held by a {@link User} object, so saving one loaded earlier cannot bring an
+	 * old value back.
+	 *
+	 * @param userId the id of the user whose login tokens are invalidated
+	 * @return the new login token id, so a caller holding a {@link User} can keep it current
+	 * @throws DotDataException if {@code userId} is blank or the new value cannot be stored
+	 */
+	String invalidateLoginTokens(String userId) throws DotDataException;
 
 	/**
 	 * 
@@ -442,11 +485,22 @@ public interface UserAPI {
 
 		private final boolean includeAnonymousUser;
 		private final boolean includeDefaultUser;
+		private final Boolean active;
 
 		public static final String INCLUDE_ANONYMOUS_PARAM = "includeanonymous";
 		public static final String INCLUDE_DEFAULT_PARAM = "includedefault";
 		public static final String ORDER_BY_PARAM = "orderby";
 		public static final String ORDER_DIRECTION_PARAM = "orderdirection";
+		/**
+		 * Extra-params key of the account-status filter: {@code "active"} or {@code "inactive"}, absent for no
+		 * status filter. It matches the REST query parameter, so the pagination {@code Link} header, built from
+		 * the extra params, keeps the filter.
+		 */
+		public static final String STATUS_PARAM = "status";
+		/** Value of {@link #STATUS_PARAM} for users who can sign in. */
+		public static final String STATUS_ACTIVE = "active";
+		/** Value of {@link #STATUS_PARAM} for deactivated users. */
+		public static final String STATUS_INACTIVE = "inactive";
 
 		/**
 		 * Creates an instance of the filtering params object with the provided criteria.
@@ -458,6 +512,20 @@ public interface UserAPI {
 			this.orderDirection = builder.orderDirection;
 			this.includeAnonymousUser = builder.includeAnonymousUser;
 			this.includeDefaultUser = builder.includeDefaultUser;
+			this.active = builder.active;
+		}
+
+		/**
+		 * Maps a REST {@link OrderDirection} to the SQL direction token this class expects in
+		 * {@link Builder#orderDirection(String)} / {@link #ORDER_DIRECTION_PARAM}: {@link SQLUtil#_DESC} for
+		 * {@code DESC}, otherwise {@link SQLUtil#_ASC}. Shared by the resources that feed {@code UserPaginator}.
+		 *
+		 * @param direction The requested direction; {@code null} means ascending.
+		 *
+		 * @return The SQL direction token, leading space included.
+		 */
+		public static String sqlDirection(final OrderDirection direction) {
+			return OrderDirection.DESC == direction ? SQLUtil._DESC : SQLUtil._ASC;
 		}
 
 		/**
@@ -497,6 +565,16 @@ public interface UserAPI {
 		}
 
 		/**
+		 * Returns the account status the result list is restricted to.
+		 *
+		 * @return {@code true} for active users only, {@code false} for inactive users only, or {@code null} when
+		 * the list is not filtered by status.
+		 */
+		public Boolean active() {
+			return active;
+		}
+
+		/**
 		 * Internal builder class
 		 */
 		public static final class Builder {
@@ -506,6 +584,7 @@ public interface UserAPI {
 
 			private boolean includeAnonymousUser = false;
 			private boolean includeDefaultUser = false;
+			private Boolean active = null;
 
 			/**
 			 * Specifies the criterion used to order the result list. Keep in mind that only a specific lit of columns
@@ -548,6 +627,37 @@ public interface UserAPI {
 			}
 
 			/**
+			 * Restricts the result list to one account status.
+			 *
+			 * @param active {@code true} for active users only, {@code false} for inactive users only, or
+			 *               {@code null} (the default) to leave the list unfiltered by status.
+			 */
+			public void active(final Boolean active) {
+				this.active = active;
+			}
+
+			/**
+			 * Maps a {@link #STATUS_PARAM} value to the account-active flag it filters by.
+			 *
+			 * @param status {@link #STATUS_ACTIVE} or {@link #STATUS_INACTIVE}, in any letter case.
+			 *
+			 * @return {@code true} for active, {@code false} for inactive.
+			 *
+			 * @throws IllegalArgumentException If the value is neither, so an unexpected value never silently
+			 *                                  turns into an inactive-only filter.
+			 */
+			private static boolean toActive(final String status) {
+				if (STATUS_ACTIVE.equalsIgnoreCase(status)) {
+					return true;
+				}
+				if (STATUS_INACTIVE.equalsIgnoreCase(status)) {
+					return false;
+				}
+				throw new IllegalArgumentException("Unknown user status: allowed values are '" + STATUS_ACTIVE
+						+ "' and '" + STATUS_INACTIVE + "'");
+			}
+
+			/**
 			 * Creates an instance of the {@link FilteringParams} class with the specified filtering criteria.
 			 *
 			 * @return An instance of the {@link FilteringParams} class.
@@ -569,6 +679,9 @@ public interface UserAPI {
 						this.includeAnonymousUser);
 				this.includeDefaultUser = (boolean) extraParams.getOrDefault(INCLUDE_DEFAULT_PARAM,
 						this.includeDefaultUser);
+				if (extraParams.containsKey(STATUS_PARAM)) {
+					this.active = toActive(String.valueOf(extraParams.get(STATUS_PARAM)));
+				}
 				return new FilteringParams(this);
 			}
 

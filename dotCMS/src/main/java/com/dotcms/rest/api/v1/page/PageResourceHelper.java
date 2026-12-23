@@ -204,9 +204,7 @@ public class PageResourceHelper implements Serializable {
         for (final ContainerEntry containerEntry : containerEntries) {
             int i = 0;
             final List<String> contentIds = containerEntry.getContentIds();
-            final String personalization = UtilMethods.isSet(containerEntry.getPersonaTag()) ?
-                    Persona.DOT_PERSONA_PREFIX_SCHEME + StringPool.COLON + containerEntry.getPersonaTag() :
-                    MultiTree.DOT_PERSONALIZATION_DEFAULT;
+            final String personalization = resolvePersonalizationFromTag(containerEntry.getPersonaTag());
 
             if (UtilMethods.isSet(contentIds)) {
                 for (final String contentletId : contentIds) {
@@ -285,7 +283,7 @@ public class PageResourceHelper implements Serializable {
                     if (contentlet != null) {
                         new ContentletLoader().invalidate(contentlet, PageMode.EDIT_MODE);
                         Logger.debug(PageResourceHelper.this,
-                                String.format("Cache invalidated for contentlet: %s", contentletId));
+                                () -> String.format("Cache invalidated for contentlet: %s", contentletId));
                     } else {
                         Logger.warn(PageResourceHelper.this,
                                 String.format("Contentlet not found for cache invalidation: %s", contentletId));
@@ -788,9 +786,7 @@ public class PageResourceHelper implements Serializable {
 
             final String containerId = containerEntry.getContainerId();
             final String containerUuid = containerEntry.getContainerUUID();
-            final String personalization = UtilMethods.isSet(containerEntry.getPersonaTag())
-                    ? Persona.DOT_PERSONA_PREFIX_SCHEME + StringPool.COLON + containerEntry.getPersonaTag()
-                    : MultiTree.DOT_PERSONALIZATION_DEFAULT;
+            final String personalization = resolvePersonalizationFromTag(containerEntry.getPersonaTag());
             final Map<String, Map<String, Object>> contentletStylesMap = containerEntry.getStylePropertiesMap();
 
             // For each contentlet in this container, update its styles
@@ -1205,6 +1201,18 @@ public class PageResourceHelper implements Serializable {
     }
 
     /**
+     * Builds the personalization key from a raw Persona key tag (e.g. {@code ContainerEntry.getPersonaTag()},
+     * which the client sends as {@code viewAs.persona.keyTag}, unprefixed). Treats a missing tag, or the
+     * bare {@code "dot:persona"} prefix with no tag segment, as the default personalization: the latter guards
+     * against a client accidentally echoing back the prefix scheme itself instead of a real Persona tag.
+     */
+    private String resolvePersonalizationFromTag(final String personaTag) {
+        return UtilMethods.isSet(personaTag) && !Persona.DOT_PERSONA_PREFIX_SCHEME.equals(personaTag)
+                ? Persona.DOT_PERSONA_PREFIX_SCHEME + StringPool.COLON + personaTag
+                : MultiTree.DOT_PERSONALIZATION_DEFAULT;
+    }
+
+    /**
      * Builds a set of {@code "containerId|contentTypeVar"} keys for the contentlets placed on the
      * page, from the page's pre-fetched personalized {@link MultiTree} list.
      */
@@ -1497,7 +1505,7 @@ public class PageResourceHelper implements Serializable {
                     }
                 }
             } catch (final Exception e) {
-                Logger.debug(this, "Could not resolve file field '" + field.variable()
+                Logger.debug(this, () -> "Could not resolve file field '" + field.variable()
                         + "' on contentlet '" + contentlet.getIdentifier() + "': "
                         + e.getMessage());
             }
@@ -1535,7 +1543,7 @@ public class PageResourceHelper implements Serializable {
             versioned = contentletAPI.findContentletByIdentifier(
                     contentletId, live, languageId, variantName, user, false);
         } catch (final Exception e) {
-            Logger.debug(this, "URL map contentlet version lookup failed for '" + contentletId
+            Logger.debug(this, () -> "URL map contentlet version lookup failed for '" + contentletId
                     + "': " + e.getMessage());
         }
         // Fall back to any-language if the requested version is absent. That overload does not

@@ -4,6 +4,12 @@ on:
   pull_request:
     types: [opened, synchronize]
 
+# Reviewing a commit that has already been superseded helps nobody, and the run
+# holds a runner slot the rest of the pipeline is queueing for.
+concurrency:
+  group: ${{ github.workflow }}-${{ github.event.pull_request.number || github.ref }}
+  cancel-in-progress: true
+
 jobs:
   # Security gate: Check if user is dotCMS organization member
   #
@@ -14,7 +20,7 @@ jobs:
   # TROUBLESHOOTING: If blocked, visit https://github.com/orgs/dotCMS/people
   # and ensure your membership is public (click "Make public" if needed)
   security-check:
-    runs-on: ubuntu-latest
+    runs-on: ubuntu-${{ vars.UBUNTU_RUNNER_VERSION || '24.04' }}
     permissions:
       contents: read           # Allow repository checkout
       # Note: Organization membership checking uses fine-grained token
@@ -23,7 +29,7 @@ jobs:
       authorized: ${{ steps.membership-check.outputs.is_member }}
     steps:
       - name: Checkout repository
-        uses: actions/checkout@v4
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
 
       - name: Check organization membership
         id: membership-check
@@ -56,7 +62,7 @@ jobs:
       needs.security-check.outputs.authorized == 'true' &&
       !contains(github.event.pull_request.labels.*.name, 'Human: Safe To Rollback') &&
       !contains(github.event.pull_request.labels.*.name, 'Human: Not Safe To Rollback')
-    runs-on: ubuntu-latest
+    runs-on: ubuntu-${{ vars.UBUNTU_RUNNER_VERSION || '24.04' }}
     permissions:
       pull-requests: write
       issues: write
@@ -91,6 +97,13 @@ jobs:
       model_id: ${{ vars.BEDROCK_MODEL_ID }}
       bedrock_role_arn: ${{ vars.BEDROCK_ROLE_ARN }}
       trigger_mode: automatic
+      # No progress comment: claude-code-action finds the comment to reuse by
+      # "authored by the Claude app bot" with no per-workflow marker, so this
+      # check would grab — and overwrite — the code review comment posted by
+      # ai_claude-orchestrator.yml (#36761). This check reports through a label,
+      # plus its own comment when the change is unsafe, so it needs no comment
+      # of its own. Only the code-review orchestrator owns a sticky comment.
+      track_progress: false
       prompt: |
         You are a dotCMS rollback-safety analyst. Determine whether the changes in this PR are safe to roll back to the previous release.
 
@@ -127,5 +140,5 @@ jobs:
         Be specific: quote actual file names and code lines, not generic descriptions.
       claude_args: '--allowedTools "Bash(git diff*),Bash(git log*),Bash(cat docs/core/ROLLBACK_UNSAFE_CATEGORIES.md),Bash(gh pr comment*),Bash(gh pr edit*)"'
       timeout_minutes: 15
-      runner: ubuntu-latest
+      runner: ubuntu-${{ vars.UBUNTU_RUNNER_VERSION || '24.04' }}
       enable_mention_detection: false

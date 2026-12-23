@@ -1,32 +1,61 @@
 @let field = $field();
 @let showLabel = $showLabel();
 @let fieldHasError = $hasError();
+@let isLoading = $isLoading();
+@let loadError = $loadError();
 
-<dot-card-field [hasError]="fieldHasError">
+<dot-card-field
+    [hasError]="fieldHasError"
+    [isRequired]="isRequired"
+    [loading]="isLoading"
+    [loadError]="loadError ? (loadError | dm) : null">
     @if (showLabel) {
-        <dot-card-field-label
-            [variableName]="field.variable"
-            [isRequired]="isRequired"
-            [hint]="field.hint">
+        <label dotCardFieldLabel [variableName]="field.variable" [isRequired]="isRequired">
             {{ field.name }}
-        </dot-card-field-label>
+        </label>
     }
     <dot-card-field-content>
-        @if (isNewBlockEditorEnabled()) {
-            <dot-block-editor
-                [languageId]="$languageId()"
-                [formControlName]="field.variable"
-                [contentlet]="$contentlet()"
-                [hasError]="fieldHasError"
-                [field]="field" />
+        <!-- While the flag resolves, the new editor renders inert under the overlay; only
+             `false` swaps in the legacy editor. -->
+        @if (isNewBlockEditorEnabled() !== false) {
+            <div class="relative rounded-lg" data-testid="block-editor-frame">
+                <div [attr.inert]="isLoading ? '' : null" data-testid="block-editor-content">
+                    <dot-block-editor
+                        [languageId]="$languageId()"
+                        [formControlName]="field.variable"
+                        [contentlet]="$contentletInOpenLanguage()"
+                        [hasError]="fieldHasError"
+                        [field]="field"
+                        (contentletEdit)="onContentletEdit($event)" />
+                </div>
+                @if (isLoading) {
+                    <dot-field-loading-overlay
+                        [message]="'dot.edit.content.field.loading.block-editor' | dm" />
+                }
+            </div>
         } @else {
-            <!-- Default to the legacy editor whenever the flag is false OR still resolving — safer than rendering nothing. -->
             <dot-old-block-editor
                 [languageId]="$languageId()"
                 [formControlName]="field.variable"
                 [contentlet]="$contentlet()"
                 [hasFieldError]="fieldHasError"
-                [field]="field" />
+                [field]="field"
+                (contentletEdit)="onContentletEdit($event)" />
         }
     </dot-card-field-content>
+    @if ((fieldHasError && isRequired) || field.hint) {
+        <dot-card-field-footer>
+            @if (fieldHasError && isRequired) {
+                <small class="p-field-error">
+                    {{ 'dot.edit.content.form.field.required' | dm }}
+                </small>
+            }
+
+            @if (field.hint) {
+                <small class="p-field-hint" [attr.data-testId]="'hint-' + field.variable">
+                    {{ field.hint }}
+                </small>
+            }
+        </dot-card-field-footer>
+    }
 </dot-card-field>

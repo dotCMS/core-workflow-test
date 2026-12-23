@@ -43,7 +43,7 @@ on:
         required: false
         default: ''
       artifact-suffix:
-        description: 'Override artifact suffix (e.g., -java25, -java25.0.1, -java25-ms). If not set, derived from java-version major.'
+        description: 'Override artifact suffix (e.g., -java-25, -java-25.0.1, -java-25-ms). If not set, derived from java-version major.'
         type: string
         required: false
         default: ''
@@ -67,28 +67,63 @@ jobs:
     if: needs.initialize.outputs.found_artifacts == 'false'
     uses: ./.github/workflows/cicd_comp_build-phase.yml
     with:
+      cleanup-runner: false
       java-version: ${{ github.event.inputs.java-version || '' }}
       maven-compiler-release: ${{ github.event.inputs.maven-compiler-release || '' }}
       artifact-suffix: ${{ github.event.inputs.artifact-suffix || '' }}
+      # A push to main builds main's own code; a manual dispatch may come from any branch.
+      save-nx-cache: ${{ github.event_name == 'push' && github.ref == 'refs/heads/main' }}
+    secrets:
+      NX_SELF_HOSTED_REMOTE_CACHE_ACCESS_TOKEN: >-
+        ${{ (github.ref == 'refs/heads/main' || github.ref == 'refs/heads/master') && secrets.NX_SELF_HOSTED_REMOTE_CACHE_ACCESS_TOKEN || '' }}
+      # Read-write: trunk is trusted.
+      build-cache-access-key: ${{ secrets.OVH_S3_BUILD_CACHE_BUCKET_ACCESS_KEY }}
+      build-cache-secret-key: ${{ secrets.OVH_S3_BUILD_CACHE_BUCKET_SECRET_KEY }}
+      build-cache-endpoint: ${{ secrets.OVH_S3_BUILD_CACHE_BUCKET_ENDPOINT }}
+      build-cache-bucket: ${{ secrets.OVH_S3_BUILD_CACHE_BUCKET_NAME }}
     permissions:
       contents: read
       packages: write
 
-  # Test job - runs various tests
+  # Test matrix - decides which test jobs run. It needs no build output, so it runs in
+  # parallel with the build instead of sitting between the build and the tests.
+  test-matrix:
+    name: Trunk Test Matrix
+    needs: [ initialize ]
+    uses: ./.github/workflows/cicd_comp_test-matrix.yml
+    permissions:
+      contents: read
+    with:
+      skip-runner-cleanup: true
+      run-all-tests: ${{ inputs.run-all-tests || false }}
+      # A push (no inputs) tests nothing, since the merge queue already tested the change. A
+      # dispatch with run-all-tests runs every type: each selector has to be passed
+      # explicitly, because one left out arrives as false and turns its type off (#38336).
+      jvm_unit_test: ${{ inputs.run-all-tests || false }}
+      cli: ${{ inputs.run-all-tests || false }}
+      frontend: ${{ inputs.run-all-tests || false }}
+      postman: ${{ inputs.run-all-tests || false }}
+      integration: ${{ inputs.run-all-tests || false }}
+      e2e: false
+
+  # Test job - runs the matrix computed above once the build is done
   test:
     name: Trunk Test
-    needs: [ initialize,build ]
+    needs: [ initialize, build, test-matrix ]
     if: always() && !failure() && !cancelled()
     uses: ./.github/workflows/cicd_comp_test-phase.yml
     with:
-      run-all-tests: ${{ inputs.run-all-tests || false }}
+      matrix: ${{ needs.test-matrix.outputs.matrix }}
+      has-tests: ${{ needs.test-matrix.outputs.has-tests }}
+      opensearch_phase: ${{ needs.test-matrix.outputs.opensearch_phase }}
       artifact-run-id: ${{ needs.initialize.outputs.artifact-run-id }}
-      e2e: false
       java-version: ${{ github.event.inputs.java-version || '' }}
       maven-compiler-release: ${{ github.event.inputs.maven-compiler-release || '' }}
       artifact-suffix: ${{ github.event.inputs.artifact-suffix || '' }}
     secrets:
       DOTCMS_LICENSE: ${{ secrets.DOTCMS_LICENSE }}
+      NX_SELF_HOSTED_REMOTE_CACHE_ACCESS_TOKEN: >-
+        ${{ (github.ref == 'refs/heads/main' || github.ref == 'refs/heads/master') && secrets.NX_SELF_HOSTED_REMOTE_CACHE_ACCESS_TOKEN || '' }}
     permissions:
       contents: read
       packages: write
@@ -120,8 +155,8 @@ jobs:
     secrets:
       DOCKER_USERNAME: ${{ secrets.DOCKER_USERNAME }}
       DOCKER_TOKEN: ${{ secrets.DOCKER_TOKEN }}
-      EE_REPO_USERNAME: ${{ secrets.EE_REPO_USERNAME }}
-      EE_REPO_PASSWORD: ${{ secrets.EE_REPO_PASSWORD }}
+      MAVEN_BUNNY_RW_USERNAME: ${{ secrets.MAVEN_BUNNY_RW_USERNAME }}
+      MAVEN_BUNNY_RW_PASSWORD: ${{ secrets.MAVEN_BUNNY_RW_PASSWORD }}
       NPM_ORG_TOKEN: ${{ secrets.NPM_ORG_TOKEN }}
       SLACK_BOT_TOKEN: ${{ secrets.SLACK_BOT_TOKEN }}
 
@@ -137,12 +172,17 @@ jobs:
   publish-sdk-next:
     name: Publish SDK (next)
     needs: [ initialize, test ]
-    # Explicit success check on `test` (not the always()/!failure() idiom used by
-    # sibling jobs) — this job publishes to a real, public npm registry, so it should
-    # require `test` to have actually run and passed, not merely "didn't fail/wasn't
-    # cancelled" (which also admits a skipped test job).
+    # Same always()/!failure()/!cancelled() idiom as sibling jobs (build-cli, deployment).
+    # A prior version of this gate required needs.test.result == 'success', but on an
+    # ordinary push cicd_3-trunk.yml never wires any per-suite flag (jvm_unit_test, cli,
+    # frontend, postman) into the reusable test phase — only run-all-tests, which
+    # is only ever true on a manual workflow_dispatch. So the test matrix is always empty
+    # (0 configurations) on a regular push, `test` always resolves to "skipped", and that
+    # stricter gate meant this job silently never ran on ordinary merges — defeating its
+    # whole purpose (any SDK-touching merge must publish a `next` version). This still
+    # blocks if `test` genuinely ran and failed (e.g. a manual run-all-tests dispatch).
     if: >-
-      needs.test.result == 'success' &&
+      always() && !failure() && !cancelled() &&
       fromJSON(needs.initialize.outputs.filters).sdk_libs == 'true' &&
       github.event_name != 'workflow_dispatch'
     runs-on: ubuntu-${{ vars.UBUNTU_RUNNER_VERSION || '24.04' }}
@@ -152,7 +192,7 @@ jobs:
       # notify-slack's action.yml (same gap already hit and fixed once in
       # cicd_release-sdk.yml's publish job).
       - name: 'Checkout'
-        uses: actions/checkout@v4
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
 
       - name: 'Compute next version'
         id: next-version
@@ -172,6 +212,13 @@ jobs:
 
       - name: 'Publish SDK packages to NPM (next)'
         id: deploy-javascript-sdk
+        # Notify-but-don't-fail: cicd_comp_finalize-phase.yml scans every job in the run
+        # via the GitHub API (not just finalize's own `needs`), so without this a
+        # transient npm/registry failure here would mark the whole trunk workflow red
+        # over an internal dev/QA publish. The failure Slack step below still fires
+        # (it checks the step's own outcome, not the job-level failure()/success()
+        # context functions, which continue-on-error would otherwise mask).
+        continue-on-error: true
         uses: ./.github/actions/core-cicd/deployment/deploy-javascript-sdk
         with:
           ref: ${{ github.sha }}
@@ -195,7 +242,11 @@ jobs:
           slack-bot-token: ${{ secrets.SLACK_BOT_TOKEN }}
 
       - name: 'Slack Notification (SDK next failure)'
-        if: failure()
+        # Checks the publish step's own outcome directly rather than the job-level
+        # failure()/success() context functions — those reflect conclusion (which
+        # continue-on-error masks to "success"), not outcome, so failure() would never
+        # fire here once the step above has continue-on-error: true.
+        if: steps.deploy-javascript-sdk.outcome == 'failure'
         continue-on-error: true
         uses: ./.github/actions/core-cicd/notification/notify-slack
         with:
@@ -203,7 +254,7 @@ jobs:
           payload: |
             > :red_circle: *SDK `next` publish FAILED!*
             >
-            > The automated SDK `next` publish failed while trying to publish version `${{ steps.next-version.outputs.version }}`.
+            > The automated SDK `next` publish failed while trying to publish version `${{ steps.next-version.outputs.version || 'unknown — the version-compute step itself failed' }}`.
             > <${{ github.server_url }}/${{ github.repository }}/commit/${{ github.sha }}|View commit> · <${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}|View workflow run — check logs for details>
           slack-bot-token: ${{ secrets.SLACK_BOT_TOKEN }}
 
@@ -211,7 +262,7 @@ jobs:
   finalize:
     name: Finalize
     if: always()
-    needs: [ initialize, build, build-cli, test, deployment, publish-sdk-next ]
+    needs: [ initialize, build, build-cli, test-matrix, test, deployment, publish-sdk-next ]
     uses: ./.github/workflows/cicd_comp_finalize-phase.yml
     with:
       artifact-run-id: ${{ needs.initialize.outputs.artifact-run-id }}

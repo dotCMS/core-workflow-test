@@ -2,6 +2,8 @@ package com.dotcms.rest.api.v1.system;
 
 import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertFalse;
+import static org.junit.jupiter.api.Assertions.assertThrows;
+import static org.junit.jupiter.api.Assertions.assertTrue;
 import static org.mockito.ArgumentMatchers.any;
 import static org.mockito.ArgumentMatchers.anyString;
 import static org.mockito.Mockito.mock;
@@ -9,9 +11,12 @@ import static org.mockito.Mockito.mockStatic;
 import static org.mockito.Mockito.when;
 
 import com.dotcms.featureflag.FeatureFlagName;
+import com.dotcms.observability.ObservabilityFeature;
 import com.dotcms.rest.InitDataObject;
 import com.dotcms.rest.ResponseEntityView;
 import com.dotcms.rest.WebResource;
+import com.dotcms.rest.exception.BadRequestException;
+import com.dotcms.rest.api.v1.drive.export.ContentDriveExportHelper;
 import com.dotmarketing.util.Config;
 
 import org.junit.jupiter.api.AfterEach;
@@ -23,6 +28,8 @@ import javax.servlet.http.HttpServletRequest;
 import javax.servlet.http.HttpServletResponse;
 import javax.ws.rs.core.Response;
 import java.util.Map;
+import java.util.Set;
+import java.util.List;
 
 /**
  * Unit tests for {@link ConfigurationResource}.
@@ -39,6 +46,9 @@ public class ConfigurationResourceTest {
     private static final String FLAG = FeatureFlagName.FEATURE_FLAG_UVE_TOGGLE_LOCK;
     private static final String UNDEFINED_FLAG = FeatureFlagName.FEATURE_FLAG_UVE_STYLE_EDITOR;
     private static final String NON_FLAG_KEY = "EMAIL_SYSTEM_ADDRESS";
+    /** The UVE Experiments entry-point switch introduced by #37005. */
+    private static final String EXPERIMENTS_PORTLET_FLAG =
+            FeatureFlagName.FEATURE_FLAG_EXPERIMENTS_PORTLET;
     // A key guaranteed never to appear in WHITE_LIST (fixed UUID-shaped string).
     private static final String UNLISTED_KEY = "TEST_KEY_THAT_WILL_NEVER_BE_WHITELISTED_a1b2c3d4";
 
@@ -54,9 +64,9 @@ public class ConfigurationResourceTest {
     void setUp() {
         // Open the Config mock BEFORE constructing ConfigurationResource so that
         // any static initializer that calls Config (WHITE_LIST, and
-        // JVMInfoResource.obfuscatePattern via isOnBlackList) receives a safe
+        // ObfuscationUtil.CUSTOM_PATTERN via isOnBlackList) receives a safe
         // default instead of null.  Without this, Pattern.compile(null) inside
-        // JVMInfoResource throws NullPointerException on first class load.
+        // ObfuscationUtil throws NullPointerException on first class load.
         //
         // Default answer: return the caller-supplied default (second argument)
         // for any getStringProperty / getStringArrayProperty call that is not
@@ -78,6 +88,7 @@ public class ConfigurationResourceTest {
 
     @AfterEach
     void tearDown() {
+        ObservabilityFeature.setEnabledForTesting(null);
         mockedConfig.close();
     }
 
@@ -282,10 +293,231 @@ public class ConfigurationResourceTest {
         assertEquals(testAddress, entity.get(NON_FLAG_KEY));
     }
 
+    // ── FEATURE_FLAG_EXPERIMENTS_PORTLET (#37005) ─────────────────────────────
+
+    /**
+     * Method to test: {@link ConfigurationResource#getConfigVariables}
+     * Given scenario: {@code FEATURE_FLAG_EXPERIMENTS_PORTLET} is requested at its shipped default
+     *   of {@code "false"} ({@code dotmarketing-config.properties}).
+     * Expected result: Response contains the normalised string {@code "false"} — a string, not a
+     *   JSON boolean, despite the {@code BOOLEAN_FEATURE_FLAGS} name. The frontend's
+     *   {@code === 'true'} comparison then resolves the UVE Experiments entry point to the legacy
+     *   per-page screens (FR-013, FR-016).
+     */
+    @Test
+    void getConfigVariables_experimentsPortletFlagSetToFalse_returnsNormalisedFalseString() {
+        mockedConfig.when(() -> Config.getStringProperty(EXPERIMENTS_PORTLET_FLAG, null))
+                .thenReturn("false");
+
+        final Map<String, Object> entity = entityMap(
+                resource.getConfigVariables(request, response, EXPERIMENTS_PORTLET_FLAG));
+
+        assertEquals("false", entity.get(EXPERIMENTS_PORTLET_FLAG));
+    }
+
+    /**
+     * Method to test: {@link ConfigurationResource#getConfigVariables}
+     * Given scenario: An operator has turned {@code FEATURE_FLAG_EXPERIMENTS_PORTLET} on.
+     * Expected result: Response contains the normalised string {@code "true"} (FR-012, FR-021).
+     */
+    @Test
+    void getConfigVariables_experimentsPortletFlagSetToTrue_returnsNormalisedTrueString() {
+        mockedConfig.when(() -> Config.getStringProperty(EXPERIMENTS_PORTLET_FLAG, null))
+                .thenReturn("true");
+
+        final Map<String, Object> entity = entityMap(
+                resource.getConfigVariables(request, response, EXPERIMENTS_PORTLET_FLAG));
+
+        assertEquals("true", entity.get(EXPERIMENTS_PORTLET_FLAG));
+    }
+
+    /**
+     * Method to test: {@link ConfigurationResource#getConfigVariables}
+     * Given scenario: {@code FEATURE_FLAG_OBSERVABILITY_PORTLET} is requested while the node's
+     *   cached answer is on. The key must be on the whitelist.
+     * Expected result: the normalised string {@code "true"}.
+     */
+    @Test
+    void getConfigVariables_observabilityPortletFlagOn_returnsTrueString() {
+        final String flag = FeatureFlagName.FEATURE_FLAG_OBSERVABILITY_PORTLET;
+        ObservabilityFeature.setEnabledForTesting(true);
+
+        final Map<String, Object> entity = entityMap(
+                resource.getConfigVariables(request, response, flag));
+
+        assertEquals("true", entity.get(flag));
+    }
+
+    /**
+     * Method to test: {@link ConfigurationResource#getConfigVariables}
+     * Given scenario: the node started with the Observability feature off, and the property now
+     *   reads {@code true} (changed without a restart).
+     * Expected result: the endpoint answers {@code "false"}, the cached answer the backend
+     *   endpoints use, not the live property, so the UI and the backend agree.
+     */
+    @Test
+    void getConfigVariables_observabilityPortletCachedOffLiveOn_returnsCachedFalse() {
+        final String flag = FeatureFlagName.FEATURE_FLAG_OBSERVABILITY_PORTLET;
+        ObservabilityFeature.setEnabledForTesting(false);
+        mockedConfig.when(() -> Config.getStringProperty(flag, null)).thenReturn("true");
+
+        final Map<String, Object> entity = entityMap(
+                resource.getConfigVariables(request, response, flag));
+
+        assertEquals("false", entity.get(flag));
+    }
+
+    /**
+     * Method to test: {@link ConfigurationResource#getConfigVariables}
+     * Given scenario: the cached answer is on and the property now reads {@code false}, asked
+     *   for with the {@code boolean:} prefix.
+     * Expected result: a native JSON boolean {@code true}, the cached answer.
+     */
+    @Test
+    void getConfigVariables_observabilityPortletCachedOnLiveOffBooleanPrefix_returnsCachedTrue() {
+        final String flag = FeatureFlagName.FEATURE_FLAG_OBSERVABILITY_PORTLET;
+        ObservabilityFeature.setEnabledForTesting(true);
+        mockedConfig.when(() -> Config.getBooleanProperty(flag, false)).thenReturn(false);
+
+        final Map<String, Object> entity = entityMap(
+                resource.getConfigVariables(request, response, "boolean:" + flag));
+
+        assertEquals(true, entity.get(flag));
+    }
+
+    /**
+     * Method to test: {@link ConfigurationResource#getConfigVariables}
+     * Given scenario: {@code FEATURE_FLAG_EXPERIMENTS_PORTLET} is requested and IS on the
+     *   whitelist, whatever its value.
+     * Expected result: The key is PRESENT in the response.
+     *
+     * <p>This is the anti-silent-omission assertion. A key omitted from {@code WHITE_LIST} is not
+     * an error — it is dropped from the response, the frontend's {@code getKey} substitutes the
+     * {@code NOT_FOUND} sentinel, and the switch reads as <b>enabled</b>: the exact inverse of
+     * FR-013, with nothing logged anywhere. This test fails loudly in that case, where the two
+     * value tests above would keep passing on the flag's own stubbed value.
+     */
+    @Test
+    void getConfigVariables_experimentsPortletFlagIsWhitelisted_isPresentInResponse() {
+        mockedConfig.when(() -> Config.getStringProperty(EXPERIMENTS_PORTLET_FLAG, null))
+                .thenReturn("false");
+
+        final Map<String, Object> entity = entityMap(
+                resource.getConfigVariables(request, response, EXPERIMENTS_PORTLET_FLAG));
+
+        assertTrue(entity.containsKey(EXPERIMENTS_PORTLET_FLAG),
+                "FEATURE_FLAG_EXPERIMENTS_PORTLET must be in WHITE_LIST, or the frontend reads the "
+                        + "switch as enabled by default (FR-013 inverted)");
+    }
+
+    /**
+     * Method to test: {@link ConfigurationResource#getConfigVariables}
+     * Given scenario: {@code FEATURE_FLAG_EXPERIMENTS_PORTLET} is not defined on the server at all.
+     * Expected result: The {@code "NOT_FOUND"} sentinel — which the frontend treats as
+     *   <b>enabled</b>.
+     *
+     * <p>Pinned deliberately: this is <i>why</i> the explicit {@code false} in
+     * {@code dotmarketing-config.properties} is required rather than decorative. Declaring the
+     * switch without shipping a value would deliver it on (FR-013).
+     */
+    @Test
+    void getConfigVariables_experimentsPortletFlagNotDefined_returnsNotFoundSentinel() {
+        mockedConfig.when(() -> Config.getStringProperty(EXPERIMENTS_PORTLET_FLAG, null))
+                .thenReturn(null);
+
+        final Map<String, Object> entity = entityMap(
+                resource.getConfigVariables(request, response, EXPERIMENTS_PORTLET_FLAG));
+
+        assertEquals("NOT_FOUND", entity.get(EXPERIMENTS_PORTLET_FLAG));
+    }
+
+    /**
+     * Method to test: {@link ConfigurationResource#getConfigVariables}
+     * Given scenario: Both the entry-point switch and the feature-wide experiments kill-switch are
+     *   requested in one call, set to opposite values.
+     * Expected result: Each key carries its own value — the two are independent (FR-014, FR-015a).
+     *
+     * <p>The pairing that matters: "new portlet entry point off, experiments still serving to
+     * visitors" must be expressible. If the two ever collapse onto one property, this fails.
+     */
+    @Test
+    void getConfigVariables_experimentsPortletFlagAndKillSwitch_areIndependent() {
+        mockedConfig.when(() -> Config.getStringProperty(EXPERIMENTS_PORTLET_FLAG, null))
+                .thenReturn("false");
+        mockedConfig.when(() -> Config.getStringProperty(FeatureFlagName.FEATURE_FLAG_EXPERIMENTS, null))
+                .thenReturn("true");
+
+        final Map<String, Object> entity = entityMap(resource.getConfigVariables(
+                request, response,
+                EXPERIMENTS_PORTLET_FLAG + "," + FeatureFlagName.FEATURE_FLAG_EXPERIMENTS));
+
+        assertEquals("false", entity.get(EXPERIMENTS_PORTLET_FLAG));
+        assertEquals("true", entity.get(FeatureFlagName.FEATURE_FLAG_EXPERIMENTS));
+    }
+
     // ── Helpers ───────────────────────────────────────────────────────────────
 
     @SuppressWarnings("unchecked")
     private static Map<String, Object> entityMap(final Response response) {
         return (Map<String, Object>) ((ResponseEntityView) response.getEntity()).getEntity();
+    }
+
+    // ── set: provisioning keys ───────────────────────────────────────────────
+
+    /**
+     * A request that names a key the server reads from the environment or the properties file
+     * only is refused as a whole, however the key is spelled.
+     */
+    @Test
+    void rejectProvisioningKeys_provisioningKeyInAnySpelling_throwsBadRequest() {
+        for (final String key : new String[]{"REMOTE_CALL_ALLOW_IPV6", "remote_call_allow_ipv6",
+                "DOT_TEMP_RESOURCE_BY_URL_ADMIN_ONLY"}) {
+            assertThrows(BadRequestException.class,
+                    () -> ConfigurationResource.rejectProvisioningKeys(List.of(NON_FLAG_KEY, key)), key);
+        }
+    }
+
+    /**
+     * Other keys, an empty request and a missing key set pass the check.
+     */
+    @Test
+    void rejectProvisioningKeys_otherKeys_passes() {
+        ConfigurationResource.rejectProvisioningKeys(List.of(NON_FLAG_KEY, "REMOTE_CALL_TIMEOUT"));
+        ConfigurationResource.rejectProvisioningKeys(List.of());
+        ConfigurationResource.rejectProvisioningKeys(null);
+    }
+    // ── CONTENT_DRIVE_EXPORT_MAX_SELECTED_ITEMS (#37900) ─────────────────────
+
+    /**
+     * Method to test: {@link ConfigurationResource#whiteList}
+     * Given scenario: An installation sets its own {@code CONFIGURATION_WHITE_LIST}, which replaces
+     *   the defaults and leaves the export's selection limit out.
+     * Expected result: The selection limit is still readable, so the Export button and the server
+     *   never disagree about it (FR-004a); the configured keys are kept.
+     */
+    @Test
+    void whiteList_customList_stillExposesTheExportSelectionLimit() {
+        final Set<String> allowed = ConfigurationResource.whiteList(new String[] {"CHARSET"});
+
+        assertTrue(allowed.contains(ContentDriveExportHelper.MAX_SELECTED_ITEMS_KEY));
+        assertTrue(allowed.contains("CHARSET"));
+    }
+
+    /**
+     * Method to test: {@link ConfigurationResource#getConfigVariables}
+     * Given scenario: The Content Drive export's selection limit is configured to 5.
+     * Expected result: The key is whitelisted and returned as set, so the Export button can read the
+     * same limit the server enforces.
+     */
+    @Test
+    void getConfigVariables_contentDriveExportSelectionLimit_isReturned() {
+        final String key = ContentDriveExportHelper.MAX_SELECTED_ITEMS_KEY;
+        // Non-flag keys are read with "NOT_FOUND" as the default, as EMAIL_SYSTEM_ADDRESS is
+        mockedConfig.when(() -> Config.getStringProperty(key, "NOT_FOUND")).thenReturn("5");
+
+        final Map<String, Object> entity =
+                entityMap(resource.getConfigVariables(request, response, key));
+
+        assertEquals("5", entity.get(key));
     }
 }

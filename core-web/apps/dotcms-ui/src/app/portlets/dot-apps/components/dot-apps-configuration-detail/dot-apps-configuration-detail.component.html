@@ -18,6 +18,16 @@
                     pButton
                     data-testid="saveBtn"
                     type="button"></button>
+                @if (readTokenAction) {
+                    <button
+                        (click)="onGenerateReadToken()"
+                        [label]="readTokenAction.label"
+                        [disabled]="!formValid"
+                        class="p-button-outlined"
+                        pButton
+                        data-testid="generateReadTokenBtn"
+                        type="button"></button>
+                }
             </div>
         </div>
     </div>
@@ -27,13 +37,13 @@
                 (data)="formData = $event"
                 (valid)="formValid = $event"
                 [appConfigured]="apps.sites[0].configured"
+                [appKey]="apps.key"
                 [formFields]="formFields" />
             @if (apps.allowExtraParams) {
                 <div>
                     <h5>{{ 'apps.custom.properties' | dm }}</h5>
                     <dot-key-value-ng
                         (updatedList)="updateVariables($event)"
-                        [autoFocus]="false"
                         [showHiddenField]="true"
                         [variables]="dynamicVariables" />
                 </div>

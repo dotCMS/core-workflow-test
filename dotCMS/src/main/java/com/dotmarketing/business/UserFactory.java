@@ -6,6 +6,7 @@ import com.liferay.portal.model.User;
 
 import java.util.Date;
 import java.util.List;
+import java.util.Optional;
 
 public interface UserFactory {
     /**
@@ -18,13 +19,96 @@ public interface UserFactory {
     User loadByUserEmail(String email) throws DotDataException;
 
     /**
+     * Reads the user's record as it is stored in the data source right now, going past the user
+     * cache. {@link #loadUserById(String)} can return the cached instance, and a caller that
+     * changes that instance before saving it leaves the cache holding the new values already, so
+     * this method is the way to see what is stored before a save.
+     *
+     * @param userId the id of the user to read; trimmed and lower-cased like stored ids
+     * @return the stored {@link User}, or empty when the id is blank or no user has it
+     * @throws DotDataException if the record cannot be read
+     */
+    Optional<User> loadStoredUser(String userId) throws DotDataException;
+
+    /**
      * Saves the user
      */
     User save(User user) throws DotDataException, DuplicateUserException;
 
+    /**
+     * Stores a new login token id ({@link User#getRememberMeToken()}) for the user, changing only
+     * that column, and evicts the user from the cache so every node reads the new value.
+     * <p>
+     * A login JWT is accepted only while its {@code jti} equals the stored login token id, so
+     * storing a value no earlier token carries, such as a fresh random UUID, rejects every login JWT
+     * issued before the call, while JWTs issued afterwards carry the new value and work. API tokens
+     * do not use this value and are not affected. {@link #save(User)} does not write this column
+     * for an existing user, so a {@link User} loaded before this call cannot put the old value
+     * back.
+     *
+     * @param userId          the id of the user to update; trimmed and lower-cased like stored ids
+     * @param rememberMeToken the new login token id
+     * @throws DotDataException if {@code userId} is blank or the update fails
+     */
+    void updateRememberMeToken(String userId, String rememberMeToken) throws DotDataException;
+
+    /**
+     * Clears the user's {@code icqid} column, with a single-column update that only applies while
+     * the stored value still equals {@code expectedValue}. Other user fields are left untouched.
+     *
+     * @param userId        the id of the user to update; trimmed and lower-cased like stored ids
+     * @param expectedValue the value the column must hold for the update to apply
+     * @return {@code true} if the column held {@code expectedValue} and was cleared, {@code false}
+     *         if it held anything else
+     * @throws DotDataException if {@code userId} is blank or the update fails
+     */
+    boolean clearIcqId(String userId, String expectedValue) throws DotDataException;
+
+    /**
+     * Adds one to the user's count of failed logins with a single-column update, so the other user fields keep
+     * whatever is stored when the update runs, and evicts the user from the cache.
+     *
+     * @param userId the id of the user to update; trimmed and lower-cased like stored ids
+     * @return the stored count after the update, or 0 if no user has that id
+     * @throws DotDataException if {@code userId} is blank or the update fails
+     */
+    int incrementFailedLoginAttempts(String userId) throws DotDataException;
+
+    /**
+     * Sets the user's count of failed logins to zero with a single-column update, leaving the other user fields
+     * untouched, and evicts the user from the cache.
+     *
+     * @param userId the id of the user to update; trimmed and lower-cased like stored ids
+     * @throws DotDataException if {@code userId} is blank or the update fails
+     */
+    void resetFailedLoginAttempts(String userId) throws DotDataException;
+
+    /**
+     * Flags that the user has to choose a new password at their next login, with a single-column update that
+     * leaves the other user fields untouched, and evicts the user from the cache.
+     *
+     * @param userId the id of the user to update; trimmed and lower-cased like stored ids
+     * @throws DotDataException if {@code userId} is blank or the update fails
+     */
+    void requirePasswordReset(String userId) throws DotDataException;
+
     List<User> findAllUsers(int begin, int end) throws DotDataException;
 
     long getCountUsersByName(String filter, List<Role> roles);
+
+    /**
+     * Returns the total number of Users matching the specified search criteria, applying the exact
+     * same exclusions as {@link #getUsersByName(String, List, int, int, UserAPI.FilteringParams)}
+     * so paginated counts stay consistent with the returned items.
+     *
+     * @param filter          Any character sequence that might be present in a User's ID, first name, last name,
+     *                        email address, or the combination of their first and last name.
+     * @param roles           The list of {@link Role} objects that Users must match.
+     * @param filteringParams Additional filtering parameters. Please refer to {@link UserAPI.FilteringParams}.
+     *
+     * @return The number of Users matching the specified search criteria.
+     */
+    long getCountUsersByName(String filter, List<Role> roles, UserAPI.FilteringParams filteringParams);
 
     /**
      * This method returns a list of users whose names are like the filter passed in. It also allows
@@ -43,9 +127,10 @@ public interface UserFactory {
      * Returns a list of Users in dotCMS that match the specified search criteria. It's worth noting that this method
      * WILL hit the database EVERY time.
      *
-     * @param filter          Any character sequence that might be present in the combination of a User's first and last
-     *                        name. For example, for a {@code filter} value of {@code "hn Do"}, the User named {@code
-     *                        "John Doe"} will match this filter.
+     * @param filter          Any character sequence that might be present in a User's ID, first name, last name,
+     *                        email address, or the combination of their first and last name. For example, for a
+     *                        {@code filter} value of {@code "hn Do"}, the User named {@code "John Doe"} will match
+     *                        this filter.
      * @param roles           The list of {@link Role} objects that Users must match.
      * @param start           The start page of the result set, for pagination purposes.
      * @param limit           The end or limit page of the result set, for pagination purposes.

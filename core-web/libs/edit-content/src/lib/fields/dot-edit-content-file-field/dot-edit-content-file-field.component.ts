@@ -1,10 +1,22 @@
-import { ChangeDetectionStrategy, Component, inject, input, output } from '@angular/core';
+import {
+    ChangeDetectionStrategy,
+    Component,
+    inject,
+    input,
+    output,
+    viewChild
+} from '@angular/core';
 import { ControlContainer, ReactiveFormsModule } from '@angular/forms';
 
 import { DialogService } from 'primeng/dynamicdialog';
 
 import { DotWorkflowActionsFireService } from '@dotcms/data-access';
-import { DotCMSContentTypeField, DotCMSContentlet } from '@dotcms/dotcms-models';
+import {
+    ContentTypeBinaryField,
+    ContentTypeFileField,
+    ContentTypeImageField,
+    DotCMSContentlet
+} from '@dotcms/dotcms-models';
 import { DotMessagePipe } from '@dotcms/ui';
 
 import { DotFileFieldComponent } from './components/dot-file-field/dot-file-field.component';
@@ -16,6 +28,7 @@ import { DotCardFieldFooterComponent } from '../dot-card-field/components/dot-ca
 import { DotCardFieldLabelComponent } from '../dot-card-field/components/dot-card-field-label/dot-card-field-label.component';
 import { DotCardFieldComponent } from '../dot-card-field/dot-card-field.component';
 import { BaseWrapperField } from '../shared/base-wrapper-field';
+import { loadingOf } from '../shared/field-loading.util';
 
 @Component({
     selector: 'dot-edit-content-file-field',
@@ -44,13 +57,17 @@ import { BaseWrapperField } from '../shared/base-wrapper-field';
         }
     ]
 })
-export class DotEditContentFileFieldComponent extends BaseWrapperField {
+export class DotEditContentFileFieldComponent extends BaseWrapperField<
+    ContentTypeBinaryField | ContentTypeFileField | ContentTypeImageField
+> {
     /**
      * DotCMS Content Type Field
      *
      * @memberof DotEditContentFileFieldComponent
      */
-    $field = input.required<DotCMSContentTypeField>({ alias: 'field' });
+    $field = input.required<ContentTypeBinaryField | ContentTypeFileField | ContentTypeImageField>({
+        alias: 'field'
+    });
     /**
      * DotCMS Contentlet
      *
@@ -85,4 +102,8 @@ export class DotEditContentFileFieldComponent extends BaseWrapperField {
 
         this.valueUpdated.emit(event);
     }
+
+    protected readonly $fileField = viewChild(DotFileFieldComponent);
+
+    protected override readonly $isLoading = loadingOf(this.$fileField);
 }

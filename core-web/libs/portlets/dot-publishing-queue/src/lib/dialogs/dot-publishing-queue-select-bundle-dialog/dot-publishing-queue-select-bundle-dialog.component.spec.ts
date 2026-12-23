@@ -1,14 +1,24 @@
-import { byTestId, createComponentFactory, mockProvider, Spectator } from '@openng/spectator/jest';
+import {
+    byTestId,
+    createComponentFactory,
+    mockProvider,
+    Spectator
+} from '@openng/spectator/vitest';
 import { MockComponent } from 'ng-mocks';
 import { Subject, of, throwError } from 'rxjs';
+import { Mock, MockInstance, Mocked, vi } from 'vitest';
 
-import { ConfirmationService } from 'primeng/api';
+import { ConfirmationService, MessageService } from 'primeng/api';
+import { Button } from 'primeng/button';
 import { DynamicDialogRef } from 'primeng/dynamicdialog';
+import { Toast } from 'primeng/toast';
 
 /* eslint-disable @nx/enforce-module-boundaries */
 
 import { DotPushPublishFormComponent } from '@components/_common/forms/dot-push-publish-form/dot-push-publish-form.component';
 import {
+    DotContentChangeService,
+    DotContentletEditUrlService,
     DotContentTypeService,
     DotCurrentUserService,
     DotGlobalMessageService,
@@ -19,6 +29,9 @@ import {
     PushPublishService
 } from '@dotcms/data-access';
 import { DotcmsConfigService } from '@dotcms/dotcms-js';
+import { DotCMSContentlet } from '@dotcms/dotcms-models';
+import { DotEditContentOpenerService, DotEditContentOpenOptions } from '@dotcms/edit-content';
+import { DotSidePanelRef } from '@dotcms/ui';
 import { MockDotMessageService } from '@dotcms/utils-testing';
 import { DotParseHtmlService } from '@services/dot-parse-html/dot-parse-html.service';
 
@@ -34,40 +47,54 @@ const UNSENT_RESPONSE = {
     numRows: 2
 };
 
+/** Whether anything resolved `DotContentletEditUrlService` while the dialog was mounted. */
+let editUrlServiceInjected: boolean;
+
 const MOCK_ASSETS = [
     { asset: 'a1', title: 'Spring Sale Landing', type: 'contentlet' },
     { asset: 'a2', title: 'hero-spring.jpg', type: 'contentlet' }
 ];
 
 // Mock the blob-download helper so the click side-effect is observable in tests.
-const mockAnchorClick = jest.fn();
-jest.mock('@dotcms/utils', () => {
-    const actual = jest.requireActual('@dotcms/utils');
+const mockAnchorClick = vi.fn();
+vi.mock('@dotcms/utils', async () => {
+    const actual = await vi.importActual('@dotcms/utils');
     return {
         ...actual,
-        getDownloadLink: jest.fn(() => ({ click: mockAnchorClick }) as unknown as HTMLAnchorElement)
+        getDownloadLink: vi.fn(() => ({ click: mockAnchorClick }) as unknown as HTMLAnchorElement)
     };
 });
 
+/** The PrimeNG buttons rendered with the given `data-testid`. */
+const buttonsByTestId = (
+    spectator: Spectator<DotPublishingQueueSelectBundleDialogComponent>,
+    testId: string
+): Button[] =>
+    spectator
+        .queryAll(Button)
+        .filter((button) => button.el.nativeElement.dataset.testid === testId);
+
 describe('DotPublishingQueueSelectBundleDialogComponent', () => {
     let spectator: Spectator<DotPublishingQueueSelectBundleDialogComponent>;
-    let service: jest.Mocked<DotPublishingQueueService>;
-    let confirmationService: jest.Mocked<ConfirmationService>;
-    let dialogRef: jest.Mocked<DynamicDialogRef>;
-    let globalMessage: jest.Mocked<DotGlobalMessageService>;
-    let httpErrorManager: jest.Mocked<DotHttpErrorManagerService>;
+    let service: Mocked<DotPublishingQueueService>;
+    let confirmationService: Mocked<ConfirmationService>;
+    let dialogRef: Mocked<DynamicDialogRef>;
+    let globalMessage: Mocked<DotGlobalMessageService>;
+    let httpErrorManager: Mocked<DotHttpErrorManagerService>;
 
     const createComponent = createComponentFactory({
         component: DotPublishingQueueSelectBundleDialogComponent,
         providers: [
+            // Stands in for a MessageService an ancestor would provide.
+            MessageService,
             mockProvider(DotPublishingQueueService, {
-                getUnsendBundles: jest.fn().mockReturnValue(of(UNSENT_RESPONSE)),
-                getBundleAssets: jest.fn().mockReturnValue(of(MOCK_ASSETS)),
-                removeAssetsFromBundle: jest
+                getUnsendBundles: vi.fn().mockReturnValue(of(UNSENT_RESPONSE)),
+                getBundleAssets: vi.fn().mockReturnValue(of(MOCK_ASSETS)),
+                removeAssetsFromBundle: vi
                     .fn()
                     .mockReturnValue(of([{ assetId: 'a1', success: true, message: 'ok' }])),
-                deleteBundles: jest.fn().mockReturnValue(of({ entity: 'ok' })),
-                pushBundle: jest.fn().mockReturnValue(
+                deleteBundles: vi.fn().mockReturnValue(of({ entity: 'ok' })),
+                pushBundle: vi.fn().mockReturnValue(
                     of({
                         bundleId: 'bundle-1',
                         operation: 'publish',
@@ -77,27 +104,27 @@ describe('DotPublishingQueueSelectBundleDialogComponent', () => {
                         filterKey: 'default.yml'
                     })
                 ),
-                generateBundle: jest
+                generateBundle: vi
                     .fn()
                     .mockReturnValue(of({ blob: new Blob(['x']), filename: 'bundle.tar.gz' }))
             }),
             mockProvider(DotCurrentUserService, {
-                getCurrentUser: jest
+                getCurrentUser: vi
                     .fn()
                     .mockReturnValue(of({ userId: 'dotcms.org.1', email: 'admin@dotcms.com' }))
             }),
-            mockProvider(DotHttpErrorManagerService, { handle: jest.fn() }),
+            mockProvider(DotHttpErrorManagerService, { handle: vi.fn() }),
             mockProvider(DotContentTypeService, {
-                getContentType: jest.fn().mockReturnValue(of({}))
+                getContentType: vi.fn().mockReturnValue(of({}))
             }),
-            mockProvider(DotGlobalMessageService, { error: jest.fn() }),
-            mockProvider(DynamicDialogRef, { close: jest.fn() }),
+            mockProvider(DotGlobalMessageService, { error: vi.fn() }),
+            mockProvider(DynamicDialogRef, { close: vi.fn() }),
             // The dialog provides DotPushPublishFiltersService at the component
             // level (mirrors the legacy DotPushPublishDialogComponent). Both the
             // embedded <dot-push-publish-form> AND the inline Download menu call
             // .get() on it during ngOnInit.
             mockProvider(DotPushPublishFiltersService, {
-                get: jest.fn().mockReturnValue(
+                get: vi.fn().mockReturnValue(
                     of([
                         {
                             key: 'ForcePush.yml',
@@ -119,18 +146,32 @@ describe('DotPublishingQueueSelectBundleDialogComponent', () => {
             }),
             // The form also calls DotcmsConfigService.getTimeZones() during ngOnInit.
             mockProvider(DotcmsConfigService, {
-                getTimeZones: jest.fn().mockReturnValue(of([]))
+                getTimeZones: vi.fn().mockReturnValue(of([]))
             }),
             // The form injects DotParseHtmlService (only used when `customCode` is in
             // data; we don't pass that, but the DI lookup happens unconditionally).
-            mockProvider(DotParseHtmlService, { parse: jest.fn() }),
+            mockProvider(DotParseHtmlService, { parse: vi.fn() }),
             // PushPublishEnvSelectorComponent (rendered inside the embedded form)
             // injects PushPublishService for the "remember last push" env list.
             mockProvider(PushPublishService, {
-                getEnvironments: jest.fn().mockReturnValue(of([])),
-                pushPublishContent: jest.fn().mockReturnValue(of({}))
+                getEnvironments: vi.fn().mockReturnValue(of([])),
+                pushPublishContent: vi.fn().mockReturnValue(of({}))
             }),
-            { provide: DotMessageService, useValue: new MockDotMessageService({}) }
+            { provide: DotMessageService, useValue: new MockDotMessageService({}) },
+            // Records whether the dialog asked for it at all: it no longer resolves URLs (#38303).
+            {
+                provide: DotContentletEditUrlService,
+                useFactory: () => {
+                    editUrlServiceInjected = true;
+
+                    return {
+                        resolveEditUrl: vi.fn().mockReturnValue(of('/dotAdmin/#/content/i1'))
+                    };
+                }
+            },
+            mockProvider(DotEditContentOpenerService, {
+                open: vi.fn(() => new DotSidePanelRef(() => undefined))
+            })
         ],
         // Swap the embedded push-publish form for a minimal stub. The real
         // component lives in apps/dotcms-ui, injects DotcmsConfigService/
@@ -151,29 +192,28 @@ describe('DotPublishingQueueSelectBundleDialogComponent', () => {
 
     beforeEach(() => {
         mockAnchorClick.mockClear();
+        editUrlServiceInjected = false;
         spectator = createComponent();
-        service = spectator.inject(
-            DotPublishingQueueService
-        ) as jest.Mocked<DotPublishingQueueService>;
-        dialogRef = spectator.inject(DynamicDialogRef) as jest.Mocked<DynamicDialogRef>;
+        service = spectator.inject(DotPublishingQueueService) as Mocked<DotPublishingQueueService>;
+        dialogRef = spectator.inject(DynamicDialogRef) as Mocked<DynamicDialogRef>;
         globalMessage = spectator.inject(
             DotGlobalMessageService
-        ) as jest.Mocked<DotGlobalMessageService>;
+        ) as Mocked<DotGlobalMessageService>;
         httpErrorManager = spectator.inject(
             DotHttpErrorManagerService
-        ) as jest.Mocked<DotHttpErrorManagerService>;
+        ) as Mocked<DotHttpErrorManagerService>;
         confirmationService = spectator.inject(
             ConfirmationService,
             true
-        ) as jest.Mocked<ConfirmationService>;
-        jest.spyOn(confirmationService, 'confirm').mockImplementation((cfg) => {
+        ) as Mocked<ConfirmationService>;
+        vi.spyOn(confirmationService, 'confirm').mockImplementation((cfg) => {
             cfg.accept?.();
             return confirmationService;
         });
     });
 
     afterEach(() => {
-        jest.clearAllMocks();
+        vi.clearAllMocks();
     });
 
     /** Public-API helper: exercises `onCheckedChange` the way the template does
@@ -212,7 +252,7 @@ describe('DotPublishingQueueSelectBundleDialogComponent', () => {
     describe('select bundle', () => {
         it('clicking a different bundle loads its assets', () => {
             spectator.detectChanges();
-            (service.getBundleAssets as jest.Mock).mockClear();
+            (service.getBundleAssets as Mock).mockClear();
 
             spectator.component.onSelectBundle({ id: 'bundle-2', name: 'Blog content sync' });
             expect(spectator.component.$activeBundleId()).toBe('bundle-2');
@@ -221,7 +261,7 @@ describe('DotPublishingQueueSelectBundleDialogComponent', () => {
 
         it('clicking the already-active bundle is a no-op (no extra fetch)', () => {
             spectator.detectChanges();
-            (service.getBundleAssets as jest.Mock).mockClear();
+            (service.getBundleAssets as Mock).mockClear();
 
             spectator.component.onSelectBundle({ id: 'bundle-1', name: 'Spring campaign refresh' });
             expect(service.getBundleAssets).not.toHaveBeenCalled();
@@ -276,50 +316,218 @@ describe('DotPublishingQueueSelectBundleDialogComponent', () => {
     });
 
     describe('type icon', () => {
-        it('maps known asset types to icons', () => {
-            expect(spectator.component.typeIcon('contentlet')).toBe('pi pi-file');
-            expect(spectator.component.typeIcon('template')).toBe('pi pi-window-maximize');
+        it('maps known asset types to Material Symbol names', () => {
+            expect(spectator.component.typeIcon('contentlet')).toBe('description');
+            expect(spectator.component.typeIcon('template')).toBe('open_in_new');
         });
 
         it('falls back to a generic icon for unknown types', () => {
-            expect(spectator.component.typeIcon('weird-type')).toBe('pi pi-file');
+            expect(spectator.component.typeIcon('weird-type')).toBe('description');
         });
     });
 
+    /**
+     * #38303 (R12) — a contentlet row opens the side panel over this dialog, in whichever editor its
+     * type uses; closing the panel returns to the dialog on the same row. Every save, and the close,
+     * reload the active bundle's assets (FR-017).
+     */
     describe('asset row click → opens content editor', () => {
-        let openSpy: jest.SpyInstance;
-
-        beforeEach(() => {
-            openSpy = jest.spyOn(window, 'open').mockImplementation(() => null);
-            spectator.detectChanges();
-        });
-
-        afterEach(() => openSpy.mockRestore());
-
-        it('opens the resolved edit URL in a new tab when the row has one', () => {
-            // Prime the resolved URL map so editUrlFor() returns a non-null URL.
-            spectator.component.$assetEditUrls.set(new Map([['a1', '/edit/contentlet/a1']]));
-            spectator.component.onSelectAssetRow({
+        /**
+         * A contentlet row and a template row, as `/api/bundle/{id}/assets` returns them. The
+         * type's display name is not its variable: the opener looks the type up by its variable.
+         */
+        const ROW_ASSETS = [
+            {
                 asset: 'a1',
                 title: 'Spring Sale Landing',
-                type: 'contentlet'
-            });
-            expect(openSpy).toHaveBeenCalledWith('/edit/contentlet/a1', '_blank', 'noopener');
+                type: 'contentlet',
+                inode: 'i1',
+                content_type_name: 'Blog Post',
+                content_type_variable: 'Blog'
+            },
+            { asset: 't1', title: 'Main template', type: 'template' }
+        ];
+
+        let windowOpen: MockInstance;
+
+        /** The opener's `open`, as the mock records it. */
+        const opened = () => spectator.inject(DotEditContentOpenerService).open as Mock;
+
+        /** The options the dialog handed the opener, on its only `open`. */
+        const openOptions = (): DotEditContentOpenOptions => {
+            expect(opened().mock.calls.length, 'the row opens one panel').toBe(1);
+
+            return opened().mock.calls[0][1] as DotEditContentOpenOptions;
+        };
+
+        /** Clicks the asset row at `index`, as the author does. */
+        const clickRow = (index: number): void =>
+            spectator.click(spectator.queryAll(byTestId('pq-select-bundle-asset-row'))[index]);
+
+        beforeEach(() => {
+            windowOpen = vi.spyOn(window, 'open').mockImplementation(() => null);
+            // The first bundle loaded on mount; show these rows for it. A once-value on
+            // `getBundleAssets` here would be consumed by the next test's mount instead.
+            spectator.component.$assets.set(ROW_ASSETS);
+            spectator.detectChanges();
+            opened().mockClear();
         });
 
-        it('is a no-op when the asset has no resolved edit URL', () => {
-            spectator.component.$assetEditUrls.set(new Map());
-            spectator.component.onSelectAssetRow({
-                asset: 'a1',
-                title: 'x',
-                type: 'template'
+        afterEach(() => windowOpen.mockRestore());
+
+        /**
+         * FR-039: closing the panel puts the author back on the row it opened from. The close
+         * reloads the assets, which empties the table and renders new rows, so the focus lands on
+         * the new row for the same asset once the reload has rendered.
+         */
+        it('returns focus to the row the panel opened from once the assets have reloaded', () => {
+            const before = spectator.queryAll<HTMLElement>(
+                byTestId('pq-select-bundle-asset-row')
+            )[0];
+            service.getBundleAssets.mockReturnValue(of(ROW_ASSETS.map((asset) => ({ ...asset }))));
+            clickRow(0);
+            // The panel holds focus while it is open.
+            (document.activeElement as HTMLElement | null)?.blur();
+
+            openOptions().editorResolved?.('legacy');
+            openOptions().closed?.();
+            spectator.detectChanges();
+
+            const row = spectator.queryAll<HTMLElement>(byTestId('pq-select-bundle-asset-row'))[0];
+            expect(service.getBundleAssets).toHaveBeenCalled();
+            expect(row === before, 'the reload rendered a new row').toBe(false);
+            expect(document.activeElement === row, 'the reloaded row has focus').toBe(true);
+        });
+
+        it('lets the keyboard reach a contentlet row and open it with Enter', () => {
+            const row = spectator.queryAll<HTMLElement>(byTestId('pq-select-bundle-asset-row'))[0];
+
+            // A native event, as the browser sends it: the row checks it is the event's target.
+            row.dispatchEvent(new KeyboardEvent('keydown', { key: 'Enter', bubbles: true }));
+
+            expect(row.getAttribute('tabindex')).toBe('0');
+            expect(opened().mock.calls.length, 'Enter opens the row').toBe(1);
+        });
+
+        it('opens a contentlet row in the side panel, naming the Publishing Queue', () => {
+            clickRow(0);
+
+            expect(opened().mock.calls.length, 'the row opens one panel').toBe(1);
+            expect(opened().mock.calls[0][0]).toEqual({
+                mode: 'edit',
+                inode: 'i1',
+                contentType: 'Blog',
+                portletId: 'publishing-queue'
             });
-            expect(openSpy).not.toHaveBeenCalled();
+        });
+
+        // The panel then closes with the dialog, not with the portlet.
+        it("opens it with the dialog's injector", () => {
+            clickRow(0);
+
+            // Compared by identity: printing an injector runs the worker out of memory.
+            expect(
+                openOptions().injector.get(DotPublishingQueueSelectBundleDialogComponent, null) ===
+                    spectator.component
+            ).toBe(true);
+        });
+
+        // The admin root provides none (it would shadow the page editor's), so the panel's editor
+        // toasts through this one.
+        it('opens it with an injector that resolves a MessageService of its own', () => {
+            clickRow(0);
+            const own = spectator.inject(MessageService, true);
+
+            // Compared by identity: printing a MessageService on failure floods the output.
+            expect(own === spectator.inject(MessageService), 'the dialog provides one').toBe(false);
+            expect(openOptions().injector.get(MessageService, null) === own).toBe(true);
+        });
+
+        it("renders a toast for the panel's messages", () => {
+            expect(spectator.query(Toast)).not.toBeNull();
+        });
+
+        // #38303, T174: through the content change notification, at any depth.
+        it("reloads the active bundle's assets on every content change, at any depth", () => {
+            clickRow(0);
+            (service.getBundleAssets as Mock).mockClear();
+
+            spectator.inject(DotContentChangeService).notify({
+                kind: 'saved',
+                contentlet: { inode: 'related' } as DotCMSContentlet,
+                depth: 1
+            });
+
+            expect(openOptions().saved).toBeUndefined();
+            expect(service.getBundleAssets).toHaveBeenCalledTimes(1);
+            expect(service.getBundleAssets).toHaveBeenCalledWith('bundle-1');
+        });
+
+        // A lock is not an edit: the listing stays as it is (#38379).
+        it("does not reload the bundle's assets when content is locked or unlocked in a panel", () => {
+            clickRow(0);
+            (service.getBundleAssets as Mock).mockClear();
+
+            spectator.inject(DotContentChangeService).notify({
+                kind: 'locked',
+                contentlet: { inode: 'related' } as DotCMSContentlet,
+                depth: 0
+            });
+
+            expect(service.getBundleAssets).not.toHaveBeenCalled();
+        });
+
+        // The safety net for workflow actions in the legacy editor, which report nothing.
+        it("reloads the active bundle's assets when a legacy editor panel closes", () => {
+            clickRow(0);
+            openOptions().editorResolved?.('legacy');
+            (service.getBundleAssets as Mock).mockClear();
+
+            openOptions().closed?.();
+
+            expect(service.getBundleAssets).toHaveBeenCalledWith('bundle-1');
+        });
+
+        // The new editor reports every save and delete through the notification, which already
+        // reloaded the assets (stack review L7-7).
+        it('reloads nothing when a new editor panel closes', () => {
+            clickRow(0);
+            openOptions().editorResolved?.('new');
+            (service.getBundleAssets as Mock).mockClear();
+
+            openOptions().closed?.();
+
+            expect(service.getBundleAssets).not.toHaveBeenCalled();
+        });
+
+        // The opener writes the panel to the portlet's URL; on load the portlet reopens it over the
+        // list, without the dialog (#38303, FR-044).
+        it('asks the opener to write the panel to the URL', () => {
+            clickRow(0);
+
+            expect(openOptions().url).toEqual({});
+        });
+
+        it('never opens a new tab', () => {
+            clickRow(0);
+
+            expect(windowOpen.mock.calls.length).toBe(0);
+        });
+
+        it('does nothing for a non-contentlet row', () => {
+            clickRow(1);
+
+            expect(opened().mock.calls.length).toBe(0);
+            expect(windowOpen.mock.calls.length).toBe(0);
+        });
+
+        // The opener picks the editor per content type, so no URL is resolved ahead of a click.
+        it('resolves no edit URLs', () => {
+            expect(editUrlServiceInjected).toBe(false);
+            expect('$assetEditUrls' in spectator.component).toBe(false);
         });
 
         it('renders the asset name as plain text, not as an anchor', () => {
-            spectator.component.$assetEditUrls.set(new Map([['a1', '/edit/contentlet/a1']]));
-            spectator.detectChanges();
             const name = spectator.query(byTestId('pq-select-bundle-asset-name'));
             // The element tag must not be <a> — the row, not the name, is the
             // clickable surface now.
@@ -328,9 +536,16 @@ describe('DotPublishingQueueSelectBundleDialogComponent', () => {
     });
 
     describe('remove asset', () => {
+        it('renders the per-row delete icon with the neutral secondary severity, not danger', () => {
+            spectator.detectChanges();
+            const buttons = buttonsByTestId(spectator, 'pq-select-bundle-asset-delete');
+            expect(buttons.length).toBeGreaterThan(0);
+            buttons.forEach((button) => expect(button.severity).toBe('secondary'));
+        });
+
         it('confirms then calls removeAssetsFromBundle and refetches', () => {
             spectator.detectChanges();
-            (service.getBundleAssets as jest.Mock).mockClear();
+            (service.getBundleAssets as Mock).mockClear();
 
             spectator.component.onRemoveAsset({
                 asset: 'a1',
@@ -349,16 +564,16 @@ describe('DotPublishingQueueSelectBundleDialogComponent', () => {
             // public path instead of being mutated directly. `mockReturnValueOnce`
             // scopes the empty response to this component's initial fetch only,
             // so the default mock returns the fixture for the next test.
-            (service.getUnsendBundles as jest.Mock).mockReturnValueOnce(
+            (service.getUnsendBundles as Mock).mockReturnValueOnce(
                 of({ identifier: 'id', label: 'name', items: [], numRows: 0 })
             );
             spectator = createComponent();
             service = spectator.inject(
                 DotPublishingQueueService
-            ) as jest.Mocked<DotPublishingQueueService>;
+            ) as Mocked<DotPublishingQueueService>;
             spectator.detectChanges();
 
-            (service.removeAssetsFromBundle as jest.Mock).mockClear();
+            (service.removeAssetsFromBundle as Mock).mockClear();
             spectator.component.onRemoveAsset({
                 asset: 'a1',
                 title: 'x',
@@ -370,12 +585,10 @@ describe('DotPublishingQueueSelectBundleDialogComponent', () => {
         it('on service error: hands off to httpErrorManager', () => {
             spectator.detectChanges();
             const error = new Error('boom');
-            (service.removeAssetsFromBundle as jest.Mock).mockReturnValueOnce(
-                throwError(() => error)
-            );
+            (service.removeAssetsFromBundle as Mock).mockReturnValueOnce(throwError(() => error));
             const handler = spectator.inject(
                 DotHttpErrorManagerService
-            ) as jest.Mocked<DotHttpErrorManagerService>;
+            ) as Mocked<DotHttpErrorManagerService>;
             spectator.component.onRemoveAsset({
                 asset: 'a1',
                 title: 'x',
@@ -386,13 +599,20 @@ describe('DotPublishingQueueSelectBundleDialogComponent', () => {
     });
 
     describe('remove bundles (bulk)', () => {
+        it('renders the Remove button without the red danger severity', () => {
+            spectator.detectChanges();
+            const [button] = buttonsByTestId(spectator, 'pq-select-bundle-remove-btn');
+            expect(button).toBeDefined();
+            expect(button.severity).toBeUndefined();
+        });
+
         it('confirms then calls deleteBundles with the checked ids; auto-selects next bundle if active was deleted', () => {
             spectator.detectChanges();
             spectator.component.onCheckedChange([
                 { id: 'bundle-1', name: 'Spring campaign refresh' }
             ]);
             // After delete, the next list call returns only the remaining bundle.
-            (service.getUnsendBundles as jest.Mock).mockReturnValueOnce(
+            (service.getUnsendBundles as Mock).mockReturnValueOnce(
                 of({
                     identifier: 'id',
                     label: 'name',
@@ -411,7 +631,7 @@ describe('DotPublishingQueueSelectBundleDialogComponent', () => {
 
         it('does not delete and surfaces the "select one" warning when nothing is checked', () => {
             spectator.detectChanges();
-            (service.deleteBundles as jest.Mock).mockClear();
+            (service.deleteBundles as Mock).mockClear();
             spectator.component.onRemoveBundles();
             expect(service.deleteBundles).not.toHaveBeenCalled();
             expect(spectator.component.$validationWarningKey()).toBe(
@@ -481,7 +701,7 @@ describe('DotPublishingQueueSelectBundleDialogComponent', () => {
 
         it('toggles isDownloading around the network call', () => {
             const subject = new Subject<{ blob: Blob; filename: string }>();
-            (service.generateBundle as jest.Mock).mockReturnValueOnce(subject.asObservable());
+            (service.generateBundle as Mock).mockReturnValueOnce(subject.asObservable());
             primeDownloadableState('bundle-2');
 
             expect(spectator.component.$isDownloading()).toBe(false);
@@ -494,7 +714,7 @@ describe('DotPublishingQueueSelectBundleDialogComponent', () => {
 
         it('hands errors off to DotHttpErrorManagerService and releases isDownloading', () => {
             const error = new Error('boom');
-            (service.generateBundle as jest.Mock).mockReturnValueOnce(throwError(() => error));
+            (service.generateBundle as Mock).mockReturnValueOnce(throwError(() => error));
             primeDownloadableState('bundle-2');
             spectator.component.onDownload();
             expect(httpErrorManager.handle).toHaveBeenCalledWith(error);
@@ -513,12 +733,12 @@ describe('DotPublishingQueueSelectBundleDialogComponent', () => {
 
         it('does not re-fire while a download is already in flight', () => {
             const pending = new Subject<{ blob: Blob; filename: string }>();
-            (service.generateBundle as jest.Mock).mockReturnValueOnce(pending.asObservable());
+            (service.generateBundle as Mock).mockReturnValueOnce(pending.asObservable());
             primeDownloadableState('bundle-2');
 
             spectator.component.onDownload();
             expect(spectator.component.$isDownloading()).toBe(true);
-            (service.generateBundle as jest.Mock).mockClear();
+            (service.generateBundle as Mock).mockClear();
 
             spectator.component.onDownload();
             expect(service.generateBundle).not.toHaveBeenCalled();
@@ -659,7 +879,7 @@ describe('DotPublishingQueueSelectBundleDialogComponent', () => {
 
         it('surfaces a partial-failure toast and keeps the dialog open if any push fails', () => {
             primeSendableState(['bundle-1', 'bundle-2']);
-            (service.pushBundle as jest.Mock).mockImplementationOnce(() =>
+            (service.pushBundle as Mock).mockImplementationOnce(() =>
                 of({
                     bundleId: 'bundle-1',
                     operation: 'publish',
@@ -669,7 +889,7 @@ describe('DotPublishingQueueSelectBundleDialogComponent', () => {
                     filterKey: 'default.yml'
                 })
             );
-            (service.pushBundle as jest.Mock).mockImplementationOnce(() =>
+            (service.pushBundle as Mock).mockImplementationOnce(() =>
                 throwError(() => new Error('boom'))
             );
 
@@ -704,7 +924,7 @@ describe('DotPublishingQueueSelectBundleDialogComponent', () => {
 
         it('toggles isSending around the network calls', () => {
             const subject = new Subject<unknown>();
-            (service.pushBundle as jest.Mock).mockReturnValueOnce(subject.asObservable());
+            (service.pushBundle as Mock).mockReturnValueOnce(subject.asObservable());
             primeSendableState(['bundle-1']);
 
             expect(spectator.component.$isSending()).toBe(false);
@@ -758,9 +978,8 @@ describe('DotPublishingQueueSelectBundleDialogComponent', () => {
         it('bundlesEmptyConfig uses the "no drafts" copy when there is no active search', () => {
             spectator.detectChanges();
             const config = spectator.component.$bundlesEmptyConfig();
-            expect(config.icon).toBe('pi-inbox');
-            expect(config.title).toBe('publishing-queue.select-bundle.empty.title');
-            expect(config.subtitle).toBe('publishing-queue.select-bundle.empty.subtitle');
+            expect(config.icon).toBe('inbox');
+            expect(config.messageKey).toBe('publishing-queue.select-bundle.empty');
         });
 
         it('bundlesEmptyConfig switches to the "search" copy when a search is active', () => {
@@ -770,23 +989,21 @@ describe('DotPublishingQueueSelectBundleDialogComponent', () => {
             // debounce is exercised in the search-input integration test.
             spectator.component.$bundleSearch.set('anything');
             const config = spectator.component.$bundlesEmptyConfig();
-            expect(config.icon).toBe('pi-search');
-            expect(config.title).toBe('publishing-queue.select-bundle.empty.search.title');
-            expect(config.subtitle).toBe('publishing-queue.select-bundle.empty.search.subtitle');
+            expect(config.icon).toBe('search_off');
+            expect(config.messageKey).toBe('publishing-queue.select-bundle.empty.search');
         });
 
         it('assetsEmptyConfig uses the "pick a bundle" copy when no bundle is active', () => {
             // Recreate with an empty response so the ngOnInit auto-select
             // doesn't run — activeBundleId stays null through the public path.
-            (service.getUnsendBundles as jest.Mock).mockReturnValueOnce(
+            (service.getUnsendBundles as Mock).mockReturnValueOnce(
                 of({ identifier: 'id', label: 'name', items: [], numRows: 0 })
             );
             spectator = createComponent();
             spectator.detectChanges();
             const config = spectator.component.$assetsEmptyConfig();
-            expect(config.icon).toBe('pi-hand-point-left');
-            expect(config.title).toBe('publishing-queue.select-bundle.no-active.title');
-            expect(config.subtitle).toBe('publishing-queue.select-bundle.no-active.subtitle');
+            expect(config.icon).toBe('search_off');
+            expect(config.messageKey).toBe('publishing-queue.select-bundle.no-active');
         });
 
         it('assetsEmptyConfig uses the "empty bundle" copy once a bundle is active', () => {
@@ -795,9 +1012,8 @@ describe('DotPublishingQueueSelectBundleDialogComponent', () => {
             // computed empty config the template renders.
             spectator.component.onSelectBundle({ id: 'bundle-1', name: 'Spring campaign' });
             const config = spectator.component.$assetsEmptyConfig();
-            expect(config.icon).toBe('pi-box');
-            expect(config.title).toBe('publishing-queue.select-bundle.asset-empty.title');
-            expect(config.subtitle).toBe('publishing-queue.select-bundle.asset-empty.subtitle');
+            expect(config.icon).toBe('inventory_2');
+            expect(config.messageKey).toBe('publishing-queue.select-bundle.asset-empty');
         });
     });
 });

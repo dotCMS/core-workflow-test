@@ -1,8 +1,14 @@
-import { byTestId, createComponentFactory, mockProvider, Spectator } from '@openng/spectator/jest';
+import {
+    byTestId,
+    createComponentFactory,
+    mockProvider,
+    Spectator
+} from '@openng/spectator/vitest';
 import { MockComponent } from 'ng-mocks';
 import { of, throwError } from 'rxjs';
+import { vi } from 'vitest';
 
-import { CUSTOM_ELEMENTS_SCHEMA } from '@angular/core';
+import { Component, CUSTOM_ELEMENTS_SCHEMA, input, output } from '@angular/core';
 
 import { ConfirmationService } from 'primeng/api';
 import { Drawer } from 'primeng/drawer';
@@ -91,6 +97,14 @@ const contentTypeMock: DotCMSContentType = {
     fields: [BLOCK_EDITOR_FIELD]
 };
 
+/** The contentlet a block editor's "Edit" names. */
+const CONTENTLET_EDIT = {
+    identifier: 'embedded-identifier',
+    inode: 'embedded-inode',
+    contentType: 'Activity',
+    title: 'Embedded activity'
+};
+
 describe('DotBlockEditorSidebarComponent', () => {
     let spectator: Spectator<DotBlockEditorSidebarComponent>;
     let dotContentTypeService: DotContentTypeService;
@@ -116,12 +130,12 @@ describe('DotBlockEditorSidebarComponent', () => {
             {
                 provide: DotWorkflowActionsFireService,
                 useValue: {
-                    saveContentlet: jest.fn()
+                    saveContentlet: vi.fn()
                 }
             },
             mockProvider(DotContentTypeService),
             mockProvider(DotPropertiesService, {
-                getFeatureFlag: jest.fn().mockReturnValue(of(true))
+                getFeatureFlag: vi.fn().mockReturnValue(of(true))
             })
         ]
     });
@@ -132,7 +146,7 @@ describe('DotBlockEditorSidebarComponent', () => {
         dotAlertConfirmService = spectator.inject(DotAlertConfirmService, true);
         dotWorkflowActionsFireService = spectator.inject(DotWorkflowActionsFireService, true);
 
-        jest.spyOn(dotContentTypeService, 'getContentType').mockReturnValue(of(contentTypeMock));
+        vi.spyOn(dotContentTypeService, 'getContentType').mockReturnValue(of(contentTypeMock));
 
         spectator.component.open(EVENT_DATA);
         spectator.detectChanges();
@@ -153,11 +167,13 @@ describe('DotBlockEditorSidebarComponent', () => {
         expect(blockEditor.field).toEqual(BLOCK_EDITOR_FIELD);
         expect(blockEditor.languageId).toBe(EVENT_DATA.language);
         expect(blockEditor.value).toEqual(EVENT_DATA.content);
+        // The editor must fill the drawer height when rendered inline in the UVE sidebar.
+        expect(blockEditor.fillHeight).toBe(true);
         expect(dotContentTypeService.getContentType).toHaveBeenCalledWith('Blog');
     });
 
     it('should save changes in the editor', () => {
-        const spyWorkflowService = jest
+        const spyWorkflowService = vi
             .spyOn(dotWorkflowActionsFireService, 'saveContentlet')
             .mockReturnValue(of({}));
         const blockEditor = spectator.query(DotCMSEditorComponent);
@@ -182,7 +198,7 @@ describe('DotBlockEditorSidebarComponent', () => {
     });
 
     it('should pass the variantName input to saveContentlet when set', () => {
-        const spyWorkflowService = jest
+        const spyWorkflowService = vi
             .spyOn(dotWorkflowActionsFireService, 'saveContentlet')
             .mockReturnValue(of({}));
         const blockEditor = spectator.query(DotCMSEditorComponent);
@@ -204,7 +220,7 @@ describe('DotBlockEditorSidebarComponent', () => {
 
     it('should call drawer close when cancel is clicked', () => {
         const drawer = spectator.query(Drawer);
-        const closeSpy = jest.spyOn(drawer, 'close');
+        const closeSpy = vi.spyOn(drawer!, 'close');
 
         const cancelBtn = spectator.query(byTestId('cancel-btn')) as HTMLButtonElement;
         cancelBtn.click();
@@ -217,8 +233,8 @@ describe('DotBlockEditorSidebarComponent', () => {
         const error404 = mockResponseView(404, '', null, {
             error: { message: 'An error occurred' }
         });
-        const dotAletConfirmServiceSpy = jest.spyOn(dotAlertConfirmService, 'alert');
-        const spyWorkflowService = jest
+        const dotAletConfirmServiceSpy = vi.spyOn(dotAlertConfirmService, 'alert');
+        const spyWorkflowService = vi
             .spyOn(dotWorkflowActionsFireService, 'saveContentlet')
             .mockReturnValue(throwError(() => error404));
 
@@ -238,7 +254,7 @@ describe('DotBlockEditorSidebarComponent', () => {
 
     it('should call event.stopPropagation on escape keydown', () => {
         const event = new KeyboardEvent('keydown', { key: 'Escape' });
-        jest.spyOn(event, 'stopPropagation');
+        vi.spyOn(event, 'stopPropagation');
 
         const container = spectator.query('[data-testId="dot-container"]');
         container.dispatchEvent(event);
@@ -246,5 +262,76 @@ describe('DotBlockEditorSidebarComponent', () => {
         expect(event.stopPropagation).toHaveBeenCalled();
     });
 
-    afterEach(() => jest.clearAllMocks());
+    // A contentlet's "Edit" in the editor's toolbar asks the host to open it; the UVE opens it in
+    // the side panel (#38303, review R1).
+    it('should pass on the contentlet the new block editor asks to edit', () => {
+        const contentletEdit = vi.fn();
+        spectator.output('contentletEdit').subscribe(contentletEdit);
+
+        spectator.query(DotCMSEditorComponent)?.contentletEdit.emit(CONTENTLET_EDIT);
+
+        expect(contentletEdit).toHaveBeenCalledTimes(1);
+        expect(contentletEdit).toHaveBeenCalledWith(CONTENTLET_EDIT);
+    });
+
+    afterEach(() => vi.clearAllMocks());
+});
+
+/** Stands in for the legacy block editor, which `BlockEditorModule` declares. */
+@Component({
+    selector: 'dot-old-block-editor',
+    template: ''
+})
+class MockOldBlockEditorComponent {
+    readonly field = input<DotCMSContentTypeField>();
+    readonly value = input<unknown>();
+    readonly languageId = input<number>();
+    readonly valueChange = output<unknown>();
+    readonly contentletEdit = output<{ inode: string; contentType: string }>();
+}
+
+describe('DotBlockEditorSidebarComponent with the legacy block editor', () => {
+    let spectator: Spectator<DotBlockEditorSidebarComponent>;
+
+    const createComponent = createComponentFactory({
+        component: DotBlockEditorSidebarComponent,
+        schemas: [CUSTOM_ELEMENTS_SCHEMA],
+        overrideComponents: [
+            [
+                DotBlockEditorSidebarComponent,
+                {
+                    remove: { imports: [DotCMSEditorComponent, BlockEditorModule] },
+                    add: { imports: [MockOldBlockEditorComponent] }
+                }
+            ]
+        ],
+        providers: [
+            DotAlertConfirmService,
+            ConfirmationService,
+            { provide: DotMessageService, useValue: messageServiceMock },
+            mockProvider(DotWorkflowActionsFireService),
+            mockProvider(DotContentTypeService, {
+                getContentType: vi.fn().mockReturnValue(of(contentTypeMock))
+            }),
+            mockProvider(DotPropertiesService, {
+                getFeatureFlag: vi.fn().mockReturnValue(of(false))
+            })
+        ]
+    });
+
+    beforeEach(() => {
+        spectator = createComponent();
+        spectator.component.open(EVENT_DATA);
+        spectator.detectChanges();
+    });
+
+    it('should pass on the contentlet the legacy block editor asks to edit', () => {
+        const contentletEdit = vi.fn();
+        spectator.output('contentletEdit').subscribe(contentletEdit);
+
+        spectator.query(MockOldBlockEditorComponent)?.contentletEdit.emit(CONTENTLET_EDIT);
+
+        expect(contentletEdit).toHaveBeenCalledTimes(1);
+        expect(contentletEdit).toHaveBeenCalledWith(CONTENTLET_EDIT);
+    });
 });

@@ -283,7 +283,18 @@ public class ContentTypeAPIImpl implements ContentTypeAPI {
   @WrapInTransaction
   private void internalRelocateThenDispose(final ContentType source, final ContentType target, final boolean asyncDeleteWithJob) {
     try {
-      APILocator.getContentletIndexAPI().removeContentFromIndexByContentType(source);
+      // Removing the content type's documents from the search index is best-effort: the content
+      // type is being deleted regardless. A failure here (e.g. an OpenSearch version conflict or a
+      // missing index) must NOT abort relocation, the DB deletion, or the ContentTypeDeletedEvent
+      // that drives downstream cleanup (e.g. the unique_fields table) — otherwise a transient index
+      // error silently orphans that cleanup and leaves the content type half-deleted.
+      try {
+        APILocator.getContentletIndexAPI().removeContentFromIndexByContentType(source);
+      } catch (final Exception indexEx) {
+        Logger.error(ContentTypeFactoryImpl.class, String.format(
+            "Error removing content from index for ContentType [%s] — continuing with deletion",
+            source.variable()), indexEx);
+      }
       final Integer relocated = APILocator.getContentTypeDestroyAPI().relocateContentletsForDeletion(source, target);
 
       Logger.info(ContentTypeFactoryImpl.class, String.format("::: Relocated %d contentlets for ContentType [%s] to [%s] :::", relocated, source.variable(), target.variable()));
@@ -362,6 +373,11 @@ public class ContentTypeAPIImpl implements ContentTypeAPI {
 
   }
 
+  /**
+   * {@inheritDoc}
+   * <p>When the user cannot read the content type, the {@link DotSecurityException} names the user
+   * and the content type by id only, as REST endpoints may return its message to the caller.</p>
+   */
   @Override
   @CloseDBIfOpened
   public ContentType find(final String inodeOrVar) throws DotSecurityException, DotDataException {
@@ -375,9 +391,16 @@ public class ContentTypeAPIImpl implements ContentTypeAPI {
       return type;
     }
 
-    throw new DotSecurityException("User " + user + " does not have READ permissions on ContentType " + type);
+    throw new DotSecurityException(String.format("User %s does not have READ permission on content type %s",
+            null == user ? "anonymous" : user.getUserId(), type.id()));
   }
 
+  /**
+   * {@inheritDoc}
+   * <p>
+   * The offset and limit are applied by the query after it sorts every matching type, so a page
+   * follows the requested order across the whole list, and a page past the end is empty.
+   */
   @CloseDBIfOpened
   @Override
   public List<ContentType> find(final List<String> varNames, final String filter, final int offset, final int limit,
@@ -393,10 +416,7 @@ public class ContentTypeAPIImpl implements ContentTypeAPI {
     if (UtilMethods.isSet(filter)) {
       contentTypeList = this.contentTypeFactory.find(lowercaseVarNames, filter.toLowerCase(), offset, limit, orderBy);
     } else if (offset > 0 || limit > 0) {
-      int adjustedLimit = offset + limit;
-      adjustedLimit = Math.min(adjustedLimit, lowercaseVarNames.size());
-      final List<String> varNamesSubList = lowercaseVarNames.subList(offset, adjustedLimit);
-      contentTypeList = this.contentTypeFactory.find(varNamesSubList, null, internalOffset, internalLimit, orderBy);
+      contentTypeList = this.contentTypeFactory.find(lowercaseVarNames, null, offset, limit, orderBy);
     } else {
       contentTypeList = this.contentTypeFactory.find(lowercaseVarNames, null, internalOffset, internalLimit, orderBy);
     }
@@ -411,7 +431,7 @@ public class ContentTypeAPIImpl implements ContentTypeAPI {
     try {
       return perms.filterCollection(this.contentTypeFactory.findAll(), PermissionAPI.PERMISSION_READ, respectFrontendRoles, user);
     } catch (DotSecurityException e) {
-      Logger.warn(this.getClass(), e.getMessage(), e);
+      Logger.warnAndDebug(this.getClass(), "Could not filter the Content Types by READ permission, returning an empty list", e);
       return ImmutableList.of();
     }
 
@@ -435,7 +455,7 @@ public class ContentTypeAPIImpl implements ContentTypeAPI {
       return perms.filterCollection(this.contentTypeFactory.findAll(orderBy), PermissionAPI.PERMISSION_READ, respectFrontendRoles,
           user);
     } catch (DotSecurityException e) {
-      Logger.warn(this.getClass(), e.getMessage(), e);
+      Logger.warnAndDebug(this.getClass(), "Could not filter the Content Types by READ permission, returning an empty list", e);
       return ImmutableList.of();
     }
 
@@ -474,16 +494,22 @@ public class ContentTypeAPIImpl implements ContentTypeAPI {
     return countForSites(condition, base, UtilMethods.isSet(siteId) ? List.of(siteId) : null);
   }
 
-  @CloseDBIfOpened
   @Override
   public int countForSites(final String condition, final BaseContentType base, final List<String> siteIds) throws DotDataException {
+    return countForSites(condition, base, siteIds, true);
+  }
+
+  @CloseDBIfOpened
+  @Override
+  public int countForSites(final String condition, final BaseContentType base, final List<String> siteIds,
+          final boolean includeSystemTypes) throws DotDataException {
     try {
       final List<String> resolvedSiteIds = HostUtil.resolveSiteIds(siteIds, this.user, this.respectFrontendRoles);
       return this.perms.filterCollection(this.contentTypeFactory.search(resolvedSiteIds,
-              condition, base.getType(), ContentTypeFactory.MOD_DATE_COLUMN, -1, 0),
+              condition, base.getType(), ContentTypeFactory.MOD_DATE_COLUMN, -1, 0, includeSystemTypes),
               PermissionAPI.PERMISSION_READ, this.respectFrontendRoles, this.user).size();
     } catch (final DotSecurityException e) {
-      Logger.error(this, String.format("An error occurred when getting the Content Type count for Sites " +
+      Logger.warnAndDebug(this.getClass(), String.format("An error occurred when getting the Content Type count for Sites " +
               "[ %s ] with condition [ %s ]: %s", siteIds, condition, ExceptionUtil.getErrorMessage(e)), e);
       throw new DotStateException(e);
     }
@@ -633,10 +659,22 @@ public class ContentTypeAPIImpl implements ContentTypeAPI {
     }
   }
 
+  /**
+   * Makes the given content type the default one. The user needs EDIT_PERMISSIONS on it in the
+   * permissions stored for the content type, counting front-end roles as this API does.
+   *
+   * @param type the {@link ContentType} to make the default one
+   * @return the content type, now the default one
+   * @throws DotDataException     if the default content type cannot be updated
+   * @throws DotSecurityException if the user has no EDIT_PERMISSIONS on the content type
+   */
   @WrapInTransaction
   @Override
   public ContentType setAsDefault(ContentType type) throws DotDataException, DotSecurityException {
-    perms.checkPermission(type, PermissionLevel.READ, user);
+    if (!perms.doesUserHavePermission((Permissionable) type, PermissionAPI.PERMISSION_EDIT_PERMISSIONS,
+            user, respectFrontendRoles)) {
+      throw new DotSecurityException("User is not allowed to make this content type the default one");
+    }
     return contentTypeFactory.setAsDefault(type);
 
   }
@@ -820,11 +858,18 @@ public class ContentTypeAPIImpl implements ContentTypeAPI {
       return search(sites, condition, base, orderBy, limit, offset, null);
   }
 
-  @CloseDBIfOpened
   @Override
   public List<ContentType> search(final List<String> sites, final String condition,
           final BaseContentType base, final String orderBy, final int limit, final int offset,
           final List<String> requestedContentTypes) throws DotDataException {
+      return search(sites, condition, base, orderBy, limit, offset, requestedContentTypes, true);
+  }
+
+  @CloseDBIfOpened
+  @Override
+  public List<ContentType> search(final List<String> sites, final String condition,
+          final BaseContentType base, final String orderBy, final int limit, final int offset,
+          final List<String> requestedContentTypes, final boolean includeSystemTypes) throws DotDataException {
 
       final List<ContentType> returnTypes = new ArrayList<>();
       final Set<String> includedIds = new HashSet<>();
@@ -879,7 +924,7 @@ public class ContentTypeAPIImpl implements ContentTypeAPI {
 
           // Perform paginated search — ensure items excluded via includedIds, offset corrected
           final List<ContentType> searchResults = performSearch(resolvedSiteIds, condition, base,
-                  orderBy, remainingLimit, adjustedOffset, includedIds);
+                  orderBy, remainingLimit, adjustedOffset, includedIds, includeSystemTypes);
 
           returnTypes.addAll(searchResults);
 
@@ -907,16 +952,30 @@ public class ContentTypeAPIImpl implements ContentTypeAPI {
    * {@inheritDoc}
    */
   @Override
-  @WrapInTransaction
   public List<ContentType> searchMultipleTypes(final String condition,
                                                 final java.util.Collection<BaseContentType> types,
                                                 final String orderBy, final int limit, final int offset,
                                                 final String siteId, final List<String> requestedContentTypes)
           throws DotDataException {
+      return searchMultipleTypes(condition, types, orderBy, limit, offset, siteId,
+              requestedContentTypes, true);
+  }
+
+  /**
+   * {@inheritDoc}
+   */
+  @Override
+  @WrapInTransaction
+  public List<ContentType> searchMultipleTypes(final String condition,
+                                                final java.util.Collection<BaseContentType> types,
+                                                final String orderBy, final int limit, final int offset,
+                                                final String siteId, final List<String> requestedContentTypes,
+                                                final boolean includeSystemTypes)
+          throws DotDataException {
 
       // Delegate directly to the factory method which performs efficient UNION query
       final List<ContentType> allResults = this.contentTypeFactory.searchMultipleTypes(
-              condition, types, orderBy, limit, offset, siteId, requestedContentTypes);
+              condition, types, orderBy, limit, offset, siteId, requestedContentTypes, includeSystemTypes);
 
       // Filter by permissions
       try {
@@ -932,7 +991,8 @@ public class ContentTypeAPIImpl implements ContentTypeAPI {
 
   private List<ContentType> performSearch(final List<String> resolvedSiteIds,
           final String condition, final BaseContentType base, final String orderBy,
-          final int limit, final int offset, final Set<String> includedIds)
+          final int limit, final int offset, final Set<String> includedIds,
+          final boolean includeSystemTypes)
           throws DotDataException {
 
       final List<ContentType> returnTypes = new ArrayList<>();
@@ -943,7 +1003,7 @@ public class ContentTypeAPIImpl implements ContentTypeAPI {
           int currentLimit = (remainingLimit < 0) ? -1 : remainingLimit;
 
           final List<ContentType> rawContentTypes = this.contentTypeFactory.search(resolvedSiteIds,
-                  condition, base.getType(), orderBy, currentLimit, rollingOffset);
+                  condition, base.getType(), orderBy, currentLimit, rollingOffset, includeSystemTypes);
 
           if (rawContentTypes.isEmpty()) {
               break;
@@ -998,8 +1058,17 @@ public class ContentTypeAPIImpl implements ContentTypeAPI {
           final String orderBy, final int limit, final int offset, final String siteId,
           final List<String> requestedContentTypes)
           throws DotDataException {
+      return search(condition, base, orderBy, limit, offset, siteId, requestedContentTypes, true);
+  }
+
+  @CloseDBIfOpened
+  @Override
+  public List<ContentType> search(final String condition, final BaseContentType base,
+          final String orderBy, final int limit, final int offset, final String siteId,
+          final List<String> requestedContentTypes, final boolean includeSystemTypes)
+          throws DotDataException {
       return search(UtilMethods.isSet(siteId) ? List.of(siteId) : List.of(), condition, base,
-              orderBy, limit, offset, requestedContentTypes);
+              orderBy, limit, offset, requestedContentTypes, includeSystemTypes);
   }
 
   @CloseDBIfOpened
@@ -1100,12 +1169,23 @@ public class ContentTypeAPIImpl implements ContentTypeAPI {
         }
       }
     } catch (NotFoundInDbException notThere) {
-      Logger.info(this, "Content type not found with given id: " + contentType.id() + ". Continuing...");
+      Logger.debug(this, "Content type not found with given id: " + contentType.id() + ". Continuing...");
     }
 
     return transactionalSave(newFields, newFieldVariables, contentType);
   }
 
+  /**
+   * Persists the content type with its fields and field variables in one transaction. When the
+   * save changes the type's publish or expire date var, {@link IdentifierDateJob} is scheduled to
+   * copy the new dates onto the identifiers of the type's contentlets. The job is scheduled after
+   * the transaction commits, so it never runs against a save that rolls back or has not committed.
+   *
+   * @param newFields         the fields to save with the type
+   * @param newFieldVariables the field variables to save with the type
+   * @param contentTypeToSave the content type to persist
+   * @return the saved content type
+   */
   @WrapInTransaction
   private ContentType transactionalSave(final List<Field> newFields,
                                         final List<FieldVariable> newFieldVariables,
@@ -1128,11 +1208,16 @@ public class ContentTypeAPIImpl implements ContentTypeAPI {
 
     if (oldType != null) {
 
-      final ContentType oldOldType = oldType;
       if (fireUpdateIdentifiers(oldType.expireDateVar(), contentTypeToSave.expireDateVar())
               || fireUpdateIdentifiers(oldType.publishDateVar(),
               contentTypeToSave.publishDateVar())) {
-        IdentifierDateJob.triggerJobImmediately(oldOldType, user);
+        // The job copies the type's publish/expire date vars onto each identifier, so it must get
+        // the saved type: the previous one still has the old (possibly empty) date vars. It runs
+        // on a Quartz thread, so it is scheduled only after this transaction commits; otherwise it
+        // could start before the type and its fields are committed, or act on a save that rolls back.
+        final ContentType typeForDateJob = contentTypeToSave;
+        HibernateUtil.addCommitListener(
+                () -> IdentifierDateJob.triggerJobImmediately(typeForDateJob, user));
       }
       perms.resetPermissionReferences(contentTypeToSave);
     }
@@ -1145,16 +1230,26 @@ public class ContentTypeAPIImpl implements ContentTypeAPI {
     if (newFields != null) {
 
       Map<String, Field> varNamesCantDelete = new HashMap<>();
+      // Holds old fields whose id is absent from the incoming list but whose variable IS present.
+      // This happens in cross-version push-publish when the deterministic seed changed between
+      // builds, giving the same logical field a different id on sender and receiver. We treat it
+      // as an in-place update rather than a delete+insert to avoid triggering
+      // CleanUpFieldReferencesJob on a column the replacement field will immediately reuse.
+      Map<String, Field> varNamesMatchedByVariable = new HashMap<>();
 
       for (Field oldField : oldFields) {
         if (!newFields.stream().anyMatch(f -> oldField.id().equals(f.id()))) {
-          if (!oldField.fixed() && !oldField.readOnly()) {
+          final boolean sameVariableIncoming = newFields.stream()
+              .anyMatch(f -> oldField.variable().equalsIgnoreCase(f.variable()));
+          if (sameVariableIncoming && !oldField.fixed() && !oldField.readOnly()) {
+            varNamesMatchedByVariable.put(oldField.variable(), oldField);
+          } else if (!oldField.fixed() && !oldField.readOnly()) {
             Logger.info(this, "Deleting no longer needed Field: " + oldField.name() + " with ID: " + oldField.id()
                 + ", from Content Type: " + contentTypeToSave.name());
 
             fieldAPI.delete(oldField);
           } else {
-            Logger.info(this, "Can't delete Field because is fixed: " + oldField.name() + " with ID: " + oldField.id()
+            Logger.debug(this, "Can't delete Field because is fixed: " + oldField.name() + " with ID: " + oldField.id()
                 + ", from Content Type: " + contentTypeToSave.name());
             varNamesCantDelete.put(oldField.variable(), oldField);
           }
@@ -1166,7 +1261,23 @@ public class ContentTypeAPIImpl implements ContentTypeAPI {
       for (Field field : newFields) {
 
         field = this.checkContentTypeFields(contentTypeToSave, field);
-        if (!varNamesCantDelete.containsKey(field.variable())) {
+        if (varNamesMatchedByVariable.containsKey(field.variable())) {
+          final Field storedField = varNamesMatchedByVariable.get(field.variable());
+          if (storedField.dataType() == field.dataType()) {
+            // Same dataType → same DB column. Preserve the stored id to avoid triggering
+            // CleanUpFieldReferencesJob on a column the replacement will immediately reuse,
+            // which would wipe live content data. All other incoming properties — name,
+            // sortOrder, hint, defaultValue, required, indexed, etc. — are applied normally
+            // by the save below.
+            field = FieldBuilder.builder(field).id(storedField.id()).build();
+            fieldAPI.save(field, APILocator.systemUser(), false);
+          } else {
+            // Different dataType → different DB column. Delete the stale field so
+            // CleanUpFieldReferencesJob cleans the old column, then insert the new one.
+            fieldAPI.delete(storedField);
+            fieldAPI.save(field, APILocator.systemUser(), false);
+          }
+        } else if (!varNamesCantDelete.containsKey(field.variable())) {
           fieldAPI.save(field, APILocator.systemUser(), false);
         } else {
           // We replace the newField-ID with the oldField-ID in order to be able to update the

@@ -18,7 +18,6 @@ import com.liferay.portal.SystemException;
 import com.liferay.portal.UserEmailAddressException;
 import com.liferay.portal.ejb.CompanyUtil;
 import com.liferay.portal.ejb.UserUtil;
-import com.liferay.portal.language.LanguageUtil;
 import com.liferay.portal.model.Company;
 import com.liferay.portal.model.User;
 import com.liferay.util.Validator;
@@ -267,17 +266,7 @@ public class UserServiceFactory implements Serializable {
 			final int limit = toInt("limit", params, 100);
 			final String query = getMapValue(params, "query", StringUtils.EMPTY);
 			final String showUserType = params.getOrDefault("showUsers", "all");
-			
-	    String requiredRoleId=null;
-	    if("backEnd".equalsIgnoreCase(showUserType)) {
-	      requiredRoleId=APILocator.getRoleAPI().loadBackEndUserRole().getId();
-	    }else if("frontEnd".equalsIgnoreCase(showUserType)) {
-	      requiredRoleId=APILocator.getRoleAPI().loadFrontEndUserRole().getId();
-	    }
-	    
-			
-			
-			
+			final String requiredRoleId = requiredRoleIdFor(showUserType);
 			final boolean includeAnonymous = toBoolean("includeAnonymous", params, false);
 			// Defaults to "true" for backwards compatibility
 			final boolean includeDefault = toBoolean("includeDefault", params, true);
@@ -288,6 +277,36 @@ public class UserServiceFactory implements Serializable {
 				results = processUserList(query, start, limit, includeAnonymous, includeDefault, requiredRoleId);
 			}
 			return results;
+		}
+
+		/**
+		 * Resolves the {@code showUsers} filter of the legacy Users portlet into the ID of the Role every
+		 * returned User must hold: {@code backEnd}, {@code frontEnd} or {@code cmsAdmin}. Any other value,
+		 * including the default {@code all}, applies no Role filter.
+		 * <p>
+		 * These filters are open to anyone who can use the legacy Users portlet, which
+		 * {@link com.dotmarketing.portlets.user.ajax.UserAjax#getUsersList} already checks. That is a lower bar than
+		 * the {@code roleKey} / {@code roleId} filters of {@code GET /api/v1/users/filter}, which also require CMS
+		 * Administrator or the Roles portlet. The difference is intended: the legacy portlet already lets the same
+		 * Users view and edit every User's Roles, so filtering by Role there shows nothing new.
+		 *
+		 * @param showUserType The {@code showUsers} value sent by the portlet.
+		 *
+		 * @return The required Role ID, or {@code null} when no Role filter applies.
+		 *
+		 * @throws DotDataException An error occurred when loading the system Role.
+		 */
+		private static String requiredRoleIdFor(final String showUserType) throws DotDataException {
+			if ("backEnd".equalsIgnoreCase(showUserType)) {
+				return APILocator.getRoleAPI().loadBackEndUserRole().getId();
+			}
+			if ("frontEnd".equalsIgnoreCase(showUserType)) {
+				return APILocator.getRoleAPI().loadFrontEndUserRole().getId();
+			}
+			if ("cmsAdmin".equalsIgnoreCase(showUserType)) {
+				return APILocator.getRoleAPI().loadCMSAdminRole().getId();
+			}
+			return null;
 		}
 
 		@Override
@@ -305,7 +324,7 @@ public class UserServiceFactory implements Serializable {
 
 				if (Logger.isDebugEnabled(this.getClass())) {
 
-					Logger.debug(this, "Finding an user by companyId: " + companyId +
+					Logger.debug(this, () -> "Finding an user by companyId: " + companyId +
 							", emailAddress: " + emailAddress);
 				}
 
@@ -333,7 +352,7 @@ public class UserServiceFactory implements Serializable {
 
 				if (Logger.isDebugEnabled(this.getClass())) {
 
-					Logger.debug(this, "Updating the user: " + user.getUserId());
+					Logger.debug(this, () -> "Updating the user: " + user.getUserId());
 				}
 
 				userUpdated = UserUtil.update(user);
@@ -365,8 +384,6 @@ public class UserServiceFactory implements Serializable {
 			final String token;
 			final Company company;
 			final String url;
-			final String body;
-			final String subject;
 
 			if (!UtilMethods.isSet(emailAddressParam)) {
 
@@ -403,9 +420,7 @@ public class UserServiceFactory implements Serializable {
 				url = UrlStrategyUtil.getURL(company,
 						Map.of(UrlStrategy.USER, user, UrlStrategy.TOKEN, token, UrlStrategy.LOCALE, locale),
 						resetPasswordUrlStrategy);
-				body    = LanguageUtil.format(locale, "reset-password-email-body", url, false);
-				subject = LanguageUtil.get(locale, "reset-password-email-subject");
-				this.messageService.sendMail(user, company, subject, body);
+				this.messageService.sendResetPassword(user, company, locale, url);
 			} catch(UserException e){
 				throw new NoSuchUserException(e);
 			}catch (Exception ioe) {
